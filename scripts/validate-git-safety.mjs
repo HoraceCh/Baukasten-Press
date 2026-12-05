@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import { parseStrictJson, repositoryRoot, validateEnvironment } from './validate-environment.mjs';
-import { validateOpenCodeGovernance } from './validate-opencode-governance.mjs';
 
 export { repositoryRoot };
 
@@ -191,10 +190,19 @@ export function authorizeDeliveryMutation({ argumentsList, explicitDeliveryAutho
 }
 
 const forbiddenScriptGit = /(^|[^A-Za-z0-9_-])git(?:\s|$)/;
+function deletedWorktreePathsFromStatus(statusText) {
+	const deleted = new Set();
+	for (const line of String(statusText ?? '').split(/\r?\n/)) {
+		const match = line.match(/^ D ([^\s].*)$/);
+		if (match) deleted.add(match[1]);
+	}
+	return deleted;
+}
+
 export function auditPackageScripts(manifest) {
 	if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || !manifest.scripts || typeof manifest.scripts !== 'object' || Array.isArray(manifest.scripts)) return fail('PACKAGE_INVALID');
-	if (manifest.scripts.version !== undefined || manifest.scripts['version:files'] !== 'node version-bump.mjs' || manifest.scripts['validate:git-safety'] !== 'node scripts/validate-git-safety.mjs && node --test tests/git-safety-contract.test.mjs') return fail('PACKAGE_SCRIPT_INVALID');
-	const requiredValidate = 'npm run validate:environment && npm run validate:agents && npm run validate:git-safety && npm run test:contracts && npm run typecheck && npm run lint && npm run build';
+	if (manifest.scripts.version !== undefined || manifest.scripts['version:files'] !== 'node version-bump.mjs' || manifest.scripts['validate:skills'] !== 'node scripts/validate-skill-registry.mjs' || manifest.scripts['validate:git-safety'] !== 'node scripts/validate-git-safety.mjs && node --test tests/git-safety-contract.test.mjs') return fail('PACKAGE_SCRIPT_INVALID');
+	const requiredValidate = 'npm run validate:environment && npm run validate:agents && npm run validate:skills && npm run validate:git-safety && npm run test:contracts && npm run typecheck && npm run lint && npm run build';
 	if (manifest.scripts.validate !== requiredValidate) return fail('PACKAGE_SCRIPT_INVALID');
 	for (const [name, script] of Object.entries(manifest.scripts)) {
 		if (typeof script !== 'string') return fail('PACKAGE_SCRIPT_INVALID');
@@ -294,16 +302,18 @@ export async function auditRepository({ root = repositoryRoot, readText = (file)
 	const includes = await optionalGitConfig(['config', '--get-regexp', '^include\\.'], 'COMMAND_FAILED'); if (includes === 'COMMAND_FAILED') return fail('COMMAND_FAILED');
 	const conditionalIncludes = await optionalGitConfig(['config', '--get-regexp', '^includeIf\\.'], 'COMMAND_FAILED'); if (conditionalIncludes === 'COMMAND_FAILED') return fail('COMMAND_FAILED');
 	const hooks = await optionalGitConfig(['config', '--get', 'core.hooksPath'], 'COMMAND_FAILED'); if (hooks === 'COMMAND_FAILED') return fail('COMMAND_FAILED');
-	let tracked;
-	try { tracked = await run('git', ['ls-files']); } catch { return fail('COMMAND_FAILED'); }
+	let tracked; let worktreeStatus;
+	try { [tracked, worktreeStatus] = await Promise.all([run('git', ['ls-files']), run('git', ['status', '--short'])]); } catch { return fail('COMMAND_FAILED'); }
 	if (output(aliases).trim()) return fail('GIT_ALIAS_INVALID');
 	if (output(includes).trim()) return fail('GIT_INCLUDE_INVALID');
 	if (output(conditionalIncludes).trim()) return fail('GIT_INCLUDE_INVALID');
 	if (output(hooks).trim()) return fail('GIT_HOOK_INVALID');
 	const paths = output(tracked).split(/\r?\n/).filter(Boolean);
-	if (await validateOpenCodeGovernance({ root, readText, presentTrackedOpenCodePaths: paths.filter((entry) => entry.startsWith('.opencode/')) })) return fail('POLICY_INVALID');
-	if (paths.some((entry) => entry.startsWith('.npm-cache/') || entry === 'main.js') || !paths.includes('version-bump.mjs')) return fail('TRACKED_SURFACE_INVALID');
-	const auditPaths = [...new Set([...paths, 'scripts/validate-git-safety.mjs', 'tests/git-safety-contract.test.mjs'])];
+	const deletedWorktree = environment.CI === 'true' ? new Set() : deletedWorktreePathsFromStatus(output(worktreeStatus));
+	const activePaths = paths.filter((entry) => !deletedWorktree.has(entry));
+	if (paths.some((entry) => entry.startsWith('.npm-cache/') || entry === 'main.js')) return fail('TRACKED_SURFACE_INVALID');
+	if (activePaths.some((entry) => entry === 'opencode.jsonc' || entry.startsWith('.opencode/')) || !activePaths.includes('version-bump.mjs')) return fail('TRACKED_SURFACE_INVALID');
+	const auditPaths = [...new Set([...activePaths, 'scripts/validate-git-safety.mjs', 'tests/git-safety-contract.test.mjs'])];
 	const indirect = await auditIndirectCallers(auditPaths, { root, readText }); if (indirect) return indirect;
 	return null;
 }

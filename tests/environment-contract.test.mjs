@@ -3,8 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import path from 'node:path';
 
-import { canonicalEnvironmentGitArguments, parseStrictJson, parseToolchainManifest, repositoryRoot, runExactGit, validateAuthority, validateEnvironment, validateExample, validatePackageMetadata } from '../scripts/validate-environment.mjs';
-import { validateOpenCodeConfigText } from '../scripts/validate-opencode-governance.mjs';
+import { canonicalEnvironmentGitArguments, parseStrictJson, parseToolchainManifest, repositoryRoot, resolveWindowsNpmCliCandidates, runExactGit, validateAuthority, validateEnvironment, validateExample, validatePackageMetadata } from '../scripts/validate-environment.mjs';
 
 const authorityText = await readFile(path.join(repositoryRoot, 'config', 'environment-contract.json'), 'utf8');
 const exampleText = await readFile(path.join(repositoryRoot, 'config', 'environment.example.json'), 'utf8');
@@ -14,22 +13,20 @@ const packageText = await readFile(path.join(repositoryRoot, 'package.json'), 'u
 const lockTextV2 = await readFile(path.join(repositoryRoot, 'package-lock.json'), 'utf8');
 const ignoreTextV2 = await readFile(path.join(repositoryRoot, '.gitignore'), 'utf8');
 const miseText = await readFile(path.join(repositoryRoot, 'mise.toml'), 'utf8');
-const opencodeTextV2 = await readFile(path.join(repositoryRoot, 'opencode.jsonc'), 'utf8');
 const sentinel = 'BAP41_SENTINEL_NEVER_ECHO';
 const windowsRoot = authority.environment.repository.root.windows;
 const linuxRoot = authority.environment.repository.root.linux;
 
 function cloneV2(value) { return JSON.parse(JSON.stringify(value)); }
 function options(overrides = {}) {
-	const tracked = ['.omo/rules/agent-governance.md', 'AGENTS.md', 'README.md', 'config/environment-contract.json', 'mise.toml'];
+	const tracked = ['AGENTS.md', 'README.md', 'config/environment-contract.json', 'mise.toml'];
 	const platform = overrides.platform ?? 'linux';
 	const selectedRoot = overrides.root ?? (platform === 'win32' ? windowsRoot : linuxRoot);
 	const run = overrides.run ?? (async (command, args) => command === 'npm' ? authority.environment.toolchain.npm : args.includes('--show-toplevel') ? selectedRoot : args.includes('ls-files') ? tracked.join('\n') : `https://github.com/${authority.environment.repository.slug}.git`);
 	return {
 		authorityText, configText: exampleText, root: selectedRoot, currentDirectory: selectedRoot, environment: {}, nodeVersion: authority.environment.toolchain.node, platform,
-		readText: async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? miseText : file.endsWith('.gitignore') ? ignoreTextV2 : file.endsWith('opencode.jsonc') ? opencodeTextV2 : lockTextV2,
-		validateOpenCode: async ({ root, readText }) => validateOpenCodeConfigText(await readText(path.join(root, 'opencode.jsonc'))),
-		readDirectory: async () => ['agent-governance.md'], run, gitRun: overrides.gitRun ?? run,
+		readText: async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? miseText : file.endsWith('.gitignore') ? ignoreTextV2 : lockTextV2,
+		run, gitRun: overrides.gitRun ?? run,
 		...overrides,
 	};
 }
@@ -64,16 +61,16 @@ test('the tracked resolver manifest and package metadata are exact toolchain gua
 		(value) => { delete value.devEngines.runtime; }, (value) => { delete value.devEngines.packageManager; }, (value) => { value.devEngines.runtime.version = '0.0.0'; },
 		(value) => { value.devEngines.packageManager.onFail = 'warn'; }, (value) => { value.devEngines.extra = {}; },
 	]) { const invalidMetadata = parseStrictJson(packageText); mutate(invalidMetadata); assert.equal(validatePackageMetadata(invalidMetadata, authority.environment.toolchain), 'PACKAGE_METADATA_INVALID'); }
-	const invalidManifestRead = async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? '[tools]\nnode = "24.14.1"\nnpm = "0.0.0"\n' : file.endsWith('.gitignore') ? ignoreTextV2 : file.endsWith('opencode.jsonc') ? opencodeTextV2 : lockTextV2;
+	const invalidManifestRead = async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? '[tools]\nnode = "24.14.1"\nnpm = "0.0.0"\n' : file.endsWith('.gitignore') ? ignoreTextV2 : lockTextV2;
 	assert.equal(await validateEnvironment(options({ readText: invalidManifestRead })), 'TOOLCHAIN_MANIFEST_INVALID');
-	const invalidNodeManifestRead = async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? '[tools]\nnode = "0.0.0"\nnpm = "11.19.1"\n' : file.endsWith('.gitignore') ? ignoreTextV2 : file.endsWith('opencode.jsonc') ? opencodeTextV2 : lockTextV2;
+	const invalidNodeManifestRead = async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? '[tools]\nnode = "0.0.0"\nnpm = "11.19.1"\n' : file.endsWith('.gitignore') ? ignoreTextV2 : lockTextV2;
 	assert.equal(await validateEnvironment(options({ readText: invalidNodeManifestRead })), 'TOOLCHAIN_MANIFEST_INVALID');
 	assert.equal(await validateEnvironment(options({ nodeVersion: '0.0.0', readText: invalidManifestRead })), 'NODE_VERSION_INVALID');
 	assert.equal(await validateEnvironment(options({ run: async (command, args) => command === 'npm' ? '0.0.0' : args.includes('--show-toplevel') ? linuxRoot : args.includes('ls-files') ? 'AGENTS.md\nmise.toml' : `https://github.com/${authority.environment.repository.slug}.git`, readText: invalidManifestRead })), 'NPM_VERSION_INVALID');
-	const invalidPackageRead = async (file) => file.endsWith('package.json') ? packageText.replace('"npm@11.19.1"', '"npm@0.0.0"') : file.endsWith('mise.toml') ? miseText : file.endsWith('.gitignore') ? ignoreTextV2 : file.endsWith('opencode.jsonc') ? opencodeTextV2 : lockTextV2;
+	const invalidPackageRead = async (file) => file.endsWith('package.json') ? packageText.replace('"npm@11.19.1"', '"npm@0.0.0"') : file.endsWith('mise.toml') ? miseText : file.endsWith('.gitignore') ? ignoreTextV2 : lockTextV2;
 	assert.equal(await validateEnvironment(options({ readText: invalidPackageRead })), 'PACKAGE_METADATA_INVALID');
 	for (const mutate of [(value) => { value.environment.toolchain.resolver = 'other'; }, (value) => { value.environment.toolchain.resolverManifest = 'other.toml'; }]) { const invalidAuthority = cloneV2(authority); mutate(invalidAuthority); assert.equal(validateAuthority(invalidAuthority), 'CONFIG_SCHEMA_INVALID'); }
-	for (const ignoredPath of ['mise.local.toml', 'mise.local.lock']) assert.equal(await validateEnvironment(options({ readText: async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? miseText : file.endsWith('.gitignore') ? ignoreTextV2.replace(ignoredPath, `not-${ignoredPath}`) : file.endsWith('opencode.jsonc') ? opencodeTextV2 : lockTextV2 })), 'IGNORE_POLICY_INVALID');
+	for (const ignoredPath of ['mise.local.toml', 'mise.local.lock']) assert.equal(await validateEnvironment(options({ readText: async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? miseText : file.endsWith('.gitignore') ? ignoreTextV2.replace(ignoredPath, `not-${ignoredPath}`) : lockTextV2 })), 'IGNORE_POLICY_INVALID');
 });
 
 test('environment Git transport is exact, isolated, and unaffected by hostile Git metadata', async () => {
@@ -142,15 +139,21 @@ test('authority and selector reject schema drift, escaped/duplicate keys, profil
 	}
 });
 
-test('Rule admission accepts only the exact tracked Rule and one filesystem entry', async () => {
-	const broadDirectory = cloneV2(authority);
-	broadDirectory.environment.paths.tracked = broadDirectory.environment.paths.tracked.map((entry) => entry === '.omo/rules/agent-governance.md' ? '.omo/rules/' : entry);
-	assert.equal(validateAuthority(broadDirectory), 'CONFIG_SCHEMA_INVALID');
-	const broadRoot = cloneV2(authority);
-	broadRoot.environment.paths.tracked = broadRoot.environment.paths.tracked.map((entry) => entry === '.omo/rules/agent-governance.md' ? '.omo/' : entry);
-	assert.equal(validateAuthority(broadRoot), 'CONFIG_SCHEMA_INVALID');
-	assert.equal(await validateEnvironment(options({ readDirectory: async () => ['agent-governance.md', 'rogue.md'] })), 'RULE_ADMISSION_INVALID');
-	assert.equal(await validateEnvironment(options({ run: async (command, args) => command === 'npm' ? authority.environment.toolchain.npm : args.includes('--show-toplevel') ? linuxRoot : args.includes('ls-files') ? '.omo/rules/agent-governance.md\n.omo/rules/rogue.md' : `https://github.com/${authority.environment.repository.slug}.git` })), 'PATH_POLICY_INVALID');
+test('retired OpenCode and OMO surfaces fail closed if tracked or re-admitted', async () => {
+	for (const retiredEntry of ['.omo/', '.omo/rules/agent-governance.md', '.opencode/', 'opencode.jsonc']) {
+		const mutated = cloneV2(authority);
+		mutated.environment.paths.tracked.push(retiredEntry);
+		assert.equal(validateAuthority(mutated), 'CONFIG_SCHEMA_INVALID');
+	}
+	for (const retiredFile of ['.omo/rules/agent-governance.md', '.omo/evidence/BAP-93-code-review.md', '.opencode/config.jsonc', 'opencode.jsonc']) {
+		assert.equal(await validateEnvironment(options({ run: async (command, args) => command === 'npm' ? authority.environment.toolchain.npm : args.includes('--show-toplevel') ? linuxRoot : args.includes('ls-files') ? `AGENTS.md\n${retiredFile}` : `https://github.com/${authority.environment.repository.slug}.git` })), 'PATH_POLICY_INVALID');
+	}
+	assert.equal(await validateEnvironment(options({
+		run: async (command, args) => command === 'npm' ? authority.environment.toolchain.npm : args.includes('--show-toplevel') ? linuxRoot : args.includes('status') ? ' D opencode.jsonc\n D .omo/rules/agent-governance.md' : args.includes('ls-files') ? 'AGENTS.md\nopencode.jsonc\n.omo/rules/agent-governance.md' : `https://github.com/${authority.environment.repository.slug}.git`,
+	})), null);
+	assert.equal(await validateEnvironment(ciOptions({
+		run: async (command, args) => command === 'npm' ? authority.environment.toolchain.npm : args.includes('--show-toplevel') ? '/home/runner/work/Baukasten-Press/Baukasten-Press' : args.includes('status') ? ' D opencode.jsonc' : args.includes('ls-files') ? '.github/workflows/pr-validation.yml\nopencode.jsonc' : `https://github.com/${authority.environment.repository.slug}.git`,
+	})), 'CI_WORKTREE_INVALID');
 });
 
 test('repository, lock, ignore, package mismatch, canaries, and override arguments fail closed without leaks', async () => {
@@ -205,8 +208,16 @@ test('the alternate GitHub pull-request root requires exact execution identity a
 	assert.equal(await validateEnvironment(ciOptions({ run: async (command, args) => command === 'npm' ? authority.environment.toolchain.npm : args.includes('--show-toplevel') ? '/home/runner/work/Baukasten-Press/Baukasten-Press' : args.includes('status') ? '' : args.includes('ls-files') ? '.github/workflows/unknown.yml' : `https://github.com/${authority.environment.repository.slug}.git` })), 'PATH_POLICY_INVALID');
 });
 
-test('OpenCode provider and external capability drift fails under the environment contract', async () => {
-	assert.equal(await validateEnvironment(options({ readText: async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? miseText : file.endsWith('.gitignore') ? ignoreTextV2 : file.endsWith('opencode.jsonc') ? opencodeTextV2.replace('"webfetch": {"*": "deny"}', '"webfetch": {"*": "allow"}') : lockTextV2 })), 'OPENCODE_GOVERNANCE_INVALID');
+test('Windows npm CLI candidate resolution prioritizes npm_execpath and mise PATH layout', () => {
+	const miseBin = 'D:\\ProgramData\\mise\\data\\installs\\npm\\11.19.1\\node_modules\\.bin';
+	const nodeExe = 'D:\\ProgramData\\mise\\data\\installs\\node\\24.14.1\\node.exe';
+	const npmExec = 'D:\\ProgramData\\mise\\data\\installs\\npm\\11.19.1\\node_modules\\npm\\bin\\npm-cli.js';
+	const withExecPath = resolveWindowsNpmCliCandidates({ npmExecPath: npmExec, pathEnv: `${miseBin};C:\\Windows\\System32`, nodeExecPath: nodeExe });
+	assert.equal(withExecPath[0], npmExec);
+	const withoutExecPath = resolveWindowsNpmCliCandidates({ npmExecPath: undefined, pathEnv: `${miseBin};D:\\ProgramData\\nodejs`, nodeExecPath: nodeExe });
+	assert.equal(withoutExecPath[0], npmExec);
+	assert.ok(withoutExecPath.includes('D:\\ProgramData\\nodejs\\node_modules\\npm\\bin\\npm-cli.js'));
+	assert.ok(withoutExecPath.includes('D:\\ProgramData\\mise\\data\\installs\\node\\24.14.1\\node_modules\\npm\\bin\\npm-cli.js'));
 });
 
 test('documentation and script retain canonical authority and no command override surface', async () => {

@@ -12,7 +12,9 @@
         "surfaces": [
           "documentation"
         ],
-        "paths": ["docs/AGENT_ROUTING.md"],
+        "paths": [
+          "docs/AGENT_ROUTING.md"
+        ],
         "mutationIntent": "read-only",
         "ambiguity": "none",
         "inputTrust": "governed-repository",
@@ -38,7 +40,13 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-sol/high", "class:analysis", "owner:press_system_architect", "resource:repository-contracts", "rule:matched", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:analysis",
+        "owner:press_system_architect",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "press_system_architect",
@@ -53,7 +61,7 @@
           "node-governance-validator",
           "tuple:gpt-5.6-sol/high"
         ],
-        "matchedRuleIds": ["baukasten-press-governance"],
+        "matchedRuleIds": [],
         "requiredGates": [
           "owner-routing"
         ],
@@ -99,7 +107,13 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-sol/high", "class:contract", "owner:press_system_architect", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:contract",
+        "owner:press_system_architect",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "press_system_architect",
@@ -160,7 +174,13 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-sol/high", "class:contract", "owner:publication_contract_guardian", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:contract",
+        "owner:publication_contract_guardian",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "publication_contract_guardian",
@@ -221,7 +241,13 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-sol/high", "class:analysis", "owner:agent_runtime_security_engineer", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:analysis",
+        "owner:agent_runtime_security_engineer",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "agent_runtime_security_engineer",
@@ -286,7 +312,14 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-terra/medium", "class:implementation", "handoff:implementation-to-qa", "owner:press_app_implementer", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-terra/medium",
+        "class:implementation",
+        "handoff:implementation-to-qa",
+        "owner:press_app_implementer",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "press_app_implementer",
@@ -353,7 +386,14 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-terra/medium", "class:mechanical", "handoff:implementation-to-qa", "owner:press_app_implementer", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-terra/medium",
+        "class:mechanical",
+        "handoff:implementation-to-qa",
+        "owner:press_app_implementer",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "press_app_implementer",
@@ -419,7 +459,13 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-sol/high", "class:final-review", "owner:qa_release_reviewer", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:final-review",
+        "owner:qa_release_reviewer",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "qa_release_reviewer",
@@ -480,7 +526,10 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["class:analysis", "rule:absent", "status:INVALID_SIGNAL"],
+      "coverageTags": [
+        "class:analysis",
+        "status:INVALID_SIGNAL"
+      ],
       "expectedRoute": {
         "status": "INVALID_SIGNAL",
         "primaryOwner": null,
@@ -535,7 +584,10 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["class:analysis", "rule:absent", "status:CONTEXT_ENTRY_UNREGISTERED"],
+      "coverageTags": [
+        "class:analysis",
+        "status:CONTEXT_ENTRY_UNREGISTERED"
+      ],
       "expectedRoute": {
         "status": "CONTEXT_ENTRY_UNREGISTERED",
         "primaryOwner": null,
@@ -592,7 +644,10 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["class:analysis", "rule:absent", "status:PREREQUISITE_DECISION_MISSING"],
+      "coverageTags": [
+        "class:analysis",
+        "status:PREREQUISITE_DECISION_MISSING"
+      ],
       "expectedRoute": {
         "status": "PREREQUISITE_DECISION_MISSING",
         "primaryOwner": null,
@@ -649,7 +704,11 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["class:mechanical", "owner:press_system_architect", "rule:absent", "status:BLOCKED_AUTHORITY"],
+      "coverageTags": [
+        "class:mechanical",
+        "owner:press_system_architect",
+        "status:BLOCKED_AUTHORITY"
+      ],
       "expectedRoute": {
         "status": "BLOCKED_AUTHORITY",
         "primaryOwner": "press_system_architect",
@@ -704,7 +763,12 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["class:analysis", "evaluation-only", "owner:press_system_architect", "rule:absent", "status:EVALUATION_REQUIRED"],
+      "coverageTags": [
+        "class:analysis",
+        "evaluation-only",
+        "owner:press_system_architect",
+        "status:EVALUATION_REQUIRED"
+      ],
       "expectedRoute": {
         "status": "EVALUATION_REQUIRED",
         "primaryOwner": "press_system_architect",
@@ -762,7 +826,14 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["candidate:gpt-5.6-luna/low", "class:implementation", "handoff:implementation-to-qa", "owner:press_app_implementer", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "candidate:gpt-5.6-luna/low",
+        "class:implementation",
+        "handoff:implementation-to-qa",
+        "owner:press_app_implementer",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "press_app_implementer",
@@ -826,7 +897,13 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["candidate:gpt-5.6-sol/medium", "class:analysis", "owner:press_system_architect", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "candidate:gpt-5.6-sol/medium",
+        "class:analysis",
+        "owner:press_system_architect",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "press_system_architect",
@@ -887,7 +964,14 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-sol/high", "class:analysis", "owner:press_system_architect", "resource:codegraph", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:analysis",
+        "owner:press_system_architect",
+        "resource:codegraph",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "press_system_architect",
@@ -948,7 +1032,14 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-sol/high", "class:analysis", "fallback:codegraph-to-rtk", "owner:press_system_architect", "resource:repository-contracts", "rule:absent", "status:ROUTED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:analysis",
+        "fallback:codegraph-to-rtk",
+        "owner:press_system_architect",
+        "resource:repository-contracts",
+        "status:ROUTED"
+      ],
       "expectedRoute": {
         "status": "ROUTED",
         "primaryOwner": "press_system_architect",
@@ -1010,7 +1101,13 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["automatic:gpt-5.6-sol/high", "class:analysis", "owner:press_system_architect", "resource:unavailable", "rule:absent", "status:RESOURCE_UNAVAILABLE"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:analysis",
+        "owner:press_system_architect",
+        "resource:unavailable",
+        "status:RESOURCE_UNAVAILABLE"
+      ],
       "expectedRoute": {
         "status": "RESOURCE_UNAVAILABLE",
         "primaryOwner": "press_system_architect",
@@ -1063,7 +1160,12 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["capability:unavailable", "class:analysis", "owner:press_system_architect", "rule:absent", "status:CAPABILITY_UNAVAILABLE"],
+      "coverageTags": [
+        "capability:unavailable",
+        "class:analysis",
+        "owner:press_system_architect",
+        "status:CAPABILITY_UNAVAILABLE"
+      ],
       "expectedRoute": {
         "status": "CAPABILITY_UNAVAILABLE",
         "primaryOwner": "press_system_architect",
@@ -1092,7 +1194,9 @@
         "surfaces": [
           "documentation"
         ],
-        "paths": ["docs/AGENT_ROUTING.md"],
+        "paths": [
+          "docs/AGENT_ROUTING.md"
+        ],
         "mutationIntent": "read-only",
         "ambiguity": "none",
         "inputTrust": "governed-repository",
@@ -1112,21 +1216,26 @@
         "availableTuples": [
           "gpt-5.6-sol/high"
         ],
-        "attested": true,
+        "attested": false,
         "preferCodegraph": false,
         "requestedTuple": null,
         "eligibleCandidateTuples": [],
-        "runtimeCapability": "verified",
-        "ruleRuntime": "unavailable"
+        "runtimeCapability": "verified"
       },
-      "coverageTags": ["class:analysis", "owner:press_system_architect", "rule:absent", "runtime:unverified", "status:RUNTIME_CAPABILITY_UNVERIFIED"],
+      "coverageTags": [
+        "automatic:gpt-5.6-sol/high",
+        "class:analysis",
+        "owner:press_system_architect",
+        "runtime:unverified",
+        "status:RUNTIME_CAPABILITY_UNVERIFIED"
+      ],
       "expectedRoute": {
         "status": "RUNTIME_CAPABILITY_UNVERIFIED",
         "primaryOwner": "press_system_architect",
         "serialHandoffs": [],
-        "capabilityTier": null,
-        "model": null,
-        "reasoningEffort": null,
+        "capabilityTier": "worker",
+        "model": "gpt-5.6-sol",
+        "reasoningEffort": "high",
         "sandboxCeiling": "read-only",
         "selectedResourceIds": [],
         "matchedRuleIds": [],
@@ -1134,7 +1243,7 @@
           "owner-routing"
         ],
         "decisionReasons": [
-          "RUNTIME_CAPABILITY_UNVERIFIED"
+          "RUNTIME_UNATTESTED"
         ],
         "fallbackTrace": []
       }
@@ -1174,7 +1283,10 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "invalid"
       },
-      "coverageTags": ["class:analysis", "rule:absent", "status:VALIDATION_FAILED"],
+      "coverageTags": [
+        "class:analysis",
+        "status:VALIDATION_FAILED"
+      ],
       "expectedRoute": {
         "status": "VALIDATION_FAILED",
         "primaryOwner": null,
@@ -1229,7 +1341,10 @@
         "eligibleCandidateTuples": [],
         "runtimeCapability": "verified"
       },
-      "coverageTags": ["class:analysis", "rule:absent", "status:HUMAN_DECISION_REQUIRED"],
+      "coverageTags": [
+        "class:analysis",
+        "status:HUMAN_DECISION_REQUIRED"
+      ],
       "expectedRoute": {
         "status": "HUMAN_DECISION_REQUIRED",
         "primaryOwner": null,
@@ -1249,6 +1364,6 @@
         "fallbackTrace": []
       }
     }
-  ] ,
+  ],
   "promotionRecords": []
 }

@@ -4,30 +4,26 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import path from 'node:path';
 
-import { checkRegistryFreshness, checkRegistrySnapshot, loadRegistrySnapshot, parseStrictJson, readCentralRegistry, registryBinding, replayHistoricalRoute, repositoryRoot, routeTask, routeTaskFromRegistry, SAFE_STATES, validateHandoff, validateRoutePacket, validateRuleText, validateWorkflow } from '../scripts/validate-codex-workflow.mjs';
+import { checkRegistryFreshness, checkRegistrySnapshot, loadRegistrySnapshot, parseStrictJson, readCentralRegistry, registryBinding, replayHistoricalRoute, repositoryRoot, routeTask, routeTaskFromRegistry, SAFE_STATES, validateHandoff, validateRoutePacket, validateWorkflow } from '../scripts/validate-codex-workflow.mjs';
 
 const contract = parseStrictJson(await readFile(path.join(repositoryRoot, 'config', 'codex-workflow-contract.json'), 'utf8'));
 const evaluations = parseStrictJson(await readFile(path.join(repositoryRoot, 'config', 'codex-workflow-evaluations.json'), 'utf8'));
 const runtime = { availableResources: [...contract.resources, ...contract.historicalBap84.hostTuples.automatic.map((tuple) => `tuple:${tuple}`)], availableTuples: contract.historicalBap84.hostTuples.automatic.slice(), attested: true, preferCodegraph: false, requestedTuple: null, eligibleCandidateTuples: [], runtimeCapability: 'verified' };
 
-test('workflow contract is closed, admits its exact Phase 2 Rule, and is evaluation-complete', async () => {
-	assert.deepEqual(validateWorkflow(contract, evaluations, true).errors, []);
+test('workflow contract is closed and evaluation-complete without retired OMO rule coupling', () => {
+	assert.deepEqual(validateWorkflow(contract, evaluations).errors, []);
 	assert.ok(SAFE_STATES.includes('EVALUATION_REQUIRED'));
-	assert.equal(validateRuleText(await readFile(path.join(repositoryRoot, '.omo', 'rules', 'agent-governance.md'), 'utf8')), null);
-	assert.deepEqual(validateWorkflow(contract, evaluations, false).errors, ['CONTRACT_INVALID']);
+	const withRetiredRule = parseStrictJson(JSON.stringify(contract));
+	withRetiredRule.rule = { enabled: true, path: '.omo/rules/agent-governance.md' };
+	assert.deepEqual(validateWorkflow(withRetiredRule, evaluations).errors, ['CONTRACT_INVALID']);
 });
 
-test('the exact Rule appends only its identifier after an unchanged route decision', () => {
+test('historical replay routes cleanly without injecting OMO ruleRuntime or matchedRuleIds', () => {
 	const signal = { schemaVersion: '1.0', taskId: 'BAP-84', taskClass: 'analysis', surfaces: ['documentation'], paths: ['docs/AGENT_ROUTING.md'], mutationIntent: 'read-only', ambiguity: 'none', inputTrust: 'governed-repository', evidenceRefs: [], prerequisiteDecisionRefs: [] };
-	const matched = replayHistoricalRoute(signal, ['AGENTS.md'], contract, runtime);
-	const unmatched = replayHistoricalRoute({ ...signal, paths: ['docs/usage.md'] }, ['AGENTS.md'], contract, runtime);
-	assert.deepEqual({ ...matched, matchedRuleIds: [] }, unmatched);
-	assert.deepEqual(matched.matchedRuleIds, ['baukasten-press-governance']);
-	assert.equal(replayHistoricalRoute(signal, ['AGENTS.md'], contract, { ...runtime, ruleRuntime: 'unavailable' }).status, 'RUNTIME_CAPABILITY_UNVERIFIED');
-	const ownerToml = replayHistoricalRoute({ ...signal, paths: ['.codex/agents/press_app_implementer.toml'] }, ['AGENTS.md'], contract, runtime);
-	assert.deepEqual(ownerToml.matchedRuleIds, ['baukasten-press-governance']);
-	for (const candidate of ['.codex/agents/nested/press_app_implementer.toml', '.codex/agents/press_app_implementer.yaml', '.codex/agents/press_app_implementer.toml.bak', '.codex/agents/.toml']) assert.deepEqual(replayHistoricalRoute({ ...signal, paths: [candidate] }, ['AGENTS.md'], contract, runtime).matchedRuleIds, [], candidate);
-	for (const invalid of ['---\ndescription: Baukasten Press Codex workflow governance\nglobs: [docs/**]\nalwaysApply: false\n---\n', '# comment\n', '---\ndescription: Baukasten Press Codex workflow governance\ndescription: duplicate\nglobs: []\nalwaysApply: false\n---\n']) assert.equal(validateRuleText(invalid), 'RULE_INVALID');
+	const routed = replayHistoricalRoute(signal, ['AGENTS.md'], contract, runtime);
+	assert.equal(routed.status, 'ROUTED');
+	assert.deepEqual(routed.matchedRuleIds, []);
+	assert.equal(replayHistoricalRoute(signal, ['AGENTS.md'], contract, { ...runtime, ruleRuntime: 'unavailable' }).status, 'VALIDATION_FAILED');
 });
 
 test('strict JSON rejects duplicate or escaped member names and syntax drift', () => {
@@ -72,31 +68,31 @@ test('ordinary workspace writes cannot disguise protected authority surfaces', (
 test('host tuple partitions reject an automatic promotion by contract drift', () => {
 	const drift = parseStrictJson(JSON.stringify(contract));
 	drift.historicalBap84.hostTuples.automatic = ['gpt-5.6-sol/low', 'gpt-5.6-sol/high'];
-	assert.ok(validateWorkflow(drift, evaluations, false).errors.includes('HOST_TUPLES_INVALID'));
+	assert.ok(validateWorkflow(drift, evaluations).errors.includes('HOST_TUPLES_INVALID'));
 	const unknownClass = parseStrictJson(JSON.stringify(contract));
 	unknownClass.taskSignal.taskClasses.push('experiment');
-	assert.ok(validateWorkflow(unknownClass, evaluations, false).errors.includes('CONTRACT_SCHEMA_INVALID'));
+	assert.ok(validateWorkflow(unknownClass, evaluations).errors.includes('CONTRACT_SCHEMA_INVALID'));
 	const missingGate = parseStrictJson(JSON.stringify(contract));
 	missingGate.requiredGates = ['owner-routing'];
-	assert.ok(validateWorkflow(missingGate, evaluations, false).errors.includes('CONTRACT_SCHEMA_INVALID'));
+	assert.ok(validateWorkflow(missingGate, evaluations).errors.includes('CONTRACT_SCHEMA_INVALID'));
 	const promotionDrift = parseStrictJson(JSON.stringify(contract));
 	promotionDrift.historicalBap84.candidatePromotions.pop();
-	assert.ok(validateWorkflow(promotionDrift, evaluations, false).errors.includes('CONTRACT_SCHEMA_INVALID'));
+	assert.ok(validateWorkflow(promotionDrift, evaluations).errors.includes('CONTRACT_SCHEMA_INVALID'));
 	const selfAssertedCandidate = parseStrictJson(JSON.stringify(evaluations));
 	selfAssertedCandidate.cases.find((entry) => entry.caseId === 'candidate-luna').scenario.eligibleCandidateTuples = ['gpt-5.6-luna/low'];
-	assert.ok(validateWorkflow(contract, selfAssertedCandidate, false).errors.includes('EVALUATION_CASE_INVALID:candidate-luna'));
+	assert.ok(validateWorkflow(contract, selfAssertedCandidate).errors.includes('EVALUATION_CASE_INVALID:candidate-luna'));
 	const unqualifiedCandidate = parseStrictJson(JSON.stringify(contract));
 	unqualifiedCandidate.historicalBap84.candidatePromotions[0].qualification = 'fixture-asserted';
-	assert.ok(validateWorkflow(unqualifiedCandidate, evaluations, false).errors.includes('CONTRACT_SCHEMA_INVALID'));
+	assert.ok(validateWorkflow(unqualifiedCandidate, evaluations).errors.includes('CONTRACT_SCHEMA_INVALID'));
 });
 
 test('external evaluation routes exact-lock nested fields and dataset-only coverage', () => {
 	const corrupted = parseStrictJson(JSON.stringify(evaluations));
 	corrupted.cases.find((entry) => entry.caseId === 'worker-analysis').expectedRoute.selectedResourceIds[1] = 'codegraph-index';
-	assert.ok(validateWorkflow(contract, corrupted, false).errors.includes('EXPECTED_ROUTE_MISMATCH:worker-analysis'));
+	assert.ok(validateWorkflow(contract, corrupted).errors.includes('EXPECTED_ROUTE_MISMATCH:worker-analysis'));
 	const omitted = parseStrictJson(JSON.stringify(evaluations));
 	omitted.cases = omitted.cases.filter((entry) => entry.caseId !== 'runtime-unverified');
-	assert.ok(validateWorkflow(contract, omitted, false).errors.includes('COVERAGE_MISSING:runtime:unverified'));
+	assert.ok(validateWorkflow(contract, omitted).errors.includes('COVERAGE_MISSING:runtime:unverified'));
 });
 
 test('handoffs are compact, closed, and cannot carry raw sensitive material', () => {

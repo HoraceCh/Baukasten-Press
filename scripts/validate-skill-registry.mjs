@@ -1,8 +1,15 @@
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const scriptPath = fileURLToPath(import.meta.url);
+export const repositoryRoot = path.resolve(path.dirname(scriptPath), '..');
 const FIXTURE_ROOT_SEGMENTS = ['docs', 'fixtures'];
 const EXPECTED_FIXTURE_DIRECTORIES = ['skill-evidence', 'skill-lineage', 'skill-manifest', 'skill-trust-env'];
+const EXPECTED_COMPLEXITY_SKILLS = new Map([
+	['complexity-review', ['DietrichGebert/ponytail', 'v4.8.4', 'bc9ee949d5f439e8b9f3bb92c6d6d3d1e6ebd324', 'MIT', 'docs/AGENCY_AGENTS_ADOPTION.md', 'read-only by default', 'delete', 'stdlib', 'native', 'yagni', 'shrink', '"findings"', 'subordinate']],
+	['complexity-audit', ['DietrichGebert/ponytail', 'v4.8.4', 'bc9ee949d5f439e8b9f3bb92c6d6d3d1e6ebd324', 'MIT', 'docs/AGENCY_AGENTS_ADOPTION.md', 'read-only by default', '"impact"', '"findings"', '"mutationsPerformed": 0', 'subordinate']],
+]);
 
 function joinPath(root, ...segments) {
 	return path.resolve(root, ...segments);
@@ -711,8 +718,8 @@ async function validateFixtureHarness(repositoryRoot, errors, stats) {
 	}
 }
 
-async function validateGovernedSkillManifests(repositoryRoot, errors, stats) {
-	const skillsRoot = joinPath(repositoryRoot, '.agents', 'skills');
+async function validateGovernedSkillManifests(root, errors, stats) {
+	const skillsRoot = joinPath(root, '.agents', 'skills');
 	let directories = [];
 	try {
 		directories = (await readdir(skillsRoot, { withFileTypes: true }))
@@ -726,22 +733,56 @@ async function validateGovernedSkillManifests(repositoryRoot, errors, stats) {
 	const seenSkillIds = new Map();
 	const governedManifests = [];
 	for (const directoryName of directories) {
+		const manifestLabel = `.agents/skills/${directoryName}/skill.manifest.json`;
 		const manifestPath = joinPath(skillsRoot, directoryName, 'skill.manifest.json');
-		let manifest;
+		let manifestText;
 		try {
-			manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+			manifestText = await readFile(manifestPath, 'utf8');
 		} catch {
+			errors.push(`${manifestLabel}: D2 ungoverned skill directory .agents/skills/${directoryName}/ is missing skill.manifest.json.`);
 			continue;
 		}
+		let manifest;
+		try {
+			manifest = JSON.parse(manifestText);
+		} catch (error) {
+			errors.push(`${manifestLabel}: D2 malformed skill.manifest.json (${error.message}).`);
+			continue;
+		}
+		const skillDocLabel = `.agents/skills/${directoryName}/SKILL.md`;
+		let skillDocText;
+		try {
+			skillDocText = await readFile(joinPath(skillsRoot, directoryName, 'SKILL.md'), 'utf8');
+		} catch (error) {
+			errors.push(`${skillDocLabel}: D2 governed skill missing sibling SKILL.md (${error.message}).`);
+			continue;
+		}
+		if (!new RegExp(`^name:\\s*${directoryName}\\s*$`, 'm').test(skillDocText)) {
+			errors.push(`${skillDocLabel}: frontmatter name mismatch.`);
+		}
+		if (!/^description:\s*\S/m.test(skillDocText)) {
+			errors.push(`${skillDocLabel}: missing description.`);
+		}
+		const markers = EXPECTED_COMPLEXITY_SKILLS.get(directoryName);
+		if (markers) {
+			for (const marker of markers) {
+				if (!skillDocText.includes(marker)) {
+					errors.push(`${skillDocLabel}: missing required marker ${marker}.`);
+				}
+			}
+		}
 		stats.governedSkills += 1;
-		const label = `.agents/skills/${directoryName}/skill.manifest.json`;
-		const structurallyValid = evaluateManifest(manifest, errors, label);
+		const structurallyValid = evaluateManifest(manifest, errors, manifestLabel);
 		if (!structurallyValid) continue;
-		governedManifests.push({ manifest, label });
+		const expectedManifestPath = `.agents/skills/${directoryName}/`;
+		if (manifest.path !== expectedManifestPath) {
+			errors.push(`${manifestLabel}: D6 manifest.path must equal ${expectedManifestPath}; found ${JSON.stringify(manifest.path)}.`);
+		}
+		governedManifests.push({ manifest, label: manifestLabel });
 		if (seenSkillIds.has(manifest.skill_id)) {
-			errors.push(`${label}: D1 duplicate stable identifier ${manifest.skill_id} (also claimed by ${seenSkillIds.get(manifest.skill_id)}).`);
+			errors.push(`${manifestLabel}: D1 duplicate stable identifier ${manifest.skill_id} (also claimed by ${seenSkillIds.get(manifest.skill_id)}).`);
 		} else {
-			seenSkillIds.set(manifest.skill_id, label);
+			seenSkillIds.set(manifest.skill_id, manifestLabel);
 		}
 	}
 	const governedSkillIds = new Set(governedManifests.map(({ manifest }) => manifest.skill_id));
@@ -845,13 +886,34 @@ function runSelfTestProbes(errors) {
 	probe('A4 unknown required environment state', unknownEnvironmentDetected);
 }
 
-export async function validateSkillRegistry(repositoryRoot) {
+export async function validateSkillRegistry(root = repositoryRoot) {
 	const errors = [];
 	const stats = { governedSkills: 0, fixturesChecked: 0 };
 
-	await validateGovernedSkillManifests(repositoryRoot, errors, stats);
-	await validateFixtureHarness(repositoryRoot, errors, stats);
+	await validateGovernedSkillManifests(root, errors, stats);
+	await validateFixtureHarness(root, errors, stats);
 	runSelfTestProbes(errors);
 
 	return { errors, stats };
+}
+
+export async function main(argumentsList = process.argv.slice(2)) {
+	if (argumentsList.length !== 0) {
+		process.stderr.write('Skill registry validation failed: unexpected arguments.\n');
+		return 1;
+	}
+	const result = await validateSkillRegistry(repositoryRoot);
+	if (result.errors.length > 0) {
+		process.stderr.write('Skill registry validation failed:\n');
+		for (const error of result.errors) {
+			process.stderr.write(`- ${error}\n`);
+		}
+		return 1;
+	}
+	process.stdout.write(`Skill registry valid: ${result.stats.governedSkills} governed skills, ${result.stats.fixturesChecked} governance fixtures checked.\n`);
+	return 0;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
+	process.exitCode = await main();
 }

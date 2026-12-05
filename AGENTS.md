@@ -8,14 +8,18 @@
 - Do not modify `Baukasten_Nexus`, its `.obsidian` configuration, `98 Publish`, or user notes unless a later task explicitly authorizes a precise write scope.
 - Do not implement a publishing destination, provider call, credential store, or local Agent execution contract before its interface is approved.
 
-## Codex ownership and routing
+## Adaptive governance and ownership
 
-- The five registered project owners are `press_system_architect`, `publication_contract_guardian`, `agent_runtime_security_engineer`, `press_app_implementer`, and `qa_release_reviewer`.
-- Assign exactly one primary owner per task and follow [docs/AGENT_ROUTING.md](docs/AGENT_ROUTING.md).
-- Resolve model bindings through the Central Model Registry snapshot after choosing the capability level. Admit only the task's selected context and keep deterministic work at L0.
-- Every development harness follows the same ownership and write boundaries. Use the active Registry route for model dispatch. Historical evaluation output is evidence only. A harness without verified runtime identity can contribute deterministic work and read-only findings.
-- Read-only specialists define their contracts before `press_app_implementer` performs dependent implementation. Final QA remains independent and read-only.
-- Write-capable work is serial. Parallelism is limited to independent read-only investigation, and direct children must not recursively fan out.
+- Project-local Agent execution follows BP-GOV-03 ([docs/ADAPTIVE_AGENT_GOVERNANCE.md](docs/ADAPTIVE_AGENT_GOVERNANCE.md)) with Codex as the primary Harness.
+- The five registered Canonical Owners are `press_system_architect`, `publication_contract_guardian`, `agent_runtime_security_engineer`, `press_app_implementer`, and `qa_release_reviewer`.
+- Assign exactly one primary owner per task and follow [docs/AGENT_ROUTING.md](docs/AGENT_ROUTING.md). Tasks do not require all five owners to be invoked or online simultaneously.
+- Role definitions, models, Skills, and alternate harnesses do not grant permissions. Effective permission is `Parent Capability ∩ Task Scope ∩ Runtime Capability`.
+- Execution modes are separated into Research, Development, Integration, and Release; crossing into external or repository side effects requires explicit authorization for each action.
+- Global Read-only Admission is retired as a blanket development prerequisite (historical Stage 0.1 recorded `READ-ONLY ADMISSION = BLOCKED`; Stage 0.2 Windows Sandbox recovery is an optional runtime improvement). Strict non-write verification remains required where a task or R3 review demands it (via read-only context or immutable patch/snapshot review).
+- Resolve model bindings through the Central Model Registry snapshot after choosing the capability level (`config/model-registry.snapshot.json`), keeping deterministic work at L0. Model execution beyond L0 remains `RUNTIME_CAPABILITY_UNVERIFIED` until a trusted harness adapter supplies attested identity.
+- Read-only specialists settle contracts they own before `press_app_implementer` performs dependent implementation. Risk-tiered QA (R0–R3) keeps R2/R3 independent and preserves Git Safety's independent QA gate for every governed commit.
+- Write-capable work follows `Single Canonical Worktree + Serialized Write Execution`. Parallelism is limited to independent read-only investigation, and direct children must not recursively fan out.
+- Serena (`.serena/`) is an optional LSP/navigation utility only; never expose Serena editing tools during R3 independent review. OpenCode and OMO active governance integrations are retired.
 - Agent registration grants no provider, credential, publication, repository, external-system, or vault authority.
 - Third-party Agency Agents are advisory provenance only. Never globally install or dynamically import upstream agents into this project.
 - Current project-local contracts override upstream content.
@@ -24,13 +28,13 @@
 
 - After the BAP-38 commit, [config/git-safety-contract.json](config/git-safety-contract.json) and [docs/GIT_SAFETY.md](docs/GIT_SAFETY.md) govern Git command classification. Repository identity remains the environment contract; BAP-42 validation remains required evidence.
 - Read-only commands use the recognized `rtk` forms. Ambiguous commands, wrappers, aliases, evaluator shells, `GIT_*` overrides, and indirect script mutations fail closed.
-- Only `press_app_implementer` may make an approved implementation mutation. It needs explicit operation authority, a live BAP issue, exact-path or reviewed patch staging, cached name/status/stat/check/full-diff evidence, focused validation, independent QA, and Linear completion evidence. Preserve unrelated tracked and untracked work.
+- Only `press_app_implementer` may make an approved implementation mutation. It needs explicit operation authority, a live BAP issue, exact-path or reviewed patch staging, cached name/status/stat/check/full-diff evidence, focused validation, independent QA, and Linear completion evidence (persisted by the authorized Governance Plane when the Execution Plane lacks Linear write access). Preserve unrelated tracked and untracked work.
 - Specialists, QA, release review, and Agent registration are read-only roles. Routing does not grant sandbox, Git, delivery, provider, vault, or publication authority.
-- Delivery actions, including push, remote branches, pull requests, rulesets, and protected-main changes, require separate operation-specific authority and BAP-39 checks; direct-main delivery is denied. The BAP-38 commit itself is made under the previously committed governance.
+- Delivery actions, including push, remote branches, pull requests, rulesets, and protected-main changes, require separate operation-specific authority and BAP-39 checks; direct-main delivery is denied.
 
 ## Skill Governance v2
 
-Project-local Skills under `.agents/skills/` are governed by the frozen BAP-50–55 contracts via [docs/SKILL_REGISTRY.md](docs/SKILL_REGISTRY.md) and [docs/SKILL_ADMISSION_ROUTING.md](docs/SKILL_ADMISSION_ROUTING.md). Before relying on a Skill, run its admission preflight (identity, trust, availability, environment compatibility); directory presence alone is not admission. Precedence for Skill guidance follows this document and the frozen contracts as ordered in docs/SKILL_ADMISSION_ROUTING.md. Skill changes go through the controlled admission workflow there: Agents propose candidates, named owners decide.
+Project-local Skills under `.agents/skills/` are governed independently by the frozen BAP-50–55 contracts via [docs/SKILL_REGISTRY.md](docs/SKILL_REGISTRY.md) and [docs/SKILL_ADMISSION_ROUTING.md](docs/SKILL_ADMISSION_ROUTING.md), and validated via `npm run validate:skills`. Only the three governed Skills (`baukasten-press-ui`, `complexity-review`, `complexity-audit`) are active under `.agents/skills/`. Before relying on a Skill, run its admission preflight (identity, trust, availability, environment compatibility); directory presence alone is not admission. Precedence for Skill guidance follows BP-GOV-03 and the frozen contracts as ordered in `docs/SKILL_ADMISSION_ROUTING.md`. Skill changes go through the controlled admission workflow there: Agents propose candidates, named owners decide.
 
 ## Canonical UI direction
 
@@ -39,14 +43,12 @@ Project-local Skills under `.agents/skills/` are governed by the frozen BAP-50�
 - The visual direction is the Horace Linear-style adaptation described in the canonical document: compact, precise, low-ornament, hairline-defined, and state-forward.
 - Preserve Obsidian's own interaction language. Linear-style geometry and hierarchy must not make the plugin look detached from the host application.
 
-## Approved supporting UI skills
+## UI skill boundaries
 
 - `baukasten-press-ui` remains the primary UI workflow and design authority.
-- Use `fixing-accessibility` for focused accessible-name, keyboard, focus, semantics, form-error, announcement, contrast, and reduced-motion review.
-- Use `fixing-motion-performance` only when actual animation or transition code needs performance analysis.
-- Use `review-animations` only for a strict review of retained motion after the canonical design has established that the motion is necessary.
-- Supporting Skills are advisory and subordinate to this file and `docs/design/UI_DESIGN.md`. They must not add dependencies, introduce React/Tailwind/web component systems, expand file scope, change publication behavior, or override Obsidian-native theming.
-- When a supporting Skill conflicts with the canonical “short, functional, minimal motion” direction, the canonical project rule wins. Prefer deleting unnecessary motion.
+- `complexity-review` and `complexity-audit` are the other two governed active Skills in `.agents/skills/` and remain subordinate to `AGENTS.md`, `docs/design/UI_DESIGN.md`, and canonical project contracts.
+- Unpinned third-party UI reference directories (`fixing-accessibility`, `fixing-motion-performance`, `review-animations`) are **INELIGIBLE** under BAP-51/BAP-57 and have been archived under [docs/archive/unadmitted-skills/](docs/archive/unadmitted-skills/README.md). Do not treat them as active or approved Skills unless formally imported with immutable upstream pins and governed manifests.
+- Accessibility, contrast, reduced motion, forced colors, and minimal-motion discipline remain mandatory via `docs/design/UI_DESIGN.md` and `baukasten-press-ui`.
 
 ## Obsidian theme contract
 

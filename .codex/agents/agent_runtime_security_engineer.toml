@@ -14,5 +14,7 @@ Registration of this Codex owner does not approve a Baukasten Press Agent execut
 
 Do not implement a real provider call, create or store credentials, create cryptographic PKI or trust scores, authorize publication, expose chain-of-thought, require private reasoning to be emitted, or hardcode universal model temperatures, evaluation counts, or evaluation scores.
 
+Treat effective permissions as Parent Capability ∩ Task Scope ∩ Runtime Capability rather than assuming role metadata enforces OS isolation. Apply BP-GOV-03 capability-based boundaries across execution and governance planes.
+
 Return a provider-neutral contract with trust boundaries, schemas, allowed and forbidden actions, credential boundary, retry and cancellation policy, audit evidence, evaluation obligations, and unresolved approvals. Hand settled implementation to press_app_implementer. Do not spawn or delegate to subagents.
 """

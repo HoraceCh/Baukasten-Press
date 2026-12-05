@@ -12,7 +12,6 @@ import { parseStrictJson } from '../scripts/validate-environment.mjs';
 const executeFile = promisify(execFile);
 const policy = parseStrictJson(await readFile(policyPath, 'utf8'));
 const packageText = await readFile(path.join(repositoryRoot, 'package.json'), 'utf8');
-const opencodeText = await readFile(path.join(repositoryRoot, 'opencode.jsonc'), 'utf8');
 const manifest = parseStrictJson(packageText);
 const exactNpmRun = async (command, argumentsList) => {
 	assert.equal(command, 'npm'); assert.deepEqual(argumentsList, ['--version']); return '11.19.1';
@@ -195,9 +194,19 @@ test('nested Git-safety environment validation accepts only the minimized exact 
 	assert.equal(await auditRepository({ npmRun: exactNpmRun, environment, environmentRun: exactCiRun(), run: failure, environmentPlatform: 'linux' }), 'COMMAND_FAILED');
 });
 
-test('repository audit rejects wildcard OpenCode Git permissions without exposing configuration', async () => {
-	const result = await auditRepository({ npmRun: exactNpmRun, readText: async (file) => file.endsWith('opencode.jsonc') ? opencodeText.replace('"rtk git status": "allow"', '"rtk git status*": "allow"') : readFile(file, 'utf8') });
-	assert.equal(result, 'ENVIRONMENT_CONTRACT_INVALID');
+test('repository audit rejects re-tracked retired OpenCode files and preserves deletion guardrails', async () => {
+	for (const retiredPath of ['opencode.jsonc', '.opencode/config.jsonc']) {
+		const result = await auditRepository({ npmRun: exactNpmRun, run: async (_command, args) => args[0] === 'ls-files' ? { stdout: `version-bump.mjs\n${retiredPath}` } : args[0] === 'config' ? Promise.reject(Object.assign(new Error('absent'), { code: 1 })) : { stdout: '' } });
+		assert.equal(result, 'TRACKED_SURFACE_INVALID');
+	}
+	for (const ignoredArtifact of ['main.js', '.npm-cache/x']) {
+		const result = await auditRepository({ npmRun: exactNpmRun, run: async (_command, args) => args[0] === 'ls-files' ? { stdout: `version-bump.mjs\n${ignoredArtifact}` } : args[0] === 'status' ? { stdout: ` D ${ignoredArtifact}` } : args[0] === 'config' ? Promise.reject(Object.assign(new Error('absent'), { code: 1 })) : { stdout: '' } });
+		assert.equal(result, 'TRACKED_SURFACE_INVALID');
+	}
+	for (const stagedStatus of ['AD opencode.jsonc', 'MD opencode.jsonc']) {
+		const result = await auditRepository({ npmRun: exactNpmRun, run: async (_command, args) => args[0] === 'ls-files' ? { stdout: 'version-bump.mjs\nopencode.jsonc' } : args[0] === 'status' ? { stdout: stagedStatus } : args[0] === 'config' ? Promise.reject(Object.assign(new Error('absent'), { code: 1 })) : { stdout: '' } });
+		assert.equal(result, 'TRACKED_SURFACE_INVALID');
+	}
 });
 
 test('indirect caller audit denies undeclared or dynamic Git surfaces without exposing their text', async () => {

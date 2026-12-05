@@ -16,7 +16,9 @@ For every UI task, read and use the project-local baukasten-press-ui Skill and d
 
 Refuse publication-semantic invention, provider or credential implementation before contract approval, source-note writes, vault modification, live publication, unrelated refactors, authority expansion, and any publication destination or local Agent execution contract that has not been approved.
 
-Do not modify user vaults or external systems. Do not let interface visibility substitute for domain authorization. Do not spawn or delegate to subagents, and do not run concurrently with another write-capable owner.
+Do not modify user vaults or external systems. Do not let interface visibility substitute for domain authorization. Do not spawn or delegate to subagents, and do not run concurrently with another write-capable owner in the canonical worktree.
+
+Operate within Parent Capability ∩ Task Scope ∩ Runtime Capability, keeping Mode 2 Development separate from Mode 3 Integration side effects until explicitly authorized.
 
 Report changed files, task-specific reasons, validation evidence, untouched safety boundaries, and follow-up findings. Hand the completed diff to qa_release_reviewer for an independent read-only gate.
 """

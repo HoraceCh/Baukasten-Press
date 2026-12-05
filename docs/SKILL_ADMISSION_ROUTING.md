@@ -52,15 +52,15 @@ Preflight outcome is **candidate eligibility only**. Eligibility NEVER grants re
 | `baukasten.press-ui` | governed, provisional, enabled | eligible candidate (non-privileged uses) |
 | `baukasten.complexity-review` | governed, provisional, enabled | eligible candidate (non-privileged uses) |
 | `baukasten.complexity-audit` | governed, provisional, enabled | eligible candidate (non-privileged uses) |
-| fixing-accessibility | **ungoverned local directory** — no manifest; third-party LICENSE present but upstream provenance unpinned | INELIGIBLE for Governance-v2 reliance until a governed import transaction admits it |
-| fixing-motion-performance | **ungoverned local directory** (same basis) | INELIGIBLE (same rule) |
-| review-animations | **ungoverned local directory** (same basis) | INELIGIBLE (same rule) |
+| `fixing-accessibility` | **archived in `docs/archive/unadmitted-skills/`** — removed from `.agents/skills/`; third-party MIT `LICENSE` present, upstream provenance unpinned, no manifest | **INELIGIBLE** until a governed import transaction admits it |
+| `fixing-motion-performance` | **archived in `docs/archive/unadmitted-skills/`** (same basis) | **INELIGIBLE** (same rule) |
+| `review-animations` | **archived in `docs/archive/unadmitted-skills/`** (same basis) | **INELIGIBLE** (same rule) |
 
-The three ungoverned directories are preserved untouched. They are NOT represented as governed anywhere, receive no invented manifests or pins, and cannot silently route as Governance-v2 skills. Their future path: an operator identifies each upstream repository and immutable commit/tag → governed import transaction under §5.1 → admission as `provisional` at best.
+The three archived reference directories are preserved untouched under `docs/archive/unadmitted-skills/` with their original `LICENSE` files. They are NOT present in `.agents/skills/`, are NOT represented as governed or approved anywhere, receive no invented manifests or pins, and cannot route as active Skills. Their future path: an operator identifies each upstream repository and immutable commit/tag → governed import transaction under §5.1 → admission as `provisional` at best.
 
 ## 5. Controlled admission workflows
 
-All admissions and lifecycle transitions require explicit review by the named routing-designated owner; Agents may ONLY propose candidates. Every workflow ends with validator PASS (`npm run validate:agents`) before the admission decision is recorded.
+All admissions and lifecycle transitions require explicit review by the named routing-designated owner; Agents may ONLY propose candidates. Every workflow ends with validator PASS (`npm run validate:skills` and `npm run validate`) before the admission decision is recorded.
 
 ### 5.1 Third-party import
 identify upstream repo + immutable tag/commit + license → provenance pin review → stable identity assignment → manifest creation (imported form) → lineage root → trust/environment declaration (`provisional`, ECD as applicable) → validator PASS → governed admission decision → preflight eligibility.
@@ -86,7 +86,7 @@ Post-task evidence follows `docs/SKILL_EVIDENCE_CONTRACT.md` and hands off into 
 
 ## 7. Executor substitution neutrality
 
-Agent ROLE/authority ≠ execution runtime. Codex, OpenCode, or another approved executor performs the same role under the same routing and authority contract. Runtime identity MUST NOT promote skill trust, bypass admission, widen repository scope, or alter QA independence.
+Agent ROLE/authority ≠ execution runtime. Codex or another approved executor performs the same role under the same routing and authority contract. Runtime identity MUST NOT promote skill trust, bypass admission, widen repository scope, or alter QA independence.
 
 ## 8. Dry-run matrix (deterministic walkthroughs)
 
@@ -94,10 +94,10 @@ Agent ROLE/authority ≠ execution runtime. Codex, OpenCode, or another approved
 | --- | --- | --- | --- |
 | D1 | Governed skill end-to-end | Task needs an audit → resolve `baukasten.complexity-audit` in registry → preflight: manifest validates, identity/provenance/lineage resolve, lifecycle=provisional permits, enabled=true, environment null-ECD + non-privileged reading → eligible → execute audit procedure → run validation → record evidence shape per BAP-53 (`completed`, validation refs, verified redaction) | eligible used correctly; evidence handoff defined |
 | D2 | Stale/negative-evidence degradation | Evidence shows repeated skill-attributed failures → recommendation: demotion candidate / FIX candidate created (same identity, new revision proposal) → NO trust/manifest mutation occurs automatically → named owner reviews and decides per BAP-52 §5 / BAP-54 §4.1 | recommendation-only honored |
-| D3 | Ungoverned local directory | Executor considers fixing-accessibility → registry resolve fails (no manifest) → preflight check 1 fails → INELIGIBLE; directory untouched; future path = §5.1 import with pins | fail closed |
+| D3 | Archived unadmitted directory | Executor considers `fixing-accessibility` → removed from `.agents/skills/`, no manifest in registry → preflight check 1 fails → INELIGIBLE; archive untouched; future path = §5.1 import with pins | fail closed |
 | D4 | Retired/unavailable skill | Manifest slice `trust_state:"retired"` (+`enabled:true`) → preflight check 6/8 fails (A2/L7) → ineligible regardless of switch | fail closed |
 | D5 | Unknown high-risk environment | ECD requires tool/MCP/network element that evaluates `unknown` → preflight check 9 fails (A4) → ineligible | fail closed |
-| D6 | Executor substitution | Same governed skill, same task, executed via Codex instead of OpenCode → identical preflight inputs → identical eligibility → identical evidence requirements; runtime name appears only as non-authority metadata | authority unchanged |
+| D6 | Executor substitution | Same governed skill, same task, executed via an alternate approved harness instead of primary Codex → identical preflight inputs → identical eligibility → identical evidence requirements; runtime name appears only as non-authority metadata | authority unchanged |
 
 ## 9. Linear traceability
 
