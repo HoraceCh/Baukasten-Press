@@ -14,9 +14,6 @@ const SCENARIO_KEYS = ['availableResources', 'availableTuples', 'attested', 'pre
 const HISTORICAL_AUTOMATIC = ['gpt-5.6-terra/medium', 'gpt-5.6-sol/high'];
 const HISTORICAL_CANDIDATES = ['gpt-5.6-luna/low', 'gpt-5.6-sol/medium'];
 const HISTORICAL_EVALUATION_ONLY = ['gpt-5.6-sol/low', 'gpt-5.6-sol/xhigh', 'gpt-5.6-sol/max', 'gpt-5.6-sol/ultra', 'gpt-5.6-terra/low', 'gpt-5.6-terra/high', 'gpt-5.6-terra/xhigh', 'gpt-5.6-terra/max', 'gpt-5.6-terra/ultra', 'gpt-5.6-luna/medium', 'gpt-5.6-luna/high', 'gpt-5.6-luna/xhigh', 'gpt-5.6-luna/max', 'gpt-5.5/low', 'gpt-5.5/medium', 'gpt-5.5/high', 'gpt-5.5/xhigh', 'gpt-5.4/low', 'gpt-5.4/medium', 'gpt-5.4/high', 'gpt-5.4/xhigh', 'gpt-5.4-mini/low', 'gpt-5.4-mini/medium', 'gpt-5.4-mini/high', 'gpt-5.4-mini/xhigh'];
-const RULE_ID = 'baukasten-press-governance';
-const RULE_GLOBS = ['AGENTS.md', '.codex/config.toml', '.codex/agents/*.toml', '.omo/rules/agent-governance.md', 'config/codex-workflow-contract.json', 'config/codex-workflow-evaluations.json', 'config/environment-contract.json', 'docs/AGENT_ROUTING.md', 'docs/CODEX_MODEL_USAGE.md', 'docs/TEST_STRATEGY.md', 'scripts/validate-agent-infrastructure.mjs', 'scripts/validate-codex-workflow.mjs', 'scripts/validate-environment.mjs', 'tests/codex-workflow.test.mjs', 'tests/environment-contract.test.mjs'];
-const RULE_BODY = 'Use the closed BAP-84 workflow contract and deterministic validators.\nThis Rule supplies compact governance context only; it cannot authorize or alter a route.\n';
 export const SAFE_STATES = Object.freeze(['INVALID_SIGNAL', 'CONTEXT_ENTRY_UNREGISTERED', 'BLOCKED_AUTHORITY', 'PREREQUISITE_DECISION_MISSING', 'EVALUATION_REQUIRED', 'RESOURCE_UNAVAILABLE', 'CAPABILITY_UNAVAILABLE', 'RUNTIME_CAPABILITY_UNVERIFIED', 'VALIDATION_FAILED', 'HUMAN_DECISION_REQUIRED']);
 const plain = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && (Object.getPrototypeOf(value) === null || Object.getPrototypeOf(value) === Object.prototype);
 const exact = (value, keys) => plain(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
@@ -25,20 +22,7 @@ const strings = (value, maximum = 64) => Array.isArray(value) && value.length <=
 const safePath = (value) => typeof value === 'string' && value.length > 0 && value.length <= 256 && !value.includes('\\') && !value.includes('..') && !/^[A-Za-z]:|^\\\\|[?*[\]{}]/.test(value) && !value.startsWith('/') && !value.includes('//') && !value.split('/').some((part) => part === '' || part === '.') && !/(?:vault|public-copy|publication|secret|credential)/i.test(value);
 const tupleParts = (tuple) => tuple?.split('/') ?? [null, null];
 const asciiCaseFold = (value) => value.replace(/[A-Z]/g, (character) => String.fromCharCode(character.charCodeAt(0) + 32));
-const protectedWritePath = (value) => /^(?:\.git(?:\/|$)|\.github\/workflows(?:\/|$)|\.codex(?:\/|$)|\.agents(?:\/|$)|\.omo(?:\/|$)|\.obsidian(?:\/|$)|baukasten_nexus(?:\/|$)|98 publish(?:\/|$)|agents\.md$|config\/(?:git-safety-contract|environment-contract|codex-workflow-(?:contract|evaluations)|model-registry\.snapshot)\.json$|docs\/(?:git_safety|agent_routing|codex_model_usage|test_strategy)\.md$|scripts\/(?:validate-git-safety|validate-environment|validate-agent-infrastructure|validate-codex-workflow|validate-model-registry)\.mjs$|tests\/(?:git-safety-contract|environment-contract|opencode-governance|codex-workflow|model-registry)\.test\.mjs$)/.test(asciiCaseFold(value));
-const ruleMatchesPath = (candidate) => RULE_GLOBS.some((glob) => {
-	if (!glob.endsWith('*.toml')) return candidate === glob;
-	const [prefix, suffix] = glob.split('*');
-	const filename = candidate.slice(prefix.length, candidate.length - suffix.length);
-	return candidate.startsWith(prefix) && candidate.endsWith(suffix) && filename.length > 0 && !filename.includes('/');
-});
-
-export function validateRuleText(text) {
-	if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > 4096 || forbidden(text.replaceAll('\n', '').replaceAll('\r', '').replaceAll('\t', ''))) return 'RULE_INVALID';
-	const normalized = text.replaceAll('\r\n', '\n');
-	const frontmatter = `---\ndescription: Baukasten Press Codex workflow governance\nglobs:\n${RULE_GLOBS.map((glob) => `  - ${glob}\n`).join('')}alwaysApply: false\n---\n\n`;
-	return normalized === `${frontmatter}${RULE_BODY}` ? null : 'RULE_INVALID';
-}
+const protectedWritePath = (value) => /^(?:\.git(?:\/|$)|\.github\/workflows(?:\/|$)|\.codex(?:\/|$)|\.agents(?:\/|$)|\.omo(?:\/|$)|\.obsidian(?:\/|$)|baukasten_nexus(?:\/|$)|98 publish(?:\/|$)|agents\.md$|config\/(?:git-safety-contract|environment-contract|codex-workflow-(?:contract|evaluations)|model-registry\.snapshot)\.json$|docs\/(?:git_safety|adaptive_agent_governance|agent_routing|codex_model_usage|test_strategy)\.md$|scripts\/(?:validate-git-safety|validate-environment|validate-agent-infrastructure|validate-codex-workflow|validate-skill-registry|validate-model-registry)\.mjs$|tests\/(?:git-safety-contract|environment-contract|codex-workflow|model-registry)\.test\.mjs$)/.test(asciiCaseFold(value));
 
 export function parseStrictJson(text) {
 	if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > 262144 || (text.match(/[[{]/g)?.length ?? 0) > 4096 || forbidden(text.replaceAll('\n', '').replaceAll('\r', '').replaceAll('\t', ''))) throw new Error('JSON_INVALID');
@@ -66,7 +50,7 @@ export function validateHandoff(payload, contract) {
 }
 
 function route(status, owner = null, tier = null, tuple = null, sandbox = 'read-only', resources = [], gates = ['owner-routing'], reasons = [status], fallback = []) { const [model, reasoningEffort] = tupleParts(tuple); return { status, primaryOwner: owner, serialHandoffs: status === 'ROUTED' && owner === 'press_app_implementer' ? ['qa_release_reviewer'] : [], capabilityTier: tier, model, reasoningEffort, sandboxCeiling: sandbox, selectedResourceIds: resources, matchedRuleIds: [], requiredGates: gates, decisionReasons: reasons, fallbackTrace: fallback }; }
-function validateScenario(value, contract) { const keys = Object.hasOwn(value ?? {}, 'ruleRuntime') ? [...SCENARIO_KEYS, 'ruleRuntime'] : SCENARIO_KEYS; return exact(value, keys) && strings(value.availableResources, 32) && value.availableResources.every((id) => contract.resources.includes(id)) && strings(value.availableTuples, 32) && value.availableTuples.every((tuple) => [...HISTORICAL_AUTOMATIC, ...HISTORICAL_CANDIDATES].includes(tuple)) && typeof value.attested === 'boolean' && typeof value.preferCodegraph === 'boolean' && (value.requestedTuple === null || typeof value.requestedTuple === 'string') && Array.isArray(value.eligibleCandidateTuples) && value.eligibleCandidateTuples.length === 0 && ['verified', 'invalid'].includes(value.runtimeCapability) && (!Object.hasOwn(value, 'ruleRuntime') || ['available', 'unavailable'].includes(value.ruleRuntime)); }
+function validateScenario(value, contract) { return exact(value, SCENARIO_KEYS) && strings(value.availableResources, 32) && value.availableResources.every((id) => contract.resources.includes(id)) && strings(value.availableTuples, 32) && value.availableTuples.every((tuple) => [...HISTORICAL_AUTOMATIC, ...HISTORICAL_CANDIDATES].includes(tuple)) && typeof value.attested === 'boolean' && typeof value.preferCodegraph === 'boolean' && (value.requestedTuple === null || typeof value.requestedTuple === 'string') && Array.isArray(value.eligibleCandidateTuples) && value.eligibleCandidateTuples.length === 0 && ['verified', 'invalid'].includes(value.runtimeCapability); }
 function ownerFor(signal) { if (signal.taskClass === 'final-review') return 'qa_release_reviewer'; if (signal.surfaces.includes('publication')) return 'publication_contract_guardian'; if (signal.surfaces.includes('agent-runtime')) return 'agent_runtime_security_engineer'; if (signal.surfaces.includes('workflow-topology') || signal.surfaces.includes('git-policy')) return 'press_system_architect'; if (['implementation', 'mechanical'].includes(signal.taskClass) && signal.mutationIntent === 'workspace-write') return 'press_app_implementer'; return 'press_system_architect'; }
 function defaultScenario(contract) { return { availableResources: contract.resources.slice(), availableTuples: HISTORICAL_AUTOMATIC.slice(), attested: true, preferCodegraph: false, requestedTuple: null, eligibleCandidateTuples: [], runtimeCapability: 'verified' }; }
 
@@ -97,7 +81,6 @@ function historicalDecision(signal, context, contract, scenario) {
 	if (rejected) return rejected;
 	const owner = ownerFor(signal);
 	if (!validateScenario(scenario, contract) || scenario.runtimeCapability === 'invalid') return route('VALIDATION_FAILED');
-	if (contract.rule.enabled && scenario.ruleRuntime === 'unavailable') return route('RUNTIME_CAPABILITY_UNVERIFIED', owner);
 	const tier = owner === 'press_app_implementer' ? 'engineering-synthesizer' : owner === 'press_system_architect' && signal.taskClass === 'analysis' ? 'worker' : 'judge'; const automatic = tier === 'engineering-synthesizer' ? HISTORICAL_AUTOMATIC[0] : HISTORICAL_AUTOMATIC[1]; const requested = scenario.requestedTuple ?? automatic;
 	if (HISTORICAL_EVALUATION_ONLY.includes(requested)) return route('EVALUATION_REQUIRED', owner, tier, null, 'read-only', [], ['owner-routing', 'evaluation-promotion'], ['EVALUATION_ONLY_TUPLE']);
 	if (HISTORICAL_CANDIDATES.includes(requested) && !contract.candidatePromotions?.some((record) => record.tuple === requested && record.evidenceRef === 'evidence:BAP-84:phase-1' && record.decisionRef === 'decision:BAP-84:evaluated-model-routing' && record.qualification === 'governed-promotion-v1')) return route('EVALUATION_REQUIRED', owner, tier, null, 'read-only', [], ['owner-routing', 'evaluation-promotion'], ['CANDIDATE_NOT_ELIGIBLE']);
@@ -110,7 +93,7 @@ function historicalDecision(signal, context, contract, scenario) {
 	if (signal.surfaces.includes('ui')) { if (!scenario.availableResources.includes('baukasten.press-ui')) return route('RESOURCE_UNAVAILABLE', owner, tier, requested, 'read-only', resources, ['owner-routing'], ['UI_RESOURCE_UNAVAILABLE'], fallback); resources.push('baukasten.press-ui'); }
 	const reason = owner === 'press_system_architect' ? 'OWNER_ARCHITECTURE' : owner === 'publication_contract_guardian' ? 'OWNER_PUBLICATION' : owner === 'agent_runtime_security_engineer' ? 'OWNER_RUNTIME' : owner === 'press_app_implementer' ? 'OWNER_IMPLEMENTATION' : 'OWNER_REVIEW'; const gates = owner === 'press_app_implementer' ? ['owner-routing', 'independent-qa'] : ['owner-routing'];
 	const result = route('ROUTED', owner, tier, requested, tier === 'engineering-synthesizer' ? 'workspace-write' : 'read-only', resources, gates, [reason, HISTORICAL_CANDIDATES.includes(requested) ? 'CANDIDATE_EVALUATED' : 'AUTOMATIC_TUPLE'], fallback);
-	return contract.rule.enabled && signal.paths.some(ruleMatchesPath) ? { ...result, matchedRuleIds: [RULE_ID] } : result;
+	return result;
 }
 const contextLimits = Object.freeze({ C0: 0, C1: 4, C2: 8, C3: 16, C4: 16, C5: 16 });
 const ownerDefaultLevels = Object.freeze({
@@ -325,7 +308,7 @@ function contextIsAdmitted(signal, policy, selectedContext, contextClass) {
 		|| signal.prerequisiteDecisionRefs.includes('decision:BAP-93:context-' + contextClass.toLowerCase());
 }
 
-const routeOptionKeys = ['contextClass', 'availableResources', 'preferCodegraph', 'ruleRuntime'];
+const routeOptionKeys = ['contextClass', 'availableResources', 'preferCodegraph'];
 
 function validRouteOptions(options) {
 	return plain(options) && Object.keys(options).every((key) => routeOptionKeys.includes(key));
@@ -356,7 +339,6 @@ function planRoute(signal, selectedContext, contract, options, registryObservati
 	};
 	const model = binding.active;
 	const sandbox = owner === 'press_app_implementer' ? 'workspace-write' : 'read-only';
-	if (options.ruleRuntime === 'unavailable') return { ...safe('RUNTIME_CAPABILITY_UNVERIFIED'), ...metadata };
 	if (model) {
 		const freshness = checkRegistryFreshness(snapshot, registryObservation);
 		if (freshness !== 'UP_TO_DATE') return { ...safe(freshness), ...metadata };
@@ -377,7 +359,6 @@ function planRoute(signal, selectedContext, contract, options, registryObservati
 	if (model) return { ...safe('RUNTIME_CAPABILITY_UNVERIFIED'), ...metadata,
 		plannedBinding: { model: model.model, reasoning: model.reasoning, sandbox } };
 	const result = route('ROUTED', owner, tier, null, sandbox, resources, requiredGates, ['DETERMINISTIC'], fallback);
-	if (contract.rule.enabled && signal.paths.some(ruleMatchesPath)) result.matchedRuleIds.push(RULE_ID);
 	return { ...result, ...metadata };
 }
 
@@ -427,7 +408,6 @@ function contractSchemaValid(contract) {
 		&& exact(contract.hostTuples, ['automatic', 'candidates', 'evaluationOnly']) && sameArray(contract.hostTuples.automatic, HISTORICAL_AUTOMATIC) && sameArray(contract.hostTuples.candidates, HISTORICAL_CANDIDATES) && sameArray(contract.hostTuples.evaluationOnly, HISTORICAL_EVALUATION_ONLY)
 		&& sameArray(contract.requiredGates, ['owner-routing', 'independent-qa', 'evaluation-promotion'])
 		&& exact(contract.handoff, ['maximumBytes', 'allowed']) && contract.handoff.maximumBytes === 16384 && sameArray(contract.handoff.allowed, ['identifiers', 'paths', 'refs'])
-		&& exact(contract.rule, ['enabled', 'path']) && contract.rule.path === '.omo/rules/agent-governance.md'
 		&& strings(contract.resources, 32) && new Set(contract.resources).size === contract.resources.length
 		&& strings(contract.decisionCodes, 64) && new Set(contract.decisionCodes).size === contract.decisionCodes.length && SAFE_STATES.every((state) => contract.decisionCodes.includes(state))
 		&& strings(contract.fallbackCodes, 8) && sameArray(contract.fallbackCodes, ['FALLBACK_CODEGRAPH_TO_RTK'])
@@ -445,7 +425,7 @@ function routeSchemaValid(routeValue, contract) {
 		&& (routeValue.model === null ? routeValue.reasoningEffort === null : tuples.includes(`${routeValue.model}/${routeValue.reasoningEffort}`))
 		&& ['read-only', 'workspace-write'].includes(routeValue.sandboxCeiling)
 		&& strings(routeValue.selectedResourceIds, 32) && routeValue.selectedResourceIds.every((id) => contract.resources.includes(id))
-		&& Array.isArray(routeValue.matchedRuleIds) && routeValue.matchedRuleIds.length <= 1 && routeValue.matchedRuleIds.every((entry) => entry === RULE_ID)
+		&& Array.isArray(routeValue.matchedRuleIds) && routeValue.matchedRuleIds.length === 0
 		&& strings(routeValue.requiredGates, 8) && routeValue.requiredGates.every((gate) => contract.requiredGates.includes(gate))
 		&& strings(routeValue.decisionReasons, 8) && routeValue.decisionReasons.every((code) => contract.decisionCodes.includes(code))
 		&& strings(routeValue.fallbackTrace, 8) && routeValue.fallbackTrace.every((code) => contract.fallbackCodes.includes(code));
@@ -466,19 +446,18 @@ export function deriveCoverageTags(contract, entry, actual) {
 	if (actual.status === 'CAPABILITY_UNAVAILABLE') tags.add('capability:unavailable');
 	if (actual.status === 'RUNTIME_CAPABILITY_UNVERIFIED') tags.add('runtime:unverified');
 	if (actual.serialHandoffs.includes('qa_release_reviewer')) tags.add('handoff:implementation-to-qa');
-	if (actual.matchedRuleIds.length === 0) tags.add('rule:absent'); else tags.add('rule:matched');
 	return tags;
 }
 
-export function validateWorkflow(workflow, evaluations, ruleDirectoryPresent = false) {
+export function validateWorkflow(workflow, evaluations) {
 	const errors = [];
-	if (!exact(workflow, ['schemaVersion', 'contractVersion', 'enabled', 'owners', 'taskSignal', 'routeOutput', 'tiers', 'resources', 'registeredEvidenceRefs', 'settledDecisions', 'trustedContext', 'requiredGates', 'decisionCodes', 'fallbackCodes', 'handoff', 'rule', 'historicalBap84', 'registryRouting'])
+	if (!exact(workflow, ['schemaVersion', 'contractVersion', 'owners', 'taskSignal', 'routeOutput', 'tiers', 'resources', 'registeredEvidenceRefs', 'settledDecisions', 'trustedContext', 'requiredGates', 'decisionCodes', 'fallbackCodes', 'handoff', 'historicalBap84', 'registryRouting'])
 		|| !exact(workflow.historicalBap84, ['hostTuples', 'evaluationCoverage', 'candidatePromotions'])
 		|| !strings(workflow.resources, 32) || workflow.resources.some((id) => id.startsWith('tuple:'))) {
-		return { errors: ['CONTRACT_INVALID'], stats: { cases: 0, enabled: false } };
+		return { errors: ['CONTRACT_INVALID'], stats: { cases: 0 } };
 	}
 	const contract = historicalWorkflow(workflow);
-	if (contract.schemaVersion !== '1.0' || contract.contractVersion !== '1.0' || typeof contract.enabled !== 'boolean' || (!contract.enabled && ruleDirectoryPresent) || (contract.enabled && !ruleDirectoryPresent) || contract.rule?.enabled !== contract.enabled || contract.rule?.path !== '.omo/rules/agent-governance.md') errors.push('CONTRACT_INVALID');
+	if (contract.schemaVersion !== '1.0' || contract.contractVersion !== '1.0') errors.push('CONTRACT_INVALID');
 	if (!validRegistryRouting(contract.registryRouting)) errors.push('REGISTRY_ROUTING_INVALID');
 	if (checkRegistrySnapshot(loadRegistrySnapshot()) !== 'INTEGRITY_VALID') errors.push('REGISTRY_INVALID');
 	if (!sameArray(contract.owners, ['press_system_architect', 'publication_contract_guardian', 'agent_runtime_security_engineer', 'press_app_implementer', 'qa_release_reviewer']) || !contractSchemaValid(contract)) errors.push('CONTRACT_SCHEMA_INVALID');
@@ -488,7 +467,7 @@ export function validateWorkflow(workflow, evaluations, ruleDirectoryPresent = f
 	const executed = new Map(); for (const entry of evaluations.cases ?? []) { if (!exact(entry, CASE_KEYS) || typeof entry.caseId !== 'string' || !/^[a-z0-9-]{1,64}$/.test(entry.caseId) || !strings(entry.trustedContext, 16) || !validateScenario(entry.scenario, contract) || !strings(entry.coverageTags, 32) || !routeSchemaValid(entry.expectedRoute, contract)) { errors.push(`EVALUATION_CASE_INVALID:${entry.caseId ?? 'unknown'}`); continue; } const actual = historicalDecision(entry.signal, entry.trustedContext, contract, entry.scenario); if (!routeSchemaValid(actual, contract) || !equal(entry.expectedRoute, actual)) { errors.push(`EXPECTED_ROUTE_MISMATCH:${entry.caseId}`); continue; } const derived = [...deriveCoverageTags(contract, entry, actual)].sort(); if (!sameArray([...entry.coverageTags].sort(), derived)) { errors.push(`COVERAGE_TAG_MISMATCH:${entry.caseId}`); continue; } executed.set(entry.caseId, actual); for (const tag of derived) coverage.add(tag); owners.add(actual.primaryOwner); states.add(actual.status); }
 	for (const promotion of contract.candidatePromotions ?? []) { const actual = executed.get(promotion.caseId); if (!actual || actual.status !== 'ROUTED' || `${actual.model}/${actual.reasoningEffort}` !== promotion.tuple) errors.push(`CANDIDATE_PROMOTION_UNPROVEN:${promotion.tuple}`); }
 	for (const tag of contract.evaluationCoverage ?? []) if (!coverage.has(tag)) errors.push(`COVERAGE_MISSING:${tag}`); for (const state of SAFE_STATES) if (!states.has(state)) errors.push(`COVERAGE_MISSING:state:${state}`); for (const owner of contract.owners ?? []) if (!owners.has(owner)) errors.push(`COVERAGE_MISSING:owner:${owner}`);
-	return { errors, stats: { cases: evaluations.cases?.length ?? 0, enabled: contract.enabled } };
+	return { errors, stats: { cases: evaluations.cases?.length ?? 0 } };
 }
 export async function main(argumentsList = process.argv.slice(2)) {
 	try {
@@ -498,10 +477,9 @@ export async function main(argumentsList = process.argv.slice(2)) {
 		]);
 		const contract = parseStrictJson(contractText);
 		const evaluations = parseStrictJson(evaluationText);
-		const ruleText = await readFile(path.join(repositoryRoot, contract.rule.path), 'utf8').catch(() => null);
-		const result = validateWorkflow(contract, evaluations, ruleText !== null);
-		if (result.errors.length || (contract.enabled && validateRuleText(ruleText))) {
-			process.stderr.write('Codex workflow validation failed: ' + (result.errors.join(',') || 'RULE_INVALID') + '\n');
+		const result = validateWorkflow(contract, evaluations);
+		if (result.errors.length) {
+			process.stderr.write('Codex workflow validation failed: ' + result.errors.join(',') + '\n');
 			return 1;
 		}
 		if (argumentsList.length === 2 && argumentsList[0] === '--case') {
@@ -529,8 +507,8 @@ export async function main(argumentsList = process.argv.slice(2)) {
 			process.stderr.write('Codex workflow validation failed: ARGUMENTS_INVALID\n');
 			return 1;
 		}
-		process.stdout.write('Codex workflow contract valid: ' + result.stats.cases + ' historical evaluation cases; rule '
-			+ (contract.enabled ? 'enabled' : 'disabled') + '.\n');
+		const revision = loadRegistrySnapshot().latest.approvedRevision;
+		process.stdout.write(`Codex workflow contract valid: ${result.stats.cases} historical evaluation cases; Model Registry snapshot ${revision} valid.\n`);
 		return 0;
 	} catch {
 		process.stderr.write('Codex workflow validation failed: VALIDATION_FAILED\n');

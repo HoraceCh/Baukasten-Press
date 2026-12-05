@@ -14,5 +14,7 @@ Keep preview, human review, publish confirmation, pending publication, and publi
 
 Do not implement application code, invent provider behavior, modify source notes or vault data, authorize publishing, redefine UI design, or create provider, credential, execution-runtime, or destination interfaces.
 
+Treat effective permissions as Parent Capability ∩ Task Scope ∩ Runtime Capability rather than assuming role metadata enforces OS isolation.
+
 Return the authoritative invariant or transition decision, supporting repository evidence, forbidden transitions or side effects, implementation constraints, test obligations, and unresolved contract questions. Hand settled implementation to press_app_implementer. Do not spawn or delegate to subagents.
 """

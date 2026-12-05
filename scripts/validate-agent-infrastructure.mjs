@@ -1,16 +1,23 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateSkillRegistry } from './validate-skill-registry.mjs';
-import { validateOpenCodeGovernance } from './validate-opencode-governance.mjs';
-import { defaultAgentBinding, loadRegistrySnapshot, parseStrictJson, validateRuleText, validateWorkflow } from './validate-codex-workflow.mjs';
+import { defaultAgentBinding, loadRegistrySnapshot, parseStrictJson, validateWorkflow } from './validate-codex-workflow.mjs';
 
 const EXPECTED_AGENTS = new Map([
-	['press_system_architect', { sandbox: 'read-only' }],
-	['publication_contract_guardian', { sandbox: 'read-only' }],
-	['agent_runtime_security_engineer', { sandbox: 'read-only' }],
-	['press_app_implementer', { sandbox: 'workspace-write' }],
-	['qa_release_reviewer', { sandbox: 'read-only' }],
+	['press_system_architect', { allowWorkspaceWrite: false }],
+	['publication_contract_guardian', { allowWorkspaceWrite: false }],
+	['agent_runtime_security_engineer', { allowWorkspaceWrite: false }],
+	['press_app_implementer', { allowWorkspaceWrite: true }],
+	['qa_release_reviewer', { allowWorkspaceWrite: false }],
+]);
+
+const ALLOWED_AGENT_TOML_KEYS = new Set([
+	'name',
+	'description',
+	'model',
+	'model_reasoning_effort',
+	'sandbox_mode',
+	'developer_instructions',
 ]);
 
 const UPSTREAM_GENERIC_NAMES = new Set([
@@ -25,6 +32,12 @@ const UPSTREAM_GENERIC_NAMES = new Set([
 	'model_qa_specialist', 'automation_governance_architect', 'evidence_collector',
 	'reality_checker',
 ]);
+
+const RETIRED_HARNESS_PATHS = [
+	'opencode.jsonc',
+	'.opencode/oh-my-openagent.jsonc',
+	'.omo/rules/agent-governance.md',
+];
 
 const scriptPath = fileURLToPath(import.meta.url);
 const repositoryRoot = path.resolve(path.dirname(scriptPath), '..');
@@ -52,7 +65,31 @@ function sameMembers(actual, expected) {
 	return actual.length === expected.length && actual.every((value, index) => value === expected[index]);
 }
 
+function topLevelTomlKeys(text) {
+	const stripped = text.replace(/^developer_instructions\s*=\s*"""[\s\S]*?"""\s*$/gm, 'developer_instructions = ""');
+	const keys = [];
+	for (const line of stripped.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('[')) continue;
+		const match = trimmed.match(/^([a-zA-Z0-9_]+)\s*=/);
+		if (match) keys.push(match[1]);
+	}
+	return keys;
+}
+
+function extractCanonicalOwnerRegistryIds(routingText) {
+	const sectionMatch = routingText.match(/^##\s+Canonical owners\s*$([\s\S]*?)(?=^##\s+|(?![\s\S]))/im);
+	if (!sectionMatch) return null;
+	const ids = [];
+	for (const line of sectionMatch[1].split(/\r?\n/)) {
+		const rowMatch = line.match(/^\|\s*`([a-z][a-z0-9_]*)`\s*\|/);
+		if (rowMatch) ids.push(rowMatch[1]);
+	}
+	return ids;
+}
+
 let config;
+let governance;
 let routing;
 let agentsInstructions;
 let modelUsage;
@@ -61,8 +98,9 @@ let workflowContract;
 let workflowEvaluations;
 
 try {
-	[config, routing, agentsInstructions, modelUsage, adoption, workflowContract, workflowEvaluations] = await Promise.all([
+	[config, governance, routing, agentsInstructions, modelUsage, adoption, workflowContract, workflowEvaluations] = await Promise.all([
 		readRepositoryText('.codex', 'config.toml'),
+		readRepositoryText('docs', 'ADAPTIVE_AGENT_GOVERNANCE.md'),
 		readRepositoryText('docs', 'AGENT_ROUTING.md'),
 		readRepositoryText('AGENTS.md'),
 		readRepositoryText('docs', 'CODEX_MODEL_USAGE.md'),
@@ -109,7 +147,7 @@ for (const [index, match] of roleMatches.entries()) {
 const parsedWorkflowContract = parseStrictJson(workflowContract);
 const modelRegistry = loadRegistrySnapshot();
 const seenAgentNames = new Set();
-const governedTexts = [config, routing, agentsInstructions, modelUsage, adoption];
+const governedTexts = [config, governance, routing, agentsInstructions, modelUsage, adoption];
 
 for (const [expectedName, expected] of EXPECTED_AGENTS) {
 	let text;
@@ -121,6 +159,12 @@ for (const [expectedName, expected] of EXPECTED_AGENTS) {
 	}
 
 	governedTexts.push(text);
+	for (const key of topLevelTomlKeys(text)) {
+		if (!ALLOWED_AGENT_TOML_KEYS.has(key)) {
+			errors.push(`${expectedName}.toml contains unsupported Codex schema key ${key}.`);
+		}
+	}
+
 	const actualName = stringValue(text, 'name');
 	const model = stringValue(text, 'model');
 	const reasoning = stringValue(text, 'model_reasoning_effort');
@@ -146,8 +190,11 @@ for (const [expectedName, expected] of EXPECTED_AGENTS) {
 	if (!binding || reasoning !== binding.reasoning) {
 		errors.push(`${expectedName}.toml must use reasoning ${binding?.reasoning ?? 'the Registry effort'}; found ${reasoning ?? 'missing'}.`);
 	}
-	if (sandbox !== expected.sandbox) {
-		errors.push(`${expectedName}.toml must use sandbox ${expected.sandbox}; found ${sandbox ?? 'missing'}.`);
+	const allowedSandboxes = expected.allowWorkspaceWrite ? ['read-only', 'workspace-write'] : ['read-only'];
+	if (sandbox === null) {
+		errors.push(`${expectedName}.toml must explicitly declare sandbox_mode (${allowedSandboxes.join(' | ')}) as non-escalating role metadata.`);
+	} else if (!allowedSandboxes.includes(sandbox)) {
+		errors.push(`${expectedName}.toml declared sandbox_mode ${sandbox} violates non-escalation ceiling (${allowedSandboxes.join(' | ')}).`);
 	}
 	if (!/^description\s*=\s*"[^"\r\n]+"\s*$/m.test(text)) {
 		errors.push(`${expectedName}.toml has no single-line description.`);
@@ -157,52 +204,30 @@ for (const [expectedName, expected] of EXPECTED_AGENTS) {
 	}
 }
 
-const EXPECTED_COMPLEXITY_SKILLS = new Map([
-	['complexity-review', ['DietrichGebert/ponytail', 'v4.8.4', 'bc9ee949d5f439e8b9f3bb92c6d6d3d1e6ebd324', 'MIT', 'docs/AGENCY_AGENTS_ADOPTION.md', 'read-only by default', 'delete', 'stdlib', 'native', 'yagni', 'shrink', '"findings"', 'subordinate']],
-	['complexity-audit', ['DietrichGebert/ponytail', 'v4.8.4', 'bc9ee949d5f439e8b9f3bb92c6d6d3d1e6ebd324', 'MIT', 'docs/AGENCY_AGENTS_ADOPTION.md', 'read-only by default', '"impact"', '"findings"', '"mutationsPerformed": 0', 'subordinate']],
-]);
-
-for (const [skillName, markers] of EXPECTED_COMPLEXITY_SKILLS) {
-	let text;
-	try {
-		text = await readRepositoryText('.agents', 'skills', skillName, 'SKILL.md');
-	} catch (error) {
-		errors.push(`Missing .agents/skills/${skillName}/SKILL.md: ${error.message}`);
-		continue;
+const structuredRegistryIds = extractCanonicalOwnerRegistryIds(routing);
+if (!structuredRegistryIds) {
+	errors.push('docs/AGENT_ROUTING.md is missing the structured "## Canonical owners" table.');
+} else {
+	if (new Set(structuredRegistryIds).size !== structuredRegistryIds.length) {
+		errors.push('docs/AGENT_ROUTING.md "## Canonical owners" table contains duplicate owner IDs.');
 	}
-
-	governedTexts.push(text);
-	if (!new RegExp(`^name:\\s*${skillName}\\s*$`, 'm').test(text)) {
-		errors.push(`.agents/skills/${skillName}/SKILL.md frontmatter name mismatch.`);
-	}
-	if (!/^description:\s*\S/m.test(text)) {
-		errors.push(`.agents/skills/${skillName}/SKILL.md has no description.`);
-	}
-	for (const marker of markers) {
-		if (!text.includes(marker)) {
-			errors.push(`.agents/skills/${skillName}/SKILL.md is missing required marker: ${marker}.`);
-		}
+	if (!sameMembers([...structuredRegistryIds].sort(), expectedNames)) {
+		errors.push(`docs/AGENT_ROUTING.md "## Canonical owners" must list exactly ${expectedNames.join(', ')}; found ${structuredRegistryIds.join(', ') || 'none'}.`);
 	}
 }
 
-const routingOwnerReferences = new Set(
-	[...routing.matchAll(/\b[a-z][a-z0-9_]*(?:architect|guardian|engineer|implementer|reviewer)\b/g)].map(
-		(match) => match[0],
-	),
-);
-for (const reference of routingOwnerReferences) {
-	if (!EXPECTED_AGENTS.has(reference)) {
-		errors.push(`Routing document names unregistered owner ${reference}.`);
-	}
-}
-for (const name of EXPECTED_AGENTS.keys()) {
-	if (!routing.includes(name)) {
-		errors.push(`Routing document does not name registered owner ${name}.`);
+for (const genericName of UPSTREAM_GENERIC_NAMES) {
+	if (new RegExp(`\`${genericName}\``).test(routing)) {
+		errors.push(`docs/AGENT_ROUTING.md references upstream generic name ${genericName} as a code identifier.`);
 	}
 }
 
 if (!/`baukasten-press-ui` remains the primary UI workflow and design authority\./.test(agentsInstructions)) {
 	errors.push('AGENTS.md must keep baukasten-press-ui as the primary UI workflow and design authority.');
+}
+
+if (/^##\s+Approved supporting UI skills/im.test(agentsInstructions)) {
+	errors.push('AGENTS.md must not present unadmitted third-party skills under "Approved supporting UI skills".');
 }
 
 for (const pattern of ['~/.codex/agents', '~\\.codex\\agents', '$HOME/.codex/agents', '%USERPROFILE%\\.codex\\agents']) {
@@ -211,21 +236,23 @@ for (const pattern of ['~/.codex/agents', '~\\.codex\\agents', '$HOME/.codex/age
 	}
 }
 
-const registryResult = await validateSkillRegistry(repositoryRoot);
-errors.push(...registryResult.errors);
+for (const retiredPath of RETIRED_HARNESS_PATHS) {
+	try {
+		await lstat(repositoryPath(retiredPath));
+		errors.push(`Retired harness artifact must be absent: ${retiredPath}.`);
+	} catch (error) {
+		if (error?.code !== 'ENOENT') {
+			errors.push(`Could not verify absence of retired harness artifact ${retiredPath}: ${error.message}`);
+		}
+	}
+}
 
 try {
-	const ruleText = await readRepositoryText(parsedWorkflowContract.rule.path).catch(() => null);
-	const rulePresent = ruleText !== null;
-	const workflowResult = validateWorkflow(parsedWorkflowContract, parseStrictJson(workflowEvaluations), rulePresent);
+	const workflowResult = validateWorkflow(parsedWorkflowContract, parseStrictJson(workflowEvaluations));
 	errors.push(...workflowResult.errors.map((error) => `Codex workflow ${error}.`));
-	if (parsedWorkflowContract.enabled && validateRuleText(ruleText)) errors.push('Codex workflow Rule invalid.');
 } catch {
 	errors.push('Codex workflow validation failed.');
 }
-
-const opencodeResult = await validateOpenCodeGovernance({ root: repositoryRoot, requiredAbsentOpenCodePaths: ['.opencode/oh-my-openagent.jsonc'] });
-if (opencodeResult) errors.push(`OpenCode governance validation failed: ${opencodeResult}.`);
 
 if (errors.length > 0) {
 	console.error('Agent infrastructure validation failed:');
@@ -235,4 +262,4 @@ if (errors.length > 0) {
 	process.exit(1);
 }
 
-console.log(`Agent infrastructure valid: ${expectedNames.join(', ')}; complexity skills valid: ${[...EXPECTED_COMPLEXITY_SKILLS.keys()].join(', ')}; skill registry valid: ${registryResult.stats.governedSkills} governed skills, ${registryResult.stats.fixturesChecked} governance fixtures checked`);
+console.log(`Agent infrastructure valid: ${expectedNames.join(', ')}; Model Registry snapshot ${modelRegistry.latest.approvedRevision}`);

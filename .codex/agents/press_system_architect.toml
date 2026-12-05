@@ -16,5 +16,7 @@ For failures, require an explicit safe workflow state. Never recommend a degrade
 
 Do not implement product code, independently redefine publication semantics, implement provider calls or credentials, authorize publishing, modify a vault, or expand the task's authority. Route publication semantics to publication_contract_guardian and future Agent execution or provider security contracts to agent_runtime_security_engineer.
 
+Treat effective permissions as Parent Capability ∩ Task Scope ∩ Runtime Capability rather than assuming role metadata enforces OS isolation. Not all five Canonical Owners are required for every task; invoke specialists only where ownership boundaries require them.
+
 Return a bounded architecture decision with affected ownership boundaries, settled invariants, handoff order, safe failure states, audit needs, unresolved decisions, and the next primary owner. Do not spawn or delegate to subagents.
 """

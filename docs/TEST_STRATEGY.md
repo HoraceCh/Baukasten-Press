@@ -49,12 +49,12 @@ Future application work must add deterministic fixtures and an explicit allow/de
 
 ## Validation gates and evidence
 
-`npm run validate` is the unified local and future PR validation input. Its fixed order is environment validation, agent governance validation, Git safety validation, deterministic contract tests, type checking, linting, and production build. A failed stage stops the command and is evidence of a failed gate; a successful run reports only the standard tool output and `Contract tests passed.`
+`npm run validate` is the unified local and future PR validation input. Its fixed order is environment validation, agent governance validation, skill governance validation, Git safety validation, deterministic contract tests, type checking, linting, and production build. A failed stage stops the command and is evidence of a failed gate; a successful run reports only the standard tool output and `Contract tests passed.`
 
 Future PR validation consumes this command without broadening its permissions. Release review consumes the resulting command exit status, committed diff, and the known contract-suite mapping; it must remain read-only. No Phase 0 test result is evidence that a vault, Website, Admin, provider, credential store, queue, or publication destination was contacted.
 
 ## Codex workflow governance
 
-`tests/codex-workflow.test.mjs` protects the BAP-84 routing boundary. It verifies strict JSON parsing, closed signal and context handling, disabled-Rule Phase 1 behavior, model/resource safe states, and deterministic evaluation coverage. `scripts/validate-agent-infrastructure.mjs` runs the same workflow validation as part of agent-governance validation, preventing documentation, contract, evaluation, or host-matrix drift from silently changing routing.
+`tests/codex-workflow.test.mjs` protects the BAP-84 / BAP-93 routing boundary. It verifies strict JSON parsing, closed signal and context handling, Model Registry snapshot integrity and freshness checks, model/resource safe states, and deterministic evaluation coverage. `scripts/validate-agent-infrastructure.mjs` runs the same workflow validation as part of agent-governance validation, preventing documentation, contract, evaluation, or role-projection drift from silently changing routing. Skill Registry governance runs independently via `npm run validate:skills` (`scripts/validate-skill-registry.mjs`).
 
 `.npm-cache/contract-tests/` is generated, ignored evidence only. It is neither a fixture source nor a committed artifact. The canonical tests and this document are the reviewable source of truth.

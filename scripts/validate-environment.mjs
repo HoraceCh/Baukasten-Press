@@ -1,17 +1,15 @@
 import { execFile } from 'node:child_process';
-import { readFile, readdir } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-
-import { validateOpenCodeGovernance } from './validate-opencode-governance.mjs';
 
 const executeFile = promisify(execFile);
 const scriptPath = fileURLToPath(import.meta.url);
 export const repositoryRoot = path.resolve(path.dirname(scriptPath), '..');
 const CONTRACT_PATH = path.join(repositoryRoot, 'config', 'environment-contract.json');
 const EXAMPLE_PATH = path.join(repositoryRoot, 'config', 'environment.example.json');
-const SAFE_CODES = new Set(['CONFIG_READ_FAILED', 'CONFIG_INVALID', 'CONFIG_SCHEMA_INVALID', 'ENVIRONMENT_VARIABLE_FORBIDDEN', 'CI_METADATA_INVALID', 'REPOSITORY_ROOT_INVALID', 'REPOSITORY_CWD_INVALID', 'REPOSITORY_TOPLEVEL_INVALID', 'REPOSITORY_ORIGIN_INVALID', 'CI_WORKSPACE_INVALID', 'CI_WORKTREE_INVALID', 'NODE_VERSION_INVALID', 'NPM_VERSION_INVALID', 'TOOLCHAIN_MANIFEST_INVALID', 'PACKAGE_METADATA_INVALID', 'LOCKFILE_INVALID', 'PACKAGE_LOCK_MISMATCH', 'LOCKED_TOOL_INVALID', 'IGNORE_POLICY_INVALID', 'PATH_POLICY_INVALID', 'RULE_ADMISSION_INVALID', 'OPENCODE_GOVERNANCE_INVALID', 'COMMAND_FAILED']);
+const SAFE_CODES = new Set(['CONFIG_READ_FAILED', 'CONFIG_INVALID', 'CONFIG_SCHEMA_INVALID', 'ENVIRONMENT_VARIABLE_FORBIDDEN', 'CI_METADATA_INVALID', 'REPOSITORY_ROOT_INVALID', 'REPOSITORY_CWD_INVALID', 'REPOSITORY_TOPLEVEL_INVALID', 'REPOSITORY_ORIGIN_INVALID', 'CI_WORKSPACE_INVALID', 'CI_WORKTREE_INVALID', 'NODE_VERSION_INVALID', 'NPM_VERSION_INVALID', 'TOOLCHAIN_MANIFEST_INVALID', 'PACKAGE_METADATA_INVALID', 'LOCKFILE_INVALID', 'PACKAGE_LOCK_MISMATCH', 'LOCKED_TOOL_INVALID', 'IGNORE_POLICY_INVALID', 'PATH_POLICY_INVALID', 'COMMAND_FAILED']);
 
 const exactKeys = (value, expected) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 const emptyObject = (value) => exactKeys(value, []);
@@ -71,7 +69,7 @@ export function validateAuthority(authority) {
 	if (!exactKeys(ciRootPolicy, ['metadata', 'trackedAllowlist']) || !exactEntries(ciRootPolicy.metadata, { CI: 'true', GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: environment.repository.slug, GITHUB_EVENT_NAME: 'pull_request', GITHUB_BASE_REF: 'main', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux' }) || !sameStrings(ciRootPolicy.trackedAllowlist, ['.github/workflows/pr-validation.yml'])) return fail('CONFIG_SCHEMA_INVALID');
 	const toolchain = environment.toolchain;
 	if (!exactKeys(toolchain, required.toolchain) || typeof toolchain.node !== 'string' || typeof toolchain.npm !== 'string' || toolchain.packageManager !== 'npm' || toolchain.resolver !== 'mise' || toolchain.resolverManifest !== 'mise.toml' || typeof toolchain.lockfile !== 'string' || !Number.isInteger(toolchain.lockfileVersion) || !isStringList(toolchain.requiredLockedPackages)) return fail('CONFIG_SCHEMA_INVALID');
-	if (!exactKeys(environment.paths, required.paths) || !isStringList(environment.paths.tracked) || !isStringList(environment.paths.ignoredRuntime) || !exactKeys(environment.ruleAdmission, ['trackedRule']) || environment.ruleAdmission.trackedRule !== '.omo/rules/agent-governance.md' || !environment.paths.tracked.includes(environment.ruleAdmission.trackedRule) || environment.paths.tracked.some((entry) => entry.startsWith('.omo/') && entry !== environment.ruleAdmission.trackedRule)) return fail('CONFIG_SCHEMA_INVALID');
+	if (!exactKeys(environment.paths, required.paths) || !isStringList(environment.paths.tracked) || !isStringList(environment.paths.ignoredRuntime) || environment.paths.tracked.some((entry) => entry === 'opencode.jsonc' || entry.startsWith('.omo/') || entry.startsWith('.opencode/'))) return fail('CONFIG_SCHEMA_INVALID');
 	const profiles = environment.profiles;
 	if (!isStringList(environment.profileNames) || !profiles || typeof profiles !== 'object' || Array.isArray(profiles) || !sameStrings(Object.keys(profiles).sort(), [...environment.profileNames].sort())) return fail('CONFIG_SCHEMA_INVALID');
 	for (const profile of Object.values(profiles)) {
@@ -98,15 +96,45 @@ export async function runExactGit(command, argumentsList, root, execute = execut
 	return (await execute('git', canonicalEnvironmentGitArguments(root, argumentsList), { cwd: root, env: {}, shell: false })).stdout.trim();
 }
 
+export function resolveWindowsNpmCliCandidates({ npmExecPath = process.env.npm_execpath, pathEnv = process.env.PATH, nodeExecPath = process.execPath } = {}) {
+	const candidates = [];
+	const pushUnique = (candidate) => {
+		if (typeof candidate === 'string' && candidate.length > 0 && !candidates.includes(candidate)) candidates.push(candidate);
+	};
+	if (typeof npmExecPath === 'string' && /(?:^|[\\/])npm-cli\.js$/i.test(npmExecPath)) {
+		pushUnique(path.win32.normalize(npmExecPath));
+	}
+	if (typeof pathEnv === 'string' && pathEnv.length > 0) {
+		for (const rawEntry of pathEnv.split(';')) {
+			const entry = rawEntry.trim().replace(/^"|"$/g, '');
+			if (!entry) continue;
+			pushUnique(path.win32.resolve(entry, '..', 'npm', 'bin', 'npm-cli.js'));
+			pushUnique(path.win32.resolve(entry, 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+		}
+	}
+	if (typeof nodeExecPath === 'string' && nodeExecPath.length > 0) {
+		pushUnique(path.win32.join(path.win32.dirname(nodeExecPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'));
+	}
+	return candidates;
+}
+
 async function runExactNpm(command, argumentsList, root) {
 	if (command !== 'npm') throw new Error('COMMAND_FAILED');
-	if (command === 'npm' && process.platform === 'win32') {
+	if (process.platform === 'win32') {
+		for (const candidate of resolveWindowsNpmCliCandidates()) {
+			try {
+				await access(candidate);
+				return (await executeFile(process.execPath, [candidate, ...argumentsList], { cwd: root, shell: false })).stdout.trim();
+			} catch {
+				// Try next candidate
+			}
+		}
 		const nodeDirectory = path.dirname(process.execPath);
 		const prefixScript = path.join(nodeDirectory, 'node_modules', 'npm', 'bin', 'npm-prefix.js');
-		const prefix = (await executeFile(process.execPath, [prefixScript], { cwd: root })).stdout.trim();
-		return (await executeFile(process.execPath, [path.join(prefix, 'node_modules', 'npm', 'bin', 'npm-cli.js'), ...argumentsList], { cwd: root })).stdout.trim();
+		const prefix = (await executeFile(process.execPath, [prefixScript], { cwd: root, shell: false })).stdout.trim();
+		return (await executeFile(process.execPath, [path.join(prefix, 'node_modules', 'npm', 'bin', 'npm-cli.js'), ...argumentsList], { cwd: root, shell: false })).stdout.trim();
 	}
-	return (await executeFile(command, argumentsList, { cwd: root })).stdout.trim();
+	return (await executeFile(command, argumentsList, { cwd: root, shell: false })).stdout.trim();
 }
 
 function validOrigin(origin, slug) {
@@ -119,7 +147,17 @@ function sameDependencySection(left, right, name) {
 	return exactKeys(a, Object.keys(b)) && Object.keys(a).every((key) => a[key] === b[key]);
 }
 
-export async function validateEnvironment({ authorityText, configText, root = repositoryRoot, currentDirectory = process.cwd(), environment = process.env, nodeVersion = process.versions.node, platform = process.platform, readText = (file) => readFile(file, 'utf8'), readDirectory = (directory) => readdir(directory, { withFileTypes: true }), validateOpenCode = validateOpenCodeGovernance, run = (command, argumentsList) => runExactNpm(command, argumentsList, root), gitRun = (command, argumentsList) => runExactGit(command, argumentsList, root) } = {}) {
+function deletedWorktreePathsFromStatus(statusText) {
+	const deleted = new Set();
+	const lines = String(statusText ?? '').split(/\r?\n/);
+	for (const [index, line] of lines.entries()) {
+		const match = line.match(index === 0 ? /^ ?D ([^\s].*)$/ : /^ D ([^\s].*)$/);
+		if (match) deleted.add(match[1]);
+	}
+	return deleted;
+}
+
+export async function validateEnvironment({ authorityText, configText, root = repositoryRoot, currentDirectory = process.cwd(), environment = process.env, nodeVersion = process.versions.node, platform = process.platform, readText = (file) => readFile(file, 'utf8'), run = (command, argumentsList) => runExactNpm(command, argumentsList, root), gitRun = (command, argumentsList) => runExactGit(command, argumentsList, root) } = {}) {
 	if (Object.keys(environment).some((name) => /^baukasten_press_/i.test(name))) return fail('ENVIRONMENT_VARIABLE_FORBIDDEN');
 	let authority; let example;
 	try { authority = parseStrictJson(authorityText); example = parseStrictJson(configText); } catch { return fail('CONFIG_INVALID'); }
@@ -161,17 +199,11 @@ export async function validateEnvironment({ authorityText, configText, root = re
 	if (paths.ignoredRuntime.some((entry) => !ignored.has(entry))) return fail('IGNORE_POLICY_INVALID');
 	let tracked;
 	try { tracked = await invokeGit('git', ['ls-files']); } catch { return fail('COMMAND_FAILED'); }
-	if (await validateOpenCode({ root, readText, presentTrackedOpenCodePaths: tracked.split(/\r?\n/).filter((entry) => entry.startsWith('.opencode/')) })) return fail('OPENCODE_GOVERNANCE_INVALID');
-	if (tracked.split(/\r?\n/).filter((entry) => entry.startsWith('.github/')).some((entry) => !repository.ciRootPolicy.trackedAllowlist.includes(entry))) return fail('PATH_POLICY_INVALID');
 	const approved = paths.tracked;
-	if (tracked.split(/\r?\n/).filter(Boolean).some((entry) => !approved.some((allowed) => allowed.endsWith('/') ? entry.startsWith(allowed) : entry === allowed))) return fail('PATH_POLICY_INVALID');
-	const admittedRule = authority.environment.ruleAdmission.trackedRule;
-	const trackedRules = tracked.split(/\r?\n/).filter((entry) => entry.startsWith('.omo/'));
-	if (trackedRules.length > 0 && !sameStrings(trackedRules, [admittedRule])) return fail('RULE_ADMISSION_INVALID');
-	let ruleEntries;
-	try { ruleEntries = await readDirectory(path.join(root, '.omo', 'rules')); } catch { return fail('RULE_ADMISSION_INVALID'); }
-	const ruleNames = ruleEntries.map((entry) => typeof entry === 'string' ? entry : entry.name).sort();
-	if (!sameStrings(ruleNames, ['agent-governance.md'])) return fail('RULE_ADMISSION_INVALID');
+	const deletedWorktree = ci ? new Set() : deletedWorktreePathsFromStatus(status);
+	const activeTracked = tracked.split(/\r?\n/).filter((entry) => entry && !deletedWorktree.has(entry));
+	if (activeTracked.filter((entry) => entry.startsWith('.github/')).some((entry) => !repository.ciRootPolicy.trackedAllowlist.includes(entry))) return fail('PATH_POLICY_INVALID');
+	if (activeTracked.some((entry) => !approved.some((allowed) => allowed.endsWith('/') ? entry.startsWith(allowed) : entry === allowed))) return fail('PATH_POLICY_INVALID');
 	return null;
 }
 

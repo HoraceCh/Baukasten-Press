@@ -14,9 +14,9 @@ This document defines the deterministic, project-local registry representation t
 
 Resolution is purely derived from these tracked files on every validation run. There is no persistent index to drift.
 
-## 2. Activation policy (BAP-56 boundary)
+## 2. Activation policy (BP-GOV-03 / BAP-56 status)
 
-The six active skills under `.agents/skills/` do not yet carry manifests; until BAP-56 migrates them, the governed-skill set is empty and the validator reports it as a counted pending state rather than an error. Once a manifest appears in a skill directory, the full manifest v1 contract applies immediately, including D2: a governed skill whose sibling `SKILL.md` or required manifest structure is missing fails closed. Migration MUST NOT change any active Skill's trust state merely to satisfy validation.
+Only the three governed Skills under `.agents/skills/` (`baukasten-press-ui`, `complexity-review`, `complexity-audit`) carry `skill.manifest.json` and sibling `SKILL.md` files. Under BP-GOV-03, `validateGovernedSkillManifests` enforces fail-closed D2 validation: any directory present under `.agents/skills/` without a valid `skill.manifest.json` and sibling `SKILL.md` fails validation immediately. Previously unadmitted third-party reference directories (`fixing-accessibility`, `fixing-motion-performance`, `review-animations`) were removed from `.agents/skills/` and archived as `INELIGIBLE` in `docs/archive/unadmitted-skills/`. Migration or admission MUST NOT alter any Skill's `trust_state` merely to satisfy validation.
 
 ## 3. Enforcement matrix
 
@@ -41,7 +41,7 @@ All findings accumulate and exit non-zero with deterministic messages naming fix
 
 ## 6. Command surface
 
-The helper runs inside the existing `npm run validate:agents` pipeline via `scripts/validate-agent-infrastructure.mjs`; `npm run validate` consumes it transitively. No competing command family exists or may be added without a boundary-refresh Issue.
+`npm run validate:skills` invokes `scripts/validate-skill-registry.mjs` as an independent Skill Governance gate, and `npm run validate` includes it alongside `validate:environment`, `validate:agents`, `validate:git-safety`, `test:contracts`, `typecheck`, `lint`, and `build`. No competing admission bypass exists.
 
 ## 7. Authority precedence
 

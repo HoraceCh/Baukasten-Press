@@ -66,7 +66,8 @@ Source layout:
 - `styles.css`: Obsidian-native, `.baukasten-press`-scoped design tokens and baseline component styles.
 - Future `src/ui/`: Obsidian views, commands, and settings UI.
 - Future additions under `src/application/`: later workflow coordination beyond the pending queue.
-- Future `src/adapters/`: storage, model-provider, OpenCode, and publishing integrations selected later.
+- Future `src/adapters/`: storage, model-provider, and publishing integrations selected later.
+- Agent & Skill governance: `docs/ADAPTIVE_AGENT_GOVERNANCE.md` (BP-GOV-03), `docs/AGENT_ROUTING.md`, and `npm run validate:skills`.
 
 ## UI baseline
 
@@ -109,7 +110,7 @@ The following choices are intentionally deferred until their contracts are agree
 - how source snapshots and editable public-copy revisions are stored for traceable diffs;
 - the website publishing target and its confirmation/rollback contract;
 - credential storage and transport for OpenAI, Anthropic, DeepSeek, and compatible endpoints;
-- the local, non-destructive OpenCode invocation contract;
+- the provider-neutral local agent execution adapter contract (OpenCode active harness integration was retired under BP-GOV-03);
 - model-profile schema, task prompts, cancellation, retry, and audit records;
 - whether future local execution requires marking the plugin desktop-only;
 - the minimum supported Obsidian version for the first release.
