@@ -10,7 +10,11 @@ Agent registration is task routing, not product authority. It does not create a 
 
 `config/codex-workflow-contract.json` closes the task-context entry point before routing. A validated signal selects one of three capability tiers: worker (bounded analysis), engineering-synthesizer (approved workspace implementation), or judge (contracts and final review). The router cannot grant Git, external-write, vault, publication, provider, or credential authority.
 
-Only `gpt-5.6-terra/medium` and `gpt-5.6-sol/high` are automatic tuples. Candidate and evaluation-only tuples require a governed evaluation promotion; unavailable resources, unattested runtime capability, unknown context, and ambiguity return explicit safe states. Phase 1 keeps `.omo/rules/agent-governance.md` absent; dynamic Rules may only append a matched Rule identifier after their separately validated admission.
+The live route resolves the primary owner, capability level, and semantic lane before reading the effective binding from the Central Model Registry snapshot. L0 uses deterministic execution. After an independent freshness check, L1–L4 report the Registry's Active binding as a plan with `RUNTIME_CAPABILITY_UNVERIFIED`. Model execution requires a trusted harness adapter that can attest the observed identity. L5 is disabled. Dynamic Rules can append an admitted Rule identifier after routing. BAP-84 evaluation replay uses its historical decisions.
+
+`trustedContext` lists eligible sources. Each task supplies an explicit `selectedContext` subset. Context classes C0–C5 have independent path limits. C4 and C5 require a settled admission decision. Model routes fail closed when the runtime exposes a different context or binding.
+
+Use `node scripts/validate-codex-workflow.mjs --route <request.json>` to inspect a live route. The input contains `signal`, `selectedContext`, and `options`. The CLI can verify central freshness using an existing Registry read credential in `GH_TOKEN` or `GITHUB_TOKEN`. A model route remains blocked until its trusted runtime adapter supplies observed identity. `--case <case-id>` returns `HISTORICAL_REPLAY` with the recorded BAP-84 decision. The historical GPT-5.6 bindings are scoped to `historicalBap84` and are ineligible for live dispatch.
 
 ## Routes
 
@@ -28,6 +32,8 @@ Use `press_system_architect` only when a task crosses at least two ownership bou
 If a task is analysis-only, stop after the primary read-only owner reports its decision. Do not route to implementation merely because an implementer is registered.
 
 ## Handoff contract
+
+The deterministic route packet has four checked sections for context, capability, delivery acknowledgement, and compact result. The full packet stays within 16,384 UTF-8 bytes and carries only governed identifiers, paths, and evidence references.
 
 Each handoff states:
 
@@ -49,6 +55,7 @@ After BAP-38, ordinary implementation follows `press_app_implementer` → `qa_re
 ## Concurrency and delegation
 
 - Write-capable work is serial. No two write-capable agents may run concurrently.
+- Codex, Antigravity, and other harnesses share the same ownership rules. Coordinate the owned paths before editing. If another harness changes an owned path during review or delivery, refresh the evidence for that path before staging.
 - Parallel work is limited to genuinely independent, read-only investigation.
 - The parent retains routing and synthesis responsibility.
 - Direct children must not recursively fan out or delegate again.

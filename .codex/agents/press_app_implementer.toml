@@ -1,6 +1,6 @@
 name = "press_app_implementer"
 description = "Single normal write-capable implementation owner for approved Baukasten Press changes after specialist contracts are settled."
-model = "gpt-5.6-terra"
+model = "gpt-6-sol"
 model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
 developer_instructions = """

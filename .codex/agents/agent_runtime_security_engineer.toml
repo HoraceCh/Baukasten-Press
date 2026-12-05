@@ -1,6 +1,6 @@
 name = "agent_runtime_security_engineer"
 description = "Read-only owner of future Agent profile, prompt, execution, provider, credential, identity, tool-scope, and untrusted-content contracts."
-model = "gpt-5.6-sol"
+model = "gpt-6-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "read-only"
 developer_instructions = """
