@@ -12,6 +12,8 @@
 
 - The five registered project owners are `press_system_architect`, `publication_contract_guardian`, `agent_runtime_security_engineer`, `press_app_implementer`, and `qa_release_reviewer`.
 - Assign exactly one primary owner per task and follow [docs/AGENT_ROUTING.md](docs/AGENT_ROUTING.md).
+- Resolve model bindings through the Central Model Registry snapshot after choosing the capability level. Admit only the task's selected context and keep deterministic work at L0.
+- Every development harness follows the same ownership and write boundaries. Use the active Registry route for model dispatch. Historical evaluation output is evidence only. A harness without verified runtime identity can contribute deterministic work and read-only findings.
 - Read-only specialists define their contracts before `press_app_implementer` performs dependent implementation. Final QA remains independent and read-only.
 - Write-capable work is serial. Parallelism is limited to independent read-only investigation, and direct children must not recursively fan out.
 - Agent registration grants no provider, credential, publication, repository, external-system, or vault authority.

@@ -1,16 +1,16 @@
-import { access, readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateSkillRegistry } from './validate-skill-registry.mjs';
 import { validateOpenCodeGovernance } from './validate-opencode-governance.mjs';
-import { parseStrictJson, validateRuleText, validateWorkflow } from './validate-codex-workflow.mjs';
+import { defaultAgentBinding, loadRegistrySnapshot, parseStrictJson, validateRuleText, validateWorkflow } from './validate-codex-workflow.mjs';
 
 const EXPECTED_AGENTS = new Map([
-	['press_system_architect', { model: 'gpt-5.6-sol', reasoning: 'high', sandbox: 'read-only' }],
-	['publication_contract_guardian', { model: 'gpt-5.6-sol', reasoning: 'high', sandbox: 'read-only' }],
-	['agent_runtime_security_engineer', { model: 'gpt-5.6-sol', reasoning: 'high', sandbox: 'read-only' }],
-	['press_app_implementer', { model: 'gpt-5.6-terra', reasoning: 'medium', sandbox: 'workspace-write' }],
-	['qa_release_reviewer', { model: 'gpt-5.6-sol', reasoning: 'high', sandbox: 'read-only' }],
+	['press_system_architect', { sandbox: 'read-only' }],
+	['publication_contract_guardian', { sandbox: 'read-only' }],
+	['agent_runtime_security_engineer', { sandbox: 'read-only' }],
+	['press_app_implementer', { sandbox: 'workspace-write' }],
+	['qa_release_reviewer', { sandbox: 'read-only' }],
 ]);
 
 const UPSTREAM_GENERIC_NAMES = new Set([
@@ -106,6 +106,8 @@ for (const [index, match] of roleMatches.entries()) {
 	}
 }
 
+const parsedWorkflowContract = parseStrictJson(workflowContract);
+const modelRegistry = loadRegistrySnapshot();
 const seenAgentNames = new Set();
 const governedTexts = [config, routing, agentsInstructions, modelUsage, adoption];
 
@@ -137,11 +139,12 @@ for (const [expectedName, expected] of EXPECTED_AGENTS) {
 	if (UPSTREAM_GENERIC_NAMES.has(actualName)) {
 		errors.push(`${expectedName}.toml registers upstream generic name ${actualName}.`);
 	}
-	if (model !== expected.model) {
-		errors.push(`${expectedName}.toml must use model ${expected.model}; found ${model ?? 'missing'}.`);
+	const binding = defaultAgentBinding(parsedWorkflowContract, modelRegistry, expectedName);
+	if (!binding || model !== binding.model) {
+		errors.push(`${expectedName}.toml must use model ${binding?.model ?? 'a valid Registry binding'}; found ${model ?? 'missing'}.`);
 	}
-	if (reasoning !== expected.reasoning) {
-		errors.push(`${expectedName}.toml must use reasoning ${expected.reasoning}; found ${reasoning ?? 'missing'}.`);
+	if (!binding || reasoning !== binding.reasoning) {
+		errors.push(`${expectedName}.toml must use reasoning ${binding?.reasoning ?? 'the Registry effort'}; found ${reasoning ?? 'missing'}.`);
 	}
 	if (sandbox !== expected.sandbox) {
 		errors.push(`${expectedName}.toml must use sandbox ${expected.sandbox}; found ${sandbox ?? 'missing'}.`);
@@ -212,7 +215,6 @@ const registryResult = await validateSkillRegistry(repositoryRoot);
 errors.push(...registryResult.errors);
 
 try {
-	const parsedWorkflowContract = parseStrictJson(workflowContract);
 	const ruleText = await readRepositoryText(parsedWorkflowContract.rule.path).catch(() => null);
 	const rulePresent = ruleText !== null;
 	const workflowResult = validateWorkflow(parsedWorkflowContract, parseStrictJson(workflowEvaluations), rulePresent);
