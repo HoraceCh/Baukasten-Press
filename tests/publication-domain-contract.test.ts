@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { validatePublicationDomainGraph, type PublicationDomainGraph } from '../src/domain/publication-contract';
+import {
+	SHA256_HASH_PATTERN,
+	isSha256Hash,
+	sha256,
+	validatePublicationDomainGraph,
+	type PublicationDomainGraph,
+} from '../src/domain/publication-contract';
 
 const hash = (character: string): string => character.repeat(64);
 const at = (second: number): string => `2026-08-09T00:00:${String(second).padStart(2, '0')}.000Z`;
-const sha256 = async (content: string): Promise<string> => {
-	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
-	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-};
 
 async function completeGraph(): Promise<PublicationDomainGraph> {
 	const sourceHash = await sha256('source');
@@ -79,4 +82,46 @@ test('a source revision signal does not change immutable published history', asy
 	const graph = await completeGraph(); const before = JSON.stringify(graph.publishedRecords[0]);
 	assert.equal((await validatePublicationDomainGraph(graph)).valid, true);
 	assert.equal(JSON.stringify(graph.publishedRecords[0]), before);
+});
+
+test('canonical sha256 and SHA-256 validators match FIPS 180-4 vectors and fail closed on invalid input', async () => {
+	const emptyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+	const abcHash = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+	assert.equal(await sha256(''), emptyHash);
+	assert.equal(await sha256('abc'), abcHash);
+
+	for (const input of ['', 'abc', 'ascii source note\n', 'Baukasten 博客 🚀\n']) {
+		const expected = createHash('sha256').update(input, 'utf8').digest('hex');
+		const actual = await sha256(input);
+		assert.equal(actual, expected);
+		assert.equal(isSha256Hash(actual), true);
+		assert.equal(SHA256_HASH_PATTERN.test(actual), true);
+	}
+
+	await assert.rejects(sha256(null as unknown as string), TypeError);
+
+	for (const validDigest of [emptyHash, abcHash, 'a'.repeat(64), '0123456789abcdef'.repeat(4)]) {
+		assert.equal(isSha256Hash(validDigest), true);
+		assert.equal(SHA256_HASH_PATTERN.test(validDigest), true);
+	}
+
+	for (const invalidString of [
+		'A'.repeat(64),
+		`sha256:${'a'.repeat(64)}`,
+		'a'.repeat(63),
+		'a'.repeat(65),
+		'g'.repeat(64),
+		` ${'a'.repeat(64)}`,
+		`${'a'.repeat(64)} `,
+		`${'a'.repeat(64)}\n`,
+		'   ',
+		'',
+	]) {
+		assert.equal(isSha256Hash(invalidString), false);
+		assert.equal(SHA256_HASH_PATTERN.test(invalidString), false);
+	}
+
+	for (const nonString of [null, undefined, 123] as const) {
+		assert.equal(isSha256Hash(nonString), false);
+	}
 });

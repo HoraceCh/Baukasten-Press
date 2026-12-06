@@ -1,8 +1,11 @@
-import { assertValidPublicationDomainGraph, type SourceNoteRef } from '../domain/publication-contract';
+import type { PendingQueueEntry } from '../domain/publication';
+import { assertValidPublicationDomainGraph, isSha256Hash, type SourceNoteRef } from '../domain/publication-contract';
 import { transitionPublication, type PublicationWorkflowState } from '../domain/publication-state-machine';
 
+export { sha256 as hashSourceContent } from '../domain/publication-contract';
+
 export const PUBLICATION_QUEUE_SCHEMA_VERSION = 2 as const;
-type LegacyQueueData = { readonly schemaVersion: 1; readonly queue: readonly { readonly sourcePath: string; readonly queuedAt: string }[] };
+type LegacyQueueData = { readonly schemaVersion: 1; readonly queue: readonly PendingQueueEntry[] };
 export interface QueueEntry { readonly createdAt: string; readonly source: SourceNoteRef; readonly workflow: PublicationWorkflowState; }
 interface SelectionMembership { readonly batchId: string; readonly itemIds: readonly string[]; }
 export interface PublicationQueueData { readonly schemaVersion: typeof PUBLICATION_QUEUE_SCHEMA_VERSION; readonly entries: readonly QueueEntry[]; readonly selectionBatches: readonly SelectionMembership[]; }
@@ -15,7 +18,6 @@ export function createEmptyPublicationQueueData(): PublicationQueueData { return
 
 const utc = (value: unknown): value is string => typeof value === 'string' && !Number.isNaN(new Date(value).valueOf()) && new Date(value).toISOString() === value;
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
-const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const initialWorkflow = (source: SourceNoteRef): PublicationWorkflowState => ({
 	item: { id: source.publicationItemId, correlationId: source.correlationId, version: 1, stage: 'pending', currentDraftId: null, updatedAt: source.capturedAt }, budgets: { repairs: 0, regenerations: 0 }, nextRecovery: null, activeOperation: null,
@@ -40,7 +42,7 @@ export async function migrateLegacyPublicationQueue(raw: unknown, capture: (sour
 	const entries: QueueEntry[] = [];
 	for (const item of raw.queue) {
 		const snapshot = await capture(item.sourcePath);
-		if (snapshot.sourcePath !== item.sourcePath || typeof snapshot.content !== 'string' || !hash(snapshot.contentHash) || !utc(snapshot.capturedAt) || entries.some((entry) => entry.source.sourcePath === snapshot.sourcePath && entry.source.contentHash === snapshot.contentHash)) throw new Error('legacy queue migration requires one valid immutable source capture per revision');
+		if (snapshot.sourcePath !== item.sourcePath || typeof snapshot.content !== 'string' || !isSha256Hash(snapshot.contentHash) || !utc(snapshot.capturedAt) || entries.some((entry) => entry.source.sourcePath === snapshot.sourcePath && entry.source.contentHash === snapshot.contentHash)) throw new Error('legacy queue migration requires one valid immutable source capture per revision');
 		const id = `legacy:${snapshot.sourcePath}:${snapshot.contentHash}`;
 		const source: SourceNoteRef = { id: `source:${id}`, publicationItemId: `item:${id}`, correlationId: `correlation:${id}`, sourcePath: snapshot.sourcePath, version: 1, capturedAt: snapshot.capturedAt, content: snapshot.content, hashAlgorithm: 'sha-256', contentHash: snapshot.contentHash };
 		entries.push({ createdAt: item.queuedAt, source, workflow: initialWorkflow(source) });
@@ -56,7 +58,7 @@ export class PublicationQueue {
 	public snapshot(): PublicationQueueData { return this.data; }
 	public listPending(): readonly QueueEntry[] { return this.data.entries.filter((entry) => entry.workflow.item.stage === 'pending'); }
 	public enqueue(input: EnqueueInput): Promise<'added' | 'already-present'> { return this.serial(async () => {
-		if (!text(input.itemId) || !text(input.sourceNoteRefId) || !text(input.correlationId) || !text(input.sourcePath) || typeof input.content !== 'string' || !hash(input.contentHash) || !utc(input.capturedAt)) throw new Error('enqueue requires a complete immutable source capture');
+		if (!text(input.itemId) || !text(input.sourceNoteRefId) || !text(input.correlationId) || !text(input.sourcePath) || typeof input.content !== 'string' || !isSha256Hash(input.contentHash) || !utc(input.capturedAt)) throw new Error('enqueue requires a complete immutable source capture');
 		if (this.data.entries.some((entry) => entry.source.sourcePath === input.sourcePath && entry.source.contentHash === input.contentHash)) return 'already-present';
 		const source: SourceNoteRef = { id: input.sourceNoteRefId, publicationItemId: input.itemId, correlationId: input.correlationId, sourcePath: input.sourcePath, version: 1, capturedAt: input.capturedAt, content: input.content, hashAlgorithm: 'sha-256', contentHash: input.contentHash };
 		const next = { schemaVersion: PUBLICATION_QUEUE_SCHEMA_VERSION, entries: [...this.data.entries, { createdAt: input.capturedAt, source, workflow: initialWorkflow(source) }], selectionBatches: this.data.selectionBatches } as const;

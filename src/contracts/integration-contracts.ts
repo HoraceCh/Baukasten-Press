@@ -1,5 +1,5 @@
 /** Phase 0 boundary DTOs and pure fail-closed validation; no I/O or workflow mutation. */
-import type { CorrelationId, EntityId, IsoUtcTimestamp, Sha256Hash } from '../domain/publication-contract';
+import { isSha256Hash, sha256, type CorrelationId, type EntityId, type IsoUtcTimestamp, type Sha256Hash } from '../domain/publication-contract';
 
 export const INTEGRATION_CONTRACT_VERSION = '1.0' as const;
 export const SOURCE_CONTENT_ENCODING = 'utf-8' as const;
@@ -23,12 +23,10 @@ export type PublishAdapterResultV1 =
 export interface PublishAdapterV1 { readonly destinationId: string; readonly contractVersion: typeof INTEGRATION_CONTRACT_VERSION; publish(request: PublishAdapterRequestV1): Promise<PublishAdapterResultV1>; }
 export interface ContractValidationResult { readonly valid: boolean; readonly errors: readonly string[]; }
 
-const HASH = /^[a-f0-9]{64}$/;
 const ERROR_CODES: readonly IntegrationErrorCode[] = ['unsupported_contract', 'invalid_request', 'authorization_denied', 'conflict', 'rate_limited', 'unavailable', 'timeout', 'rejected', 'unknown'];
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
 const exactKeys = (value: object, keys: readonly string[]): boolean => { const actual = Object.keys(value).sort(); const expected = [...keys].sort(); return actual.length === expected.length && actual.every((key, index) => key === expected[index]); };
 const id = (value: unknown): value is string => typeof value === 'string' && /^\S(?:.*\S)?$/.test(value);
-const hash = (value: unknown): value is Sha256Hash => typeof value === 'string' && HASH.test(value);
 const positive = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0;
 const iso = (value: unknown): value is IsoUtcTimestamp => typeof value === 'string' && !Number.isNaN(new Date(value).valueOf()) && new Date(value).toISOString() === value;
 const result = (errors: string[]): ContractValidationResult => ({ valid: errors.length === 0, errors });
@@ -59,14 +57,14 @@ export async function validateSourceIntakeResultV1(request: SourceIntakeRequestV
 	if (value.status !== 'captured' || !exactKeys(value, [...pins, 'status', 'capturedAt', 'sourceModifiedAt', 'contentEncoding', 'content', 'hashAlgorithm', 'contentHash'])) return result([...errors, 'captured intake result has unexpected fields or status']);
 	if (!iso(value.capturedAt) || new Date(value.capturedAt).valueOf() < new Date(request.requestedAt).valueOf()) errors.push('capturedAt must be UTC and not precede requestedAt');
 	if (value.sourceModifiedAt !== null && !iso(value.sourceModifiedAt)) errors.push('sourceModifiedAt must be UTC or null');
-	if (value.contentEncoding !== SOURCE_CONTENT_ENCODING || value.hashAlgorithm !== SOURCE_HASH_ALGORITHM || typeof value.content !== 'string' || !hash(value.contentHash)) errors.push('captured content fields are invalid'); else if (value.contentHash !== await sha256(value.content)) errors.push('contentHash must match exact UTF-8 content');
+	if (value.contentEncoding !== SOURCE_CONTENT_ENCODING || value.hashAlgorithm !== SOURCE_HASH_ALGORITHM || typeof value.content !== 'string' || !isSha256Hash(value.contentHash)) errors.push('captured content fields are invalid'); else if (value.contentHash !== await sha256(value.content)) errors.push('contentHash must match exact UTF-8 content');
 	return result(errors);
 }
 export async function validatePublishAdapterRequestV1(value: unknown): Promise<ContractValidationResult> {
 	const errors: string[] = []; const fields = ['contractVersion', 'requestId', 'publicationItemId', 'correlationId', 'destinationId', 'sourceNoteRefId', 'sourceContentHash', 'publicDraftId', 'publicDraftVersion', 'publicDraftContentHash', 'publicDraftContent', 'reviewDecisionId', 'confirmationId', 'confirmedBy', 'confirmedAt', 'requestedAt'];
 	if (!isObject(value) || !exactKeys(value, fields)) return result(['publish request has unexpected fields or shape']); if (value.contractVersion !== INTEGRATION_CONTRACT_VERSION) errors.push('publish contractVersion must be exactly 1.0');
 	for (const field of ['requestId', 'publicationItemId', 'correlationId', 'destinationId', 'sourceNoteRefId', 'publicDraftId', 'reviewDecisionId', 'confirmationId', 'confirmedBy']) if (!id(value[field])) errors.push(`${field} must be a non-blank opaque value`);
-	if (!hash(value.sourceContentHash) || !hash(value.publicDraftContentHash)) errors.push('source and draft hashes must be lowercase SHA-256'); if (!positive(value.publicDraftVersion) || typeof value.publicDraftContent !== 'string') errors.push('draft version/content are invalid'); else if (value.publicDraftContentHash !== await sha256(value.publicDraftContent)) errors.push('publicDraftContentHash must match exact UTF-8 draft content');
+	if (!isSha256Hash(value.sourceContentHash) || !isSha256Hash(value.publicDraftContentHash)) errors.push('source and draft hashes must be lowercase SHA-256'); if (!positive(value.publicDraftVersion) || typeof value.publicDraftContent !== 'string') errors.push('draft version/content are invalid'); else if (value.publicDraftContentHash !== await sha256(value.publicDraftContent)) errors.push('publicDraftContentHash must match exact UTF-8 draft content');
 	if (!iso(value.confirmedAt) || !iso(value.requestedAt) || (iso(value.confirmedAt) && iso(value.requestedAt) && new Date(value.confirmedAt) > new Date(value.requestedAt))) errors.push('confirmation must be UTC and cannot follow request'); return result(errors);
 }
 export async function validatePublishAdapterResultV1(request: PublishAdapterRequestV1, value: unknown): Promise<ContractValidationResult> {
@@ -83,4 +81,3 @@ export function canonicalJson(value: unknown): string {
 export async function receiptHashForPublishSuccess(resultValue: PublishAdapterResultV1): Promise<Sha256Hash> { if (resultValue.status !== 'succeeded') throw new TypeError('only successful normalized results have receipt hashes'); return sha256(canonicalJson(resultValue)); }
 /** A captured source reference is immutable: its id may replay only byte-for-byte. */
 export function validateCapturedSourceReplay(existing: Extract<SourceIntakeResultV1, { readonly status: 'captured' }>, candidate: SourceIntakeResultV1): ContractValidationResult { return candidate.status === 'captured' && candidate.sourceNoteRefId === existing.sourceNoteRefId && canonicalJson(candidate) === canonicalJson(existing) ? result([]) : result(['captured source reference replay conflicts with immutable evidence']); }
-async function sha256(content: string): Promise<Sha256Hash> { const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content)); return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(''); }
