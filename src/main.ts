@@ -2,6 +2,7 @@ import { MarkdownView, Notice, Plugin, TFile } from 'obsidian';
 
 import {
 	PublicationQueue,
+	hashSourceContent,
 	migrateLegacyPublicationQueue,
 	type SourceCapture,
 } from './application/publication-queue';
@@ -58,8 +59,7 @@ export default class BaukastenPressPlugin extends Plugin {
 		const file = this.app.vault.getAbstractFileByPath(sourcePath);
 		if (!(file instanceof TFile)) throw new Error('source note is unavailable');
 		const content = await this.app.vault.read(file);
-		const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
-		const contentHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+		const contentHash = await hashSourceContent(content);
 		return { sourcePath, content, contentHash, capturedAt: new Date().toISOString() };
 	}
 }

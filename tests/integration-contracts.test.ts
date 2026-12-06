@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalJson, receiptHashForPublishSuccess, validateCapturedSourceReplay, validatePublishAdapterRequestV1, validatePublishAdapterResultV1, validateSourceIntakeRequestV1, validateSourceIntakeResultV1, type PublishAdapterRequestV1, type PublishAdapterResultV1, type SourceIntakeRequestV1, type SourceIntakeResultV1 } from '../src/contracts/integration-contracts';
+import { sha256 } from '../src/domain/publication-contract';
 
 const at = (second: number): string => `2026-08-09T00:00:${String(second).padStart(2, '0')}.000Z`;
-const sha256 = async (content: string): Promise<string> => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content))), (byte) => byte.toString(16).padStart(2, '0')).join('');
 const intake = (): SourceIntakeRequestV1 => ({ contractVersion: '1.0', sourceNoteRefId: 'source-1', publicationItemId: 'item-1', correlationId: 'correlation-1', sourceVersion: 1, sourcePath: 'notes/source.md', requestedAt: at(1) });
 const publish = async (): Promise<PublishAdapterRequestV1> => ({ contractVersion: '1.0', requestId: 'publish-operation-1', publicationItemId: 'item-1', correlationId: 'correlation-1', destinationId: 'horace-website', sourceNoteRefId: 'source-1', sourceContentHash: await sha256('source'), publicDraftId: 'draft-1', publicDraftVersion: 1, publicDraftContentHash: await sha256('draft'), publicDraftContent: 'draft', reviewDecisionId: 'review-1', confirmationId: 'confirmation-1', confirmedBy: 'human-1', confirmedAt: at(2), requestedAt: at(3) });
 const captured = async (): Promise<Extract<SourceIntakeResultV1, { status: 'captured' }>> => ({ contractVersion: '1.0', sourceNoteRefId: 'source-1', publicationItemId: 'item-1', correlationId: 'correlation-1', sourceVersion: 1, sourcePath: 'notes/source.md', status: 'captured', capturedAt: at(2), sourceModifiedAt: null, contentEncoding: 'utf-8', content: 'source', hashAlgorithm: 'sha-256', contentHash: await sha256('source') });

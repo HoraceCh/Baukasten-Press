@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { PublicationQueue, createEmptyPublicationQueueData, migrateLegacyPublicationQueue } from '../src/application/publication-queue';
+import {
+	PublicationQueue,
+	createEmptyPublicationQueueData,
+	migrateLegacyPublicationQueue,
+	parsePublicationQueueData,
+} from '../src/application/publication-queue';
+import type { PendingQueueEntry } from '../src/domain/publication';
+import { sha256 } from '../src/domain/publication-contract';
 
 const at = '2026-08-29T00:00:00.000Z';
-const digest = async (content: string): Promise<string> => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content))), (byte) => byte.toString(16).padStart(2, '0')).join('');
-const input = async (suffix: string, content = `source ${suffix}`) => ({ itemId: `item-${suffix}`, sourceNoteRefId: `source-${suffix}`, correlationId: `correlation-${suffix}`, sourcePath: `notes/${suffix}.md`, content, contentHash: await digest(content), capturedAt: at });
+const input = async (suffix: string, content = `source ${suffix}`) => ({ itemId: `item-${suffix}`, sourceNoteRefId: `source-${suffix}`, correlationId: `correlation-${suffix}`, sourcePath: `notes/${suffix}.md`, content, contentHash: await sha256(content), capturedAt: at });
 const persistent = () => { const writes: unknown[] = []; return { writes, save: async (value: unknown) => { writes.push(value); } }; };
 
 test('enqueues immutable canonical sources, lists pending items, and rejects revision replay without selecting all', async () => {
@@ -79,6 +85,66 @@ test('serializes concurrent enqueue operations and migrates legacy fixtures thro
 	const storage = persistent(); const queue = new PublicationQueue(createEmptyPublicationQueueData(), storage); const source = await input('one');
 	const results = await Promise.all([queue.enqueue(source), queue.enqueue({ ...source, itemId: 'other', sourceNoteRefId: 'other-source', correlationId: 'other-correlation' })]);
 	assert.deepEqual(results.sort(), ['added', 'already-present']); assert.equal(queue.snapshot().entries.length, 1);
-	const migrated = await migrateLegacyPublicationQueue({ schemaVersion: 1, queue: [{ sourcePath: 'notes/legacy.md', queuedAt: at }] }, async (sourcePath) => ({ sourcePath, content: 'legacy content', contentHash: await digest('legacy content'), capturedAt: at }));
-	assert.equal(migrated.entries[0]?.workflow.item.stage, 'pending'); assert.equal(migrated.entries[0]?.source.contentHash, await digest('legacy content'));
+	const legacyEntry: PendingQueueEntry = { sourcePath: 'notes/legacy.md', queuedAt: at };
+	const legacyData: { readonly schemaVersion: 1; readonly queue: readonly PendingQueueEntry[] } = { schemaVersion: 1, queue: [legacyEntry] };
+	const migrated = await migrateLegacyPublicationQueue(legacyData, async (sourcePath) => ({ sourcePath, content: 'legacy content', contentHash: await sha256('legacy content'), capturedAt: at }));
+	assert.equal(migrated.entries[0]?.workflow.item.stage, 'pending'); assert.equal(migrated.entries[0]?.source.contentHash, await sha256('legacy content'));
+	assert.deepEqual(await parsePublicationQueueData(migrated), migrated);
+});
+
+test('falls back safely on malformed legacy entries or invalid queue snapshots and rejects invalid capture hashes', async () => {
+	const empty = createEmptyPublicationQueueData();
+	const malformedLegacyPayloads: readonly unknown[] = [
+		{ schemaVersion: 1, queue: [{ sourcePath: '   ', queuedAt: at }] },
+		{ schemaVersion: 1, queue: [{ sourcePath: 'notes/legacy.md', queuedAt: 'not-utc' }] },
+		{ schemaVersion: 1, queue: [{ sourcePath: 'notes/legacy.md' }] },
+		{ schemaVersion: 1, queue: 'not-an-array' },
+	];
+	for (const payload of malformedLegacyPayloads) {
+		let captureCalled = false;
+		const parsed = await migrateLegacyPublicationQueue(payload, async (sourcePath) => {
+			captureCalled = true;
+			return { sourcePath, content: 'unused', contentHash: await sha256('unused'), capturedAt: at };
+		});
+		assert.equal(captureCalled, false);
+		assert.deepEqual(parsed, empty);
+	}
+
+	const validLegacy: { readonly schemaVersion: 1; readonly queue: readonly PendingQueueEntry[] } = {
+		schemaVersion: 1,
+		queue: [{ sourcePath: 'notes/legacy.md', queuedAt: at }],
+	};
+	await assert.rejects(
+		migrateLegacyPublicationQueue(validLegacy, async (sourcePath) => ({
+			sourcePath,
+			content: 'legacy content',
+			contentHash: 'A'.repeat(64),
+			capturedAt: at,
+		})),
+	);
+
+	const storage = persistent();
+	const queue = new PublicationQueue(createEmptyPublicationQueueData(), storage);
+	await assert.rejects(queue.enqueue({ ...(await input('bad-hash')), contentHash: 'A'.repeat(64) }));
+	assert.equal(queue.snapshot().entries.length, 0);
+	assert.equal(storage.writes.length, 0);
+
+	const validSnapshot = await migrateLegacyPublicationQueue(validLegacy, async (sourcePath) => ({
+		sourcePath,
+		content: 'legacy content',
+		contentHash: await sha256('legacy content'),
+		capturedAt: at,
+	}));
+	const tamperedSnapshot = structuredClone(validSnapshot);
+	(tamperedSnapshot.entries[0]!.source as { contentHash: string }).contentHash = 'A'.repeat(64);
+	for (const invalidData of [
+		null,
+		{ schemaVersion: 1, entries: [], selectionBatches: [] },
+		{ schemaVersion: 2, entries: 'bad', selectionBatches: [] },
+		{ schemaVersion: 2, entries: [{ createdAt: 'not-utc', source: {}, workflow: {} }], selectionBatches: [] },
+		{ schemaVersion: 2, entries: [], selectionBatches: [{ batchId: 'batch-1', itemIds: [] }] },
+		tamperedSnapshot,
+	]) {
+		assert.deepEqual(await parsePublicationQueueData(invalidData), empty);
+	}
 });

@@ -7,6 +7,15 @@ export type EntityId = string;
 export type CorrelationId = string;
 export type IsoUtcTimestamp = string;
 export type Sha256Hash = string;
+export const SHA256_HASH_PATTERN = /^[a-f0-9]{64}$/;
+export const isSha256Hash = (value: unknown): value is Sha256Hash => typeof value === 'string' && SHA256_HASH_PATTERN.test(value);
+
+export async function sha256(content: string): Promise<Sha256Hash> {
+	if (typeof content !== 'string') throw new TypeError('sha256 requires a string input');
+	const bytes = new TextEncoder().encode(content);
+	const digest = await crypto.subtle.digest('SHA-256', bytes);
+	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 
 export interface SourceNoteRef {
 	readonly id: EntityId;
@@ -141,17 +150,11 @@ export interface PublicationDomainGraph {
 
 export interface DomainValidationResult { readonly valid: boolean; readonly errors: readonly string[]; }
 
-const HASH = /^[a-f0-9]{64}$/;
 const validTimestamp = (value: string): boolean => {
 	const parsed = new Date(value);
 	return !Number.isNaN(parsed.valueOf()) && parsed.toISOString() === value;
 };
 const nonEmpty = (value: string): boolean => value.trim().length > 0;
-const sha256 = async (content: string): Promise<Sha256Hash> => {
-	const bytes = new TextEncoder().encode(content);
-	const digest = await crypto.subtle.digest('SHA-256', bytes);
-	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-};
 
 /** Validates a complete in-memory graph without an ORM, storage, or workflow engine. */
 export async function validatePublicationDomainGraph(graph: PublicationDomainGraph): Promise<DomainValidationResult> {
@@ -182,7 +185,7 @@ export async function validatePublicationDomainGraph(graph: PublicationDomainGra
 		return source;
 	};
 	const timestamp = (value: string, label: string): void => { if (!validTimestamp(value)) errors.push(`${label} must be a UTC ISO timestamp`); };
-	const hash = (value: string | null, label: string): void => { if (value !== null && !HASH.test(value)) errors.push(`${label} must be a lowercase SHA-256 hash`); };
+	const hash = (value: string | null, label: string): void => { if (value !== null && !isSha256Hash(value)) errors.push(`${label} must be a lowercase SHA-256 hash`); };
 	const contiguous = (values: readonly number[], label: string): void => {
 		const sorted = [...values].sort((a, b) => a - b);
 		if (sorted.some((value, index) => !Number.isInteger(value) || value !== index + 1)) errors.push(`${label} must be positive and contiguous from 1`);
