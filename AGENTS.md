@@ -10,15 +10,16 @@
 
 ## Adaptive governance and ownership
 
-- Project-local Agent execution follows BP-GOV-03 ([docs/ADAPTIVE_AGENT_GOVERNANCE.md](docs/ADAPTIVE_AGENT_GOVERNANCE.md)) with Codex as the primary Harness.
+- Project-local Agent execution follows BP-GOV-03 v1.1 ([docs/ADAPTIVE_AGENT_GOVERNANCE.md](docs/ADAPTIVE_AGENT_GOVERNANCE.md)). Codex remains the primary harness through `.codex/agents/*.toml`; Antigravity is a peer execution adapter through `.agents/agents/*.md` and native `invoke_subagent`. Both map 1:1 to the same five Canonical Owners.
 - The five registered Canonical Owners are `press_system_architect`, `publication_contract_guardian`, `agent_runtime_security_engineer`, `press_app_implementer`, and `qa_release_reviewer`.
 - Assign exactly one primary owner per task and follow [docs/AGENT_ROUTING.md](docs/AGENT_ROUTING.md). Tasks do not require all five owners to be invoked or online simultaneously.
-- Role definitions, models, Skills, and alternate harnesses do not grant permissions. Effective permission is `Parent Capability ∩ Task Scope ∩ Runtime Capability`.
+- Role definitions, models, Skills, and alternate harnesses do not grant permissions. Effective permission is the monotonic intersection `Parent Capability ∩ Task Scope ∩ Runtime Capability`, with no cross-harness widening. Antigravity frontmatter narrows declared tools but does not provide OS isolation.
 - Execution modes are separated into Research, Development, Integration, and Release; crossing into external or repository side effects requires explicit authorization for each action.
 - Global Read-only Admission is retired as a blanket development prerequisite (historical Stage 0.1 recorded `READ-ONLY ADMISSION = BLOCKED`; Stage 0.2 Windows Sandbox recovery is an optional runtime improvement). Strict non-write verification remains required where a task or R3 review demands it (via read-only context or immutable patch/snapshot review).
 - Resolve model bindings through the Central Model Registry snapshot after choosing the capability level (`config/model-registry.snapshot.json`), keeping deterministic work at L0. Model execution beyond L0 remains `RUNTIME_CAPABILITY_UNVERIFIED` until a trusted harness adapter supplies attested identity.
 - Read-only specialists settle contracts they own before `press_app_implementer` performs dependent implementation. Risk-tiered QA (R0–R3) keeps R2/R3 independent and preserves Git Safety's independent QA gate for every governed commit.
 - Write-capable work follows `Single Canonical Worktree + Serialized Write Execution`. Parallelism is limited to independent read-only investigation, and direct children must not recursively fan out.
+- Antigravity uses `Workspace: "inherit"` only; `branch` and `share` are forbidden. Delegation depth is at most 1, with no recursive fan-out, no `/swarm` or `/teamwork` concurrent-writer bypass, and no user-level global agent installation or shadowing.
 - Serena (`.serena/`) is an optional LSP/navigation utility only; never expose Serena editing tools during R3 independent review. OpenCode and OMO active governance integrations are retired.
 - Agent registration grants no provider, credential, publication, repository, external-system, or vault authority.
 - Third-party Agency Agents are advisory provenance only. Never globally install or dynamically import upstream agents into this project.
