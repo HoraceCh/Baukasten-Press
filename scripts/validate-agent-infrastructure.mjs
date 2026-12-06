@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultAgentBinding, loadRegistrySnapshot, parseStrictJson, validateWorkflow } from './validate-codex-workflow.mjs';
 
-const EXPECTED_AGENTS = new Map([
+export const EXPECTED_AGENTS = new Map([
 	['press_system_architect', { allowWorkspaceWrite: false }],
 	['publication_contract_guardian', { allowWorkspaceWrite: false }],
 	['agent_runtime_security_engineer', { allowWorkspaceWrite: false }],
@@ -32,6 +32,15 @@ const UPSTREAM_GENERIC_NAMES = new Set([
 	'model_qa_specialist', 'automation_governance_architect', 'evidence_collector',
 	'reality_checker',
 ]);
+export const ANTIGRAVITY_ALLOWED_FRONTMATTER_KEYS = new Set(['name', 'description', 'subagent', 'mainAgent', 'model', 'commandExecutionPolicy', 'tools']);
+export const ANTIGRAVITY_ALLOWED_MODELS = new Set(['inherit', 'flash', 'pro']);
+export const ANTIGRAVITY_READONLY_TOOLS = new Set(['read_file', 'send_message']);
+export const ANTIGRAVITY_IMPLEMENTER_TOOLS = new Set(['read_file', 'edit_file', 'write_file', 'send_message']);
+export const ANTIGRAVITY_FORBIDDEN_TOOLS = new Set(['run_command', 'exec_command', 'shell', 'bash', 'powershell', 'pwsh', 'cmd', 'terminal', 'manage_task', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'swarm', 'run_workflow', 'call_mcp_tool', 'list_resources', 'read_resource']);
+export const FORBIDDEN_GLOBAL_INSTALL_PATTERNS = [
+	'~/.codex/agents', '~\\.codex\\agents', '$HOME/.codex/agents', '%USERPROFILE%\\.codex\\agents',
+	'~/.gemini/config/agents', '~\\.gemini\\config\\agents', '$HOME/.gemini/config/agents', '%USERPROFILE%\\.gemini\\config\\agents',
+];
 
 const RETIRED_HARNESS_PATHS = [
 	'opencode.jsonc',
@@ -41,11 +50,107 @@ const RETIRED_HARNESS_PATHS = [
 
 const scriptPath = fileURLToPath(import.meta.url);
 const repositoryRoot = path.resolve(path.dirname(scriptPath), '..');
+function sameMembers(actual, expected) {
+	return actual.length === expected.length && actual.every((value, index) => value === expected[index]);
+}
+
+export function parseAntigravityFrontmatter(text) {
+	const invalid = (error) => ({ ok: false, frontmatter: null, keys: [], body: '', error });
+	if (typeof text !== 'string') return invalid('FRONTMATTER_INVALID');
+	const lines = text.split(/\r?\n/);
+	if (lines[0] !== '---') return invalid('FRONTMATTER_MISSING');
+	const closing = lines.indexOf('---', 1);
+	if (closing < 2) return invalid('FRONTMATTER_INVALID');
+	const body = lines.slice(closing + 1).join('\n').trim();
+	if (!body) return invalid('BODY_MISSING');
+	const frontmatter = {};
+	const keys = [];
+	let currentArray = null;
+	for (const line of lines.slice(1, closing)) {
+		const scalar = line.match(/^([a-zA-Z][a-zA-Z0-9]*):(?: (.*))?$/);
+		if (scalar) {
+			const [, key, rawValue] = scalar;
+			if (Object.hasOwn(frontmatter, key)) return invalid('DUPLICATE_KEY');
+			keys.push(key);
+			if (key === 'tools' && rawValue === undefined) {
+				frontmatter[key] = [];
+				currentArray = key;
+				continue;
+			}
+			if (rawValue === undefined || rawValue.length === 0 || rawValue.includes('#')
+				|| rawValue.startsWith('[') || rawValue.startsWith('{')) return invalid('FRONTMATTER_INVALID');
+			frontmatter[key] = rawValue === 'true' ? true : rawValue === 'false' ? false
+				: rawValue.replace(/^(['"])(.*)\1$/, '$2');
+			currentArray = null;
+			continue;
+		}
+		const item = line.match(/^ {2}- ([a-z][a-z0-9_]*)$/);
+		if (item && currentArray === 'tools') {
+			frontmatter.tools.push(item[1]);
+			continue;
+		}
+		return invalid('FRONTMATTER_INVALID');
+	}
+	return { ok: true, frontmatter, keys, body, error: null };
+}
+
+export function validateAntigravityAgent(expectedName, text, allowWorkspaceWrite) {
+	const errors = [];
+	const parsed = parseAntigravityFrontmatter(text);
+	if (!parsed.ok) return [`${expectedName}.md ${parsed.error}.`];
+	const { frontmatter, keys } = parsed;
+	for (const key of keys) if (!ANTIGRAVITY_ALLOWED_FRONTMATTER_KEYS.has(key)) errors.push(`${expectedName}.md has unsupported key ${key}.`);
+	if (frontmatter.name !== expectedName || UPSTREAM_GENERIC_NAMES.has(frontmatter.name)) errors.push(`${expectedName}.md has invalid name.`);
+	if (typeof frontmatter.description !== 'string' || !frontmatter.description.trim()
+		|| /[\r\n]/.test(frontmatter.description)) errors.push(`${expectedName}.md has invalid description.`);
+	if (frontmatter.subagent !== true || frontmatter.mainAgent !== false) errors.push(`${expectedName}.md has invalid agent flags.`);
+	if (!ANTIGRAVITY_ALLOWED_MODELS.has(frontmatter.model)) errors.push(`${expectedName}.md has invalid model.`);
+	const allowedTools = allowWorkspaceWrite ? ANTIGRAVITY_IMPLEMENTER_TOOLS : ANTIGRAVITY_READONLY_TOOLS;
+	if (frontmatter.commandExecutionPolicy !== 'off') errors.push(`${expectedName}.md has invalid commandExecutionPolicy.`);
+	if (!Array.isArray(frontmatter.tools) || frontmatter.tools.length !== allowedTools.size
+		|| new Set(frontmatter.tools).size !== frontmatter.tools.length
+		|| frontmatter.tools.some((tool) => ANTIGRAVITY_FORBIDDEN_TOOLS.has(tool) || !allowedTools.has(tool))) {
+		errors.push(`${expectedName}.md has invalid tools.`);
+	}
+	for (const pattern of FORBIDDEN_GLOBAL_INSTALL_PATTERNS) {
+		if (text.includes(pattern)) errors.push(`${expectedName}.md contains a global agent path.`);
+	}
+	return errors;
+}
+
+export async function validateAntigravityDirectory(rootDir = repositoryRoot) {
+	const errors = [];
+	const texts = new Map();
+	const directory = path.join(rootDir, '.agents', 'agents');
+	let entries;
+	try { entries = await readdir(directory, { withFileTypes: true }); }
+	catch (error) { return { errors: [`.agents/agents could not be read: ${error.message}.`], texts }; }
+	const expectedFiles = [...EXPECTED_AGENTS.keys()].map((owner) => `${owner}.md`).sort();
+	const actualFiles = entries.map((entry) => entry.name).sort();
+	if (!sameMembers(actualFiles, expectedFiles)) errors.push(`.agents/agents must contain exactly ${expectedFiles.join(', ')}.`);
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.endsWith('.md')) errors.push(`.agents/agents contains invalid entry ${entry.name}.`);
+	}
+	const names = new Set();
+	for (const [owner, policy] of EXPECTED_AGENTS) {
+		let text;
+		try { text = await readFile(path.join(directory, `${owner}.md`), 'utf8'); }
+		catch (error) { errors.push(`${owner}.md could not be read: ${error.message}.`); continue; }
+		texts.set(owner, text);
+		errors.push(...validateAntigravityAgent(owner, text, policy.allowWorkspaceWrite));
+		const name = parseAntigravityFrontmatter(text).frontmatter?.name;
+		if (names.has(name)) errors.push(`Duplicate Antigravity agent name ${name}.`);
+		names.add(name);
+	}
+	return { errors, texts };
+}
+
+export async function validateAgentInfrastructure(rootDir = repositoryRoot) {
 const errors = [];
 
 function repositoryPath(...segments) {
-	const candidate = path.resolve(repositoryRoot, ...segments);
-	const relative = path.relative(repositoryRoot, candidate);
+	const candidate = path.resolve(rootDir, ...segments);
+	const relative = path.relative(rootDir, candidate);
 	if (relative.startsWith('..') || path.isAbsolute(relative)) {
 		throw new Error(`Validator path escapes repository: ${candidate}`);
 	}
@@ -59,10 +164,6 @@ async function readRepositoryText(...segments) {
 function stringValue(text, key) {
 	const match = text.match(new RegExp(`^${key}\\s*=\\s*"([^"\\r\\n]+)"\\s*$`, 'm'));
 	return match?.[1] ?? null;
-}
-
-function sameMembers(actual, expected) {
-	return actual.length === expected.length && actual.every((value, index) => value === expected[index]);
 }
 
 function topLevelTomlKeys(text) {
@@ -109,8 +210,7 @@ try {
 		readRepositoryText('config', 'codex-workflow-evaluations.json'),
 	]);
 } catch (error) {
-	console.error(`Agent infrastructure validation could not read required files: ${error.message}`);
-	process.exit(1);
+	return { errors: [`Agent infrastructure validation could not read required files: ${error.message}`], expectedNames: [...EXPECTED_AGENTS.keys()].sort(), revision: null };
 }
 
 const expectedNames = [...EXPECTED_AGENTS.keys()].sort();
@@ -148,6 +248,9 @@ const parsedWorkflowContract = parseStrictJson(workflowContract);
 const modelRegistry = loadRegistrySnapshot();
 const seenAgentNames = new Set();
 const governedTexts = [config, governance, routing, agentsInstructions, modelUsage, adoption];
+const antigravity = await validateAntigravityDirectory(rootDir);
+errors.push(...antigravity.errors);
+governedTexts.push(...antigravity.texts.values());
 
 for (const [expectedName, expected] of EXPECTED_AGENTS) {
 	let text;
@@ -199,6 +302,11 @@ for (const [expectedName, expected] of EXPECTED_AGENTS) {
 	if (!/^description\s*=\s*"[^"\r\n]+"\s*$/m.test(text)) {
 		errors.push(`${expectedName}.toml has no single-line description.`);
 	}
+	const peerText = antigravity.texts.get(expectedName);
+	const peerDescription = peerText === undefined ? null : parseAntigravityFrontmatter(peerText).frontmatter?.description;
+	if (peerText !== undefined && peerDescription !== stringValue(text, 'description')) {
+		errors.push(`${expectedName}.md description must match the Codex owner.`);
+	}
 	if (!/^developer_instructions\s*=\s*"""[\s\S]+"""\s*$/m.test(text)) {
 		errors.push(`${expectedName}.toml has no multiline developer_instructions.`);
 	}
@@ -230,7 +338,7 @@ if (/^##\s+Approved supporting UI skills/im.test(agentsInstructions)) {
 	errors.push('AGENTS.md must not present unadmitted third-party skills under "Approved supporting UI skills".');
 }
 
-for (const pattern of ['~/.codex/agents', '~\\.codex\\agents', '$HOME/.codex/agents', '%USERPROFILE%\\.codex\\agents']) {
+for (const pattern of FORBIDDEN_GLOBAL_INSTALL_PATTERNS) {
 	if (governedTexts.some((text) => text.includes(pattern))) {
 		errors.push(`Governance files must not introduce a user-level Agent installation instruction (${pattern}).`);
 	}
@@ -254,12 +362,17 @@ try {
 	errors.push('Codex workflow validation failed.');
 }
 
-if (errors.length > 0) {
-	console.error('Agent infrastructure validation failed:');
-	for (const error of errors) {
-		console.error(`- ${error}`);
-	}
-	process.exit(1);
+return { errors, expectedNames, revision: modelRegistry.latest.approvedRevision };
 }
 
-console.log(`Agent infrastructure valid: ${expectedNames.join(', ')}; Model Registry snapshot ${modelRegistry.latest.approvedRevision}`);
+export async function main() {
+	const { errors, expectedNames, revision } = await validateAgentInfrastructure(repositoryRoot);
+	if (errors.length > 0) {
+		console.error('Agent infrastructure validation failed:');
+		for (const error of errors) console.error(`- ${error}`);
+		return 1;
+	}
+	console.log(`Agent infrastructure valid: ${expectedNames.join(', ')}; Model Registry snapshot ${revision}`);
+	return 0;
+}
+if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) process.exitCode = await main();

@@ -1,6 +1,8 @@
 {
   "schemaVersion": "1.0",
   "contractVersion": "1.0",
+  "harnesses": ["codex", "antigravity"],
+  "liveRouting": {"schemaVersion":"1.1","defaultHarness":"codex","antigravity":{"workspaceMode":"inherit","maxDelegationDepth":1,"allowConcurrentWriters":false}},
   "owners": ["press_system_architect","publication_contract_guardian","agent_runtime_security_engineer","press_app_implementer","qa_release_reviewer"],
   "taskSignal": {
     "keys": [
@@ -59,7 +61,7 @@
   "resources": ["repository-contracts","codegraph-index","rtk-readonly","node-governance-validator","baukasten.press-ui","baukasten.complexity-review","baukasten.complexity-audit"],
   "registeredEvidenceRefs": ["evidence:BAP-84:phase-1"],
   "settledDecisions": ["decision:BAP-84:evaluated-model-routing"],
-  "trustedContext": ["AGENTS.md","docs/ADAPTIVE_AGENT_GOVERNANCE.md","docs/AGENT_ROUTING.md","docs/CODEX_MODEL_USAGE.md","docs/TEST_STRATEGY.md","docs/SKILL_ADMISSION_ROUTING.md","docs/SKILL_REGISTRY.md","config/codex-workflow-contract.json","config/codex-workflow-evaluations.json",".codex/config.toml",".codex/agents/press_system_architect.toml",".codex/agents/publication_contract_guardian.toml",".codex/agents/agent_runtime_security_engineer.toml",".codex/agents/press_app_implementer.toml",".codex/agents/qa_release_reviewer.toml"],
+  "trustedContext": ["AGENTS.md","docs/ADAPTIVE_AGENT_GOVERNANCE.md","docs/AGENT_ROUTING.md","docs/CODEX_MODEL_USAGE.md","docs/TEST_STRATEGY.md","docs/SKILL_ADMISSION_ROUTING.md","docs/SKILL_REGISTRY.md","config/codex-workflow-contract.json","config/codex-workflow-evaluations.json",".codex/config.toml",".codex/agents/press_system_architect.toml",".codex/agents/publication_contract_guardian.toml",".codex/agents/agent_runtime_security_engineer.toml",".codex/agents/press_app_implementer.toml",".codex/agents/qa_release_reviewer.toml",".agents/agents/press_system_architect.md",".agents/agents/publication_contract_guardian.md",".agents/agents/agent_runtime_security_engineer.md",".agents/agents/press_app_implementer.md",".agents/agents/qa_release_reviewer.md"],
   "requiredGates": ["owner-routing","independent-qa","evaluation-promotion"],
   "decisionCodes": ["INVALID_SIGNAL","CONTEXT_ENTRY_UNREGISTERED","PREREQUISITE_DECISION_MISSING","HUMAN_DECISION_REQUIRED","BLOCKED_AUTHORITY","EVALUATION_REQUIRED","RESOURCE_UNAVAILABLE","CAPABILITY_UNAVAILABLE","RUNTIME_CAPABILITY_UNVERIFIED","VALIDATION_FAILED","OWNER_ARCHITECTURE","OWNER_PUBLICATION","OWNER_RUNTIME","OWNER_IMPLEMENTATION","OWNER_REVIEW","AUTOMATIC_TUPLE","CANDIDATE_EVALUATED","EVALUATION_ONLY_TUPLE","CANDIDATE_NOT_ELIGIBLE","REQUESTED_TUPLE_UNKNOWN","REQUESTED_TUPLE_UNAVAILABLE","RUNTIME_UNATTESTED","REQUIRED_RESOURCE_UNAVAILABLE","RTK_RESOURCE_UNAVAILABLE","TUPLE_RESOURCE_UNAVAILABLE","UI_RESOURCE_UNAVAILABLE"],
   "fallbackCodes": ["FALLBACK_CODEGRAPH_TO_RTK"],

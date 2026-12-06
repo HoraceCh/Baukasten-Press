@@ -1,7 +1,7 @@
 # Baukasten Press — Adaptive Agent Governance Framework
 
 - **Document ID:** BP-GOV-03
-- **Version:** 1.0
+- **Version:** 1.1 (Controlled Multi-Harness Governance Migration — Codex + Antigravity)
 - **Status:** Approved (Owner-approved from Draft 0.2 with adjustments)
 - **Date:** 2026-12-05
 - **Scope:** Agent Identity / Ownership / Runtime / Permissions / Subagents / Skills / Model Routing / QA / Evidence
@@ -77,7 +77,7 @@ BP-GOV-03 coordinates execution across the following independent contracts witho
 | P1 | Formally Owner-approved project decisions, ADRs, and canonical domain/publication contracts |
 | P2 | Frozen specialized contracts: Security, Test Strategy, Environment, Git Safety, Skill Admission |
 | P3 | `BP-GOV-03` (`docs/ADAPTIVE_AGENT_GOVERNANCE.md`) |
-| P4 | `AGENTS.md` summary, `docs/AGENT_ROUTING.md`, `.codex/` role files, Harness & Skill configs |
+| P4 | `AGENTS.md` summary, `docs/AGENT_ROUTING.md`, `.codex/` and `.agents/agents/` role files, Harness & Skill configs |
 | P5 | Linear Issue and task-level execution instructions |
 
 When multiple contracts apply concurrently, all constraints must be satisfied. On irreconcilable conflict, the stricter security requirement applies and the conflict is escalated to the Project Owner. A Linear Issue may narrow scope but cannot widen granted authority.
@@ -173,7 +173,7 @@ Effective child agent permission is always the intersection:
 
 `Effective Permission = Parent Capability ∩ Task Scope ∩ Runtime Capability`
 
-Role files, models, Skills, and alternate harnesses never grant or escalate permissions.
+This is a monotonic set intersection. Missing, malformed, or unverified runtime inputs fail closed. Neither union nor fallback may widen permission, and Codex and Antigravity share the same owner ceiling. Role files, models, Skills, and alternate harnesses never grant or escalate permissions.
 
 ---
 
@@ -224,10 +224,38 @@ Fail-higher rules: R1/R2 ambiguity defaults to **R2**; R2/R3 ambiguity defaults 
 
 ## 9. Harness, Model & Tooling Policy
 
-- **Primary Harness:** Codex. OpenCode (`opencode.jsonc`, `validate-opencode-governance.mjs`) and OMO active rule integration (`.omo/rules/agent-governance.md`) are **retired**.
+- **Primary Harness:** Codex, registered through `.codex/config.toml` and `.codex/agents/*.toml`. Antigravity is a supported peer execution adapter, registered 1:1 through `.agents/agents/*.md` and invoked natively through `invoke_subagent`. It is not an independent authority system and cannot exceed Codex baseline permissions. OpenCode (`opencode.jsonc`, `validate-opencode-governance.mjs`) and OMO active rule integration (`.omo/rules/agent-governance.md`) are **retired**.
 - **Optional Tooling:** Serena (`.serena/`) is an optional TypeScript LSP/navigation utility only — never a governance authority, sandbox substitute, or R3 write-exposed review tool.
 - **Model Governance (BAP-84 / BAP-93):** Preserved independently (`config/model-registry.snapshot.json`). Model choice never elevates permissions. L1–L4 dynamic routing remains `RUNTIME_CAPABILITY_UNVERIFIED` until a trusted harness adapter attests live runtime identity.
 - **Future Runtime:** Deterministic DAG Scheduler, Capability Broker, Pi AI, and Pi Schema remain unapproved proposals and must not be introduced as mandatory dependencies without approved ADRs and PoCs.
+
+---
+
+### BP-GOV-03 v1.1 multi-harness execution boundary
+
+Codex remains the primary implementation, command-execution, and validation harness. Google Antigravity is a peer execution adapter for the same five Canonical Owners, preserving the authority graph under `Parent Capability ∩ Task Scope ∩ Runtime Capability`. Live routing accepts the closed `harness` enum `codex | antigravity`, with `codex` as the default. The selected harness is bound into each route decision and typed handoff packet. Caller-provided `runtimeAttestation`, `registryObservation`, or `snapshot` is rejected. L1–L4 execution remains `RUNTIME_CAPABILITY_UNVERIFIED` without trusted, non-caller attestation from the selected harness.
+
+Antigravity adapters map 1:1 to Canonical Owners in `.agents/agents/<owner>.md`. Frontmatter may declare only `name`, `description`, `subagent`, `mainAgent`, `model`, `commandExecutionPolicy`, and `tools`. All Antigravity adapters must declare `commandExecutionPolicy: off`. Read-only owners declare exact tools `[read_file, send_message]`, while Antigravity `press_app_implementer` is a **file-edit-only** adapter with exact declared tools `[read_file, edit_file, write_file, send_message]` (`run_command`, shell/terminal execution, subagent delegation, and MCP calls are prohibited). These fields narrow declared tools and do not prove OS isolation. The frontmatter `model` value is an adapter hint; `config/model-registry.snapshot.json` controls model binding. Invocation must be empirically verified before treating the adapter as available.
+
+File edits and command execution / automated validation (`mise exec`, `npm run validate*`, `node --test`, diff checks) are explicitly separated: validation executes in a separately authorized execution boundary serialized after file edits complete, with Codex remaining the primary implementation, command-execution, and validation harness. Under SEC-08, the file-only Implementer must report validation as unrun/pending external execution and must never claim unrun tests or validators passed. Independent R3 `qa_release_reviewer` acceptance still requires a zero-MCP read-only runtime and immutable pre/post SHA-256 verification.
+
+Antigravity uses `Workspace: "inherit"` only. `branch` and `share` are forbidden. Maximum delegation depth is 1, with no recursive fan-out or `/swarm` or `/teamwork` concurrent-writer bypass in the canonical worktree. User-level global agent installation and shadowing are forbidden. The `protectedWritePath` rule continues to block ordinary writes to all of `.agents/`. Exact `.agents/agents/<owner>.md` references are allowed in compact handoff paths only. The Phase 2 migration is limited to its one-time P1 Owner-approved paths.
+
+### v1.0 → v1.1 control disposition
+
+| v1.0 control | Disposition | v1.1 rationale |
+| --- | --- | --- |
+| Five Canonical Owners and SEC-01–SEC-10 | RETAIN | One owner per task, the authority graph under `Parent Capability ∩ Task Scope ∩ Runtime Capability`, and SEC-01–SEC-10 (including SEC-08 prohibition on claiming unrun validation passed) apply across both harnesses. |
+| Modes 1–4, R0–R3, and fail-higher rules | RETAIN | Execution authority and independent review remain risk-based; file edits and serialized validation are separated across execution boundaries, and R3 `qa_release_reviewer` acceptance still requires zero-MCP read-only review plus immutable pre/post SHA-256 verification. |
+| Central Model Registry and `RUNTIME_CAPABILITY_UNVERIFIED` | RETAIN | Harness selection cannot attest model identity. |
+| Single Canonical Worktree + Serialized Write Execution | RETAIN | Peer adapters share one writer limit. |
+| Global read-only admission retirement | RETAIN | Historical Stage 0.1 evidence and optional Stage 0.2 recovery remain recorded. |
+| OpenCode and OMO active integration retirement | RETAIN | Historical records remain provenance only. |
+| Codex-only live harness assumption | RETIRE | Antigravity may execute as a bounded peer adapter after empirical invocation verification. |
+| Harness scope | MODIFY | Codex remains the primary implementation, command-execution, and validation harness; Antigravity executes as a peer adapter with file-edit-only implementation and serialized external validation. |
+| `.codex/` and `.agents/agents/` adapter registration | MODIFY | The same five owners receive separate, 1:1 declarations; all Antigravity adapters set `commandExecutionPolicy: off`, and Antigravity `press_app_implementer` is file-edit-only (`[read_file, edit_file, write_file, send_message]`) with shell, subagent, and MCP tools prohibited. |
+| Handoff path allowance and `.agents/` write protection | MODIFY | Exact owner adapter paths are readable handoff references while ordinary writes stay blocked. |
+| `validate-agent-infrastructure.mjs` coverage | MODIFY | Validation enforces `commandExecutionPolicy: off` across all Antigravity adapters, exact tool-set equality, rejection of shell/command/MCP/delegation tools, and global-shadowing checks. |
 
 ---
 
@@ -254,10 +282,13 @@ Required loop: `Fresh-read Issue → Verify Authorization → Execute Task → V
 
 | Asset | Disposition under BP-GOV-03 |
 | --- | --- |
-| `docs/ADAPTIVE_AGENT_GOVERNANCE.md` | Canonical BP-GOV-03 specification (Created, Approved) |
+| `docs/ADAPTIVE_AGENT_GOVERNANCE.md` | Canonical BP-GOV-03 v1.1 specification (Approved) |
 | `AGENTS.md` | Retained as execution entry point; aligned to BP-GOV-03 & governed Skill list |
 | `docs/AGENT_ROUTING.md` | Aligned to BP-GOV-03 with structured Canonical Owners table |
 | `.codex/config.toml`, `.codex/agents/*.toml` | Retained 5 Canonical Owners + BAP-93 bindings; role separated from OS permissions |
+| `.agents/agents/*.md` | Antigravity peer adapters for exactly the same 5 Canonical Owners |
+| `config/codex-workflow-contract.json`, `scripts/validate-codex-workflow.mjs`, `scripts/validate-agent-infrastructure.mjs`, `tests/codex-workflow.test.mjs` | v1.1 closed harness routing, handoff binding, and adapter validation |
+| `config/codex-workflow-evaluations.json` | Retained untouched for BAP-84 historical replay |
 | `docs/SKILL_REGISTRY.md`, `docs/SKILL_ADMISSION_ROUTING.md` | Retained BAP-50–58 fail-closed rules; fixed stale registry status & `validate:skills` |
 | `docs/CODEX_MODEL_USAGE.md`, `config/model-registry.snapshot.json` | Retained BAP-84 / BAP-93 Model Governance independently |
 | `docs/GIT_SAFETY.md`, `config/git-safety-contract.json` | Preserved unchanged in authority; removed retired OpenCode hook |

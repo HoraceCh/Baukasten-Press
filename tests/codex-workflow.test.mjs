@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import test from 'node:test';
 import path from 'node:path';
 
-import { checkRegistryFreshness, checkRegistrySnapshot, loadRegistrySnapshot, parseStrictJson, readCentralRegistry, registryBinding, replayHistoricalRoute, repositoryRoot, routeTask, routeTaskFromRegistry, SAFE_STATES, validateHandoff, validateRoutePacket, validateWorkflow } from '../scripts/validate-codex-workflow.mjs';
+import { checkRegistryFreshness, checkRegistrySnapshot, evaluateEffectiveCapability, loadRegistrySnapshot, parseStrictJson, readCentralRegistry, registryBinding, replayHistoricalRoute, repositoryRoot, routeTask, routeTaskFromRegistry, SAFE_STATES, validateHandoff, validateRoutePacket, validateWorkflow } from '../scripts/validate-codex-workflow.mjs';
+import { ANTIGRAVITY_FORBIDDEN_TOOLS, ANTIGRAVITY_IMPLEMENTER_TOOLS, validateAntigravityAgent, validateAgentInfrastructure } from '../scripts/validate-agent-infrastructure.mjs';
 
 const contract = parseStrictJson(await readFile(path.join(repositoryRoot, 'config', 'codex-workflow-contract.json'), 'utf8'));
 const evaluations = parseStrictJson(await readFile(path.join(repositoryRoot, 'config', 'codex-workflow-evaluations.json'), 'utf8'));
@@ -233,7 +235,7 @@ test('selected context is bounded and cannot widen repository or publication aut
 test('typed handoffs bind route identity, selected context and the compact result', () => {
 	const decision = routeTask({ ...signal, taskClass: 'mechanical' }, selected, contract);
 	const packet = { context: { contextClass: 'C3', paths: selected }, capability: {
-		owner: decision.primaryOwner, level: 'L0', lane: 'deterministic', revision: decision.registryRevision,
+		harness: decision.harness, owner: decision.primaryOwner, level: 'L0', lane: 'deterministic', revision: decision.registryRevision,
 		model: null, reasoning: null, sandbox: 'read-only' },
 		deliveryAck: { owner: decision.primaryOwner, outcome: 'accepted' },
 		result: { identifiers: ['BAP-93'], paths: [], refs: [] } };
@@ -245,4 +247,240 @@ test('typed handoffs bind route identity, selected context and the compact resul
 		decision, contract), 'HANDOFF_INVALID');
 	assert.equal(validateRoutePacket({ ...packet, result: { ...packet.result, identifiers: ['x'.repeat(16385)] } },
 		decision, contract), 'HANDOFF_INVALID');
+});
+
+test('live harness routing is closed and preserves owner and capability parity', () => {
+	const mechanical = { ...signal, taskClass: 'mechanical' };
+	const codex = routeTask(mechanical, selected, contract);
+	const antigravity = routeTask(mechanical, selected, contract, { harness: 'antigravity' });
+	assert.equal(codex.harness, 'codex');
+	assert.equal(antigravity.harness, 'antigravity');
+	for (const key of ['primaryOwner', 'capabilityLevel', 'sandboxCeiling', 'selectedResourceIds', 'requiredGates']) {
+		assert.deepEqual(antigravity[key], codex[key]);
+	}
+	for (const harness of ['claude-code', 'custom']) {
+		assert.equal(routeTask(mechanical, selected, contract, { harness }).status, 'VALIDATION_FAILED');
+	}
+	for (const key of ['runtimeAttestation', 'registryObservation', 'snapshot']) {
+		assert.equal(routeTask(mechanical, selected, contract, { harness: 'antigravity', [key]: {} }).status, 'VALIDATION_FAILED');
+	}
+	const packet = { context: { contextClass: codex.contextClass, paths: selected },
+		capability: { harness: 'codex', owner: codex.primaryOwner, level: 'L0', lane: codex.lane,
+			revision: codex.registryRevision, model: null, reasoning: null, sandbox: codex.sandboxCeiling },
+		deliveryAck: { owner: codex.primaryOwner, outcome: 'accepted' },
+		result: { identifiers: ['BAP-93'], paths: [], refs: [] } };
+	assert.equal(validateRoutePacket(packet, codex, contract), null);
+	assert.equal(validateRoutePacket({ ...packet, capability: { ...packet.capability, harness: 'antigravity' } }, codex, contract), 'HANDOFF_INVALID');
+	assert.equal(validateRoutePacket({ ...packet, capability: { ...packet.capability, harness: 'antigravity' } }, antigravity, contract), null);
+});
+
+test('Antigravity handoff paths are exact while workspace writes remain protected', () => {
+	for (const owner of contract.owners) {
+		assert.equal(validateHandoff({ identifiers: [], paths: ['.agents/agents/' + owner + '.md'], refs: [] }, contract), null);
+	}
+	for (const rejected of ['.agents/skills/baukasten-press-ui/SKILL.md', '.agents/agents/other.md',
+		'.agents/README.md', '.agents/agents/../agents/press_app_implementer.md']) {
+		assert.equal(validateHandoff({ identifiers: [], paths: [rejected], refs: [] }, contract), 'HANDOFF_INVALID');
+	}
+	const writable = { ...signal, taskClass: 'implementation', surfaces: ['workspace'],
+		mutationIntent: 'workspace-write' };
+	for (const harness of ['codex', 'antigravity']) {
+		for (const protectedPath of ['.agents/agents/press_app_implementer.md',
+			'.AGENTS/agents/qa_release_reviewer.md', '.agents/skills/example/SKILL.md']) {
+			assert.equal(routeTask({ ...writable, paths: [protectedPath] }, selected, contract, { harness }).status, 'BLOCKED_AUTHORITY');
+		}
+	}
+});
+
+test('effective capability plans a monotonic intersection without caller attestation', () => {
+	const base = { harness: 'codex', owner: 'press_app_implementer',
+		parentCapabilities: ['read', 'workspace-write', 'local-validate'],
+		taskScopeCapabilities: ['read', 'workspace-write', 'local-validate'],
+		runtimeCapabilities: ['read', 'local-validate'] };
+	const planned = evaluateEffectiveCapability(base);
+	assert.equal(planned.status, 'RUNTIME_CAPABILITY_UNVERIFIED');
+	assert.deepEqual(planned.effectiveCapabilities, []);
+	assert.equal(planned.sandboxCeiling, 'read-only');
+	assert.deepEqual(planned.plannedCapabilities, ['read', 'local-validate']);
+	assert.equal(planned.plannedSandboxCeiling, 'read-only');
+	const allLayers = { ...base, runtimeCapabilities: base.parentCapabilities };
+	const writablePlan = evaluateEffectiveCapability(allLayers);
+	assert.equal(writablePlan.status, 'RUNTIME_CAPABILITY_UNVERIFIED');
+	assert.deepEqual(writablePlan.effectiveCapabilities, []);
+	assert.equal(writablePlan.sandboxCeiling, 'read-only');
+	assert.deepEqual(writablePlan.plannedCapabilities, ['read', 'workspace-write', 'local-validate']);
+	assert.equal(writablePlan.plannedSandboxCeiling, 'workspace-write');
+	const peer = evaluateEffectiveCapability({ ...allLayers, harness: 'antigravity' });
+	for (const field of ['plannedCapabilities', 'plannedSandboxCeiling', 'effectiveCapabilities', 'sandboxCeiling']) {
+		assert.deepEqual(peer[field], writablePlan[field]);
+	}
+	const reviewer = evaluateEffectiveCapability({ ...allLayers, owner: 'qa_release_reviewer' });
+	assert.deepEqual(reviewer.plannedCapabilities, ['read']);
+	assert.equal(reviewer.plannedSandboxCeiling, 'read-only');
+	for (const rejected of [
+		{ ...base, runtimeAttestation: { source: 'made-up', verified: true, harness: 'codex', owner: 'press_app_implementer' } },
+		{ ...base, runtimeAttestation: { source: 'trusted-adapter', verified: true, harness: 'codex', owner: 'press_app_implementer' } },
+	]) {
+		const result = evaluateEffectiveCapability(rejected);
+		assert.equal(result.status, 'VALIDATION_FAILED');
+		assert.deepEqual(result.effectiveCapabilities, []);
+		assert.equal(result.sandboxCeiling, 'read-only');
+	}
+	const positional = evaluateEffectiveCapability(base, { source: 'made-up', verified: true, harness: 'codex', owner: 'press_app_implementer' });
+	assert.equal(positional.status, 'VALIDATION_FAILED');
+	assert.deepEqual(positional.effectiveCapabilities, []);
+	assert.equal(positional.sandboxCeiling, 'read-only');
+	const empty = evaluateEffectiveCapability({ ...base, runtimeCapabilities: [] });
+	assert.equal(empty.status, 'CAPABILITY_UNAVAILABLE');
+	assert.deepEqual(empty.effectiveCapabilities, []);
+	assert.equal(empty.sandboxCeiling, 'read-only');
+	for (const authority of ['publication', 'vault-write', 'provider-call', 'credential-access', 'git-mutation']) {
+		const result = evaluateEffectiveCapability({ ...base, taskScopeCapabilities: [authority] });
+		assert.equal(result.status, 'BLOCKED_AUTHORITY');
+		assert.deepEqual(result.effectiveCapabilities, []);
+		assert.equal(result.sandboxCeiling, 'read-only');
+	}
+	assert.equal(evaluateEffectiveCapability({ ...base, harness: 'custom' }).status, 'VALIDATION_FAILED');
+	assert.equal(evaluateEffectiveCapability({ ...base, runtimeCapabilities: ['unknown'] }).status, 'VALIDATION_FAILED');
+});
+
+test('live workflow schema rejects harness and Antigravity policy drift', () => {
+	const drift = (change) => {
+		const copy = structuredClone(contract);
+		change(copy);
+		assert.ok(validateWorkflow(copy, evaluations).errors.includes('CONTRACT_SCHEMA_INVALID'));
+	};
+	drift((copy) => { copy.harnesses.pop(); });
+	drift((copy) => { copy.harnesses.push('custom'); });
+	for (const mode of ['branch', 'share']) drift((copy) => { copy.liveRouting.antigravity.workspaceMode = mode; });
+	drift((copy) => { copy.liveRouting.antigravity.maxDelegationDepth = 2; });
+	drift((copy) => { copy.liveRouting.antigravity.allowConcurrentWriters = true; });
+	drift((copy) => { copy.trustedContext.push('.agents/skills/example/SKILL.md'); });
+});
+
+test('Antigravity frontmatter rejects authority and delegation drift', () => {
+	const valid = ['---', 'name: qa_release_reviewer', 'description: Read-only review.',
+		'subagent: true', 'mainAgent: false', 'model: pro', 'commandExecutionPolicy: off',
+		'tools:', '  - read_file', '  - send_message', '---', 'Review.', ''].join('\n');
+	assert.deepEqual(validateAntigravityAgent('qa_release_reviewer', valid, false), []);
+	for (const omitted of ['  - read_file\n', '  - send_message\n']) {
+		assert.notDeepEqual(validateAntigravityAgent('qa_release_reviewer',
+			valid.replace(omitted, ''), false), []);
+	}
+	for (const mutation of ['name: code_reviewer', 'mainAgent: true', 'subagent: false',
+		'model: custom', 'commandExecutionPolicy: sandbox']) {
+		const key = mutation.split(':')[0];
+		assert.notDeepEqual(validateAntigravityAgent('qa_release_reviewer',
+			valid.replace(new RegExp('^' + key + ':.*$', 'm'), mutation), false), []);
+	}
+	for (const key of ['mcpServers', 'plugins', 'skills', 'unknownKey']) {
+		assert.notDeepEqual(validateAntigravityAgent('qa_release_reviewer',
+			valid.replace('tools:', key + ': value\ntools:'), false), []);
+	}
+	for (const tool of ['write_file', 'run_command', 'invoke_subagent']) {
+		assert.notDeepEqual(validateAntigravityAgent('qa_release_reviewer',
+			valid.replace('  - send_message', '  - ' + tool), false), []);
+	}
+	assert.notDeepEqual(validateAntigravityAgent('qa_release_reviewer',
+		valid.replace('model: pro', 'model: pro\nmodel: pro'), false), []);
+	assert.notDeepEqual(validateAntigravityAgent('qa_release_reviewer',
+		valid + '~/.gemini/config/agents', false), []);
+	assert.deepEqual([...ANTIGRAVITY_IMPLEMENTER_TOOLS], ['read_file', 'edit_file', 'write_file', 'send_message']);
+	assert.equal(ANTIGRAVITY_FORBIDDEN_TOOLS.has('run_command'), true);
+	const implementer = ['---', 'name: press_app_implementer', 'description: File-only implementation.',
+		'subagent: true', 'mainAgent: false', 'model: pro', 'commandExecutionPolicy: off',
+		'tools:', '  - read_file', '  - edit_file', '  - write_file', '  - send_message', '---', 'Implement.', ''].join('\n');
+	assert.deepEqual(validateAntigravityAgent('press_app_implementer', implementer, true), []);
+	for (const tool of ['run_command', 'exec_command', 'shell', 'bash', 'powershell', 'pwsh', 'cmd', 'terminal']) {
+		assert.notDeepEqual(validateAntigravityAgent('press_app_implementer',
+			implementer.replace('  - send_message', '  - send_message\n  - ' + tool), true), []);
+		assert.notDeepEqual(validateAntigravityAgent('press_app_implementer',
+			implementer.replace('  - send_message', '  - ' + tool), true), []);
+	}
+	for (const policy of ['sandbox', 'on', 'auto', 'eager', 'bypass', 'true']) {
+		assert.notDeepEqual(validateAntigravityAgent('press_app_implementer',
+			implementer.replace('commandExecutionPolicy: off', 'commandExecutionPolicy: ' + policy), true), []);
+	}
+	assert.notDeepEqual(validateAntigravityAgent('press_app_implementer',
+		implementer.replace('commandExecutionPolicy: off\n', ''), true), []);
+	for (const requiredTool of ['read_file', 'edit_file', 'write_file', 'send_message']) {
+		assert.notDeepEqual(validateAntigravityAgent('press_app_implementer',
+			implementer.replace('  - ' + requiredTool + '\n', ''), true), []);
+	}
+	assert.notDeepEqual(validateAntigravityAgent('press_app_implementer',
+		implementer.replace('  - send_message', '  - write_file'), true), []);
+	for (const tool of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'swarm', 'run_workflow',
+		'call_mcp_tool', 'list_resources', 'read_resource', 'manage_task', 'custom_tool']) {
+		assert.notDeepEqual(validateAntigravityAgent('press_app_implementer',
+			implementer.replace('  - send_message', '  - send_message\n  - ' + tool), true), []);
+		assert.notDeepEqual(validateAntigravityAgent('press_app_implementer',
+			implementer.replace('  - send_message', '  - ' + tool), true), []);
+	}
+	const fileOnlyCapability = evaluateEffectiveCapability({
+		harness: 'antigravity',
+		owner: 'press_app_implementer',
+		parentCapabilities: ['read', 'workspace-write', 'local-validate'],
+		taskScopeCapabilities: ['read', 'workspace-write', 'local-validate'],
+		runtimeCapabilities: ['read', 'workspace-write'],
+	});
+	assert.equal(fileOnlyCapability.status, 'RUNTIME_CAPABILITY_UNVERIFIED');
+	assert.deepEqual(fileOnlyCapability.effectiveCapabilities, []);
+	assert.equal(fileOnlyCapability.sandboxCeiling, 'read-only');
+	assert.deepEqual(fileOnlyCapability.plannedCapabilities, ['read', 'workspace-write']);
+	assert.equal(fileOnlyCapability.plannedSandboxCeiling, 'workspace-write');
+});
+
+test('registered agent infrastructure admits the repository', async () => {
+	assert.deepEqual((await validateAgentInfrastructure()).errors, []);
+});
+
+test('agent infrastructure rejects extra and missing Antigravity adapters in an isolated fixture', async () => {
+	const fixtureRoot = await mkdtemp(path.join(tmpdir(), 'bap-96-agents-'));
+	const required = [
+		'AGENTS.md', 'docs/ADAPTIVE_AGENT_GOVERNANCE.md', 'docs/AGENT_ROUTING.md',
+		'docs/CODEX_MODEL_USAGE.md', 'docs/AGENCY_AGENTS_ADOPTION.md',
+		'config/codex-workflow-contract.json', 'config/codex-workflow-evaluations.json',
+		'.codex/config.toml', ...contract.owners.map((owner) => '.codex/agents/' + owner + '.toml'),
+	];
+	try {
+		for (const relative of required) {
+			const destination = path.join(fixtureRoot, relative);
+			await mkdir(path.dirname(destination), { recursive: true });
+			await copyFile(path.join(repositoryRoot, relative), destination);
+		}
+		const agentDirectory = path.join(fixtureRoot, '.agents', 'agents');
+		await mkdir(agentDirectory, { recursive: true });
+		for (const owner of contract.owners) {
+			const toml = await readFile(path.join(repositoryRoot, '.codex', 'agents', owner + '.toml'), 'utf8');
+			const description = toml.match(/^description = "([^"]+)"$/m)?.[1];
+			assert.ok(description);
+			const implementer = owner === 'press_app_implementer';
+			const tools = implementer
+				? ['read_file', 'edit_file', 'write_file', 'send_message']
+				: ['read_file', 'send_message'];
+			const adapter = ['---', 'name: ' + owner, 'description: ' + description,
+				'subagent: true', 'mainAgent: false', 'model: pro',
+				'commandExecutionPolicy: off',
+				'tools:', ...tools.map((tool) => '  - ' + tool), '---', 'Owner adapter.', ''].join('\n');
+			await writeFile(path.join(agentDirectory, owner + '.md'), adapter);
+		}
+		assert.deepEqual((await validateAgentInfrastructure(fixtureRoot)).errors, []);
+		const implementerPath = path.join(agentDirectory, 'press_app_implementer.md');
+		const validImplementerAdapter = await readFile(implementerPath, 'utf8');
+		await writeFile(implementerPath, validImplementerAdapter.replace('commandExecutionPolicy: off', 'commandExecutionPolicy: sandbox'));
+		assert.ok((await validateAgentInfrastructure(fixtureRoot)).errors.some((error) => error.includes('commandExecutionPolicy')));
+		await writeFile(implementerPath, validImplementerAdapter.replace('  - send_message', '  - send_message\n  - run_command'));
+		assert.ok((await validateAgentInfrastructure(fixtureRoot)).errors.some((error) => error.includes('invalid tools')));
+		await writeFile(implementerPath, validImplementerAdapter);
+		assert.deepEqual((await validateAgentInfrastructure(fixtureRoot)).errors, []);
+		const extra = path.join(agentDirectory, 'extra_agent.md');
+		await writeFile(extra, 'extra');
+		assert.ok((await validateAgentInfrastructure(fixtureRoot)).errors.some((error) => error.includes('exactly')));
+		await rm(extra);
+		const missing = path.join(agentDirectory, 'qa_release_reviewer.md');
+		await rm(missing);
+		assert.ok((await validateAgentInfrastructure(fixtureRoot)).errors.some((error) => error.includes('qa_release_reviewer')));
+	} finally {
+		await rm(fixtureRoot, { recursive: true, force: true });
+	}
 });

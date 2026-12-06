@@ -15,8 +15,42 @@ const HISTORICAL_AUTOMATIC = ['gpt-5.6-terra/medium', 'gpt-5.6-sol/high'];
 const HISTORICAL_CANDIDATES = ['gpt-5.6-luna/low', 'gpt-5.6-sol/medium'];
 const HISTORICAL_EVALUATION_ONLY = ['gpt-5.6-sol/low', 'gpt-5.6-sol/xhigh', 'gpt-5.6-sol/max', 'gpt-5.6-sol/ultra', 'gpt-5.6-terra/low', 'gpt-5.6-terra/high', 'gpt-5.6-terra/xhigh', 'gpt-5.6-terra/max', 'gpt-5.6-terra/ultra', 'gpt-5.6-luna/medium', 'gpt-5.6-luna/high', 'gpt-5.6-luna/xhigh', 'gpt-5.6-luna/max', 'gpt-5.5/low', 'gpt-5.5/medium', 'gpt-5.5/high', 'gpt-5.5/xhigh', 'gpt-5.4/low', 'gpt-5.4/medium', 'gpt-5.4/high', 'gpt-5.4/xhigh', 'gpt-5.4-mini/low', 'gpt-5.4-mini/medium', 'gpt-5.4-mini/high', 'gpt-5.4-mini/xhigh'];
 export const SAFE_STATES = Object.freeze(['INVALID_SIGNAL', 'CONTEXT_ENTRY_UNREGISTERED', 'BLOCKED_AUTHORITY', 'PREREQUISITE_DECISION_MISSING', 'EVALUATION_REQUIRED', 'RESOURCE_UNAVAILABLE', 'CAPABILITY_UNAVAILABLE', 'RUNTIME_CAPABILITY_UNVERIFIED', 'VALIDATION_FAILED', 'HUMAN_DECISION_REQUIRED']);
+export const SUPPORTED_HARNESSES = Object.freeze(['codex', 'antigravity']);
+export const CAPABILITY_ATOMS = Object.freeze(['read', 'workspace-write', 'local-validate']);
+const BLOCKED_AUTHORITY_ATOMS = ['git-mutation', 'external-write', 'vault-write', 'publication', 'provider-call', 'credential-access'];
 const plain = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && (Object.getPrototypeOf(value) === null || Object.getPrototypeOf(value) === Object.prototype);
 const exact = (value, keys) => plain(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+export function evaluateEffectiveCapability(input, ...extra) {
+	const denied = (status, reason) => ({ status, effectiveCapabilities: [], plannedCapabilities: [], sandboxCeiling: 'read-only', plannedSandboxCeiling: 'read-only', reason });
+	const keys = ['harness', 'owner', 'parentCapabilities', 'taskScopeCapabilities', 'runtimeCapabilities'];
+	if (extra.length > 0 || !exact(input, keys) || !SUPPORTED_HARNESSES.includes(input.harness)
+		|| !['press_system_architect', 'publication_contract_guardian', 'agent_runtime_security_engineer', 'press_app_implementer', 'qa_release_reviewer'].includes(input.owner)) {
+		return denied('VALIDATION_FAILED', 'CAPABILITY_INPUT_INVALID');
+	}
+	const lists = [input.parentCapabilities, input.taskScopeCapabilities, input.runtimeCapabilities];
+	if (lists.some((entries) => !Array.isArray(entries))) return denied('VALIDATION_FAILED', 'CAPABILITY_INPUT_INVALID');
+	if (lists.some((entries) => entries.some((entry) => BLOCKED_AUTHORITY_ATOMS.includes(entry)))) {
+		return denied('BLOCKED_AUTHORITY', 'AUTHORITY_NOT_GRANTED');
+	}
+	if (lists.some((entries) => entries.length > 8 || new Set(entries).size !== entries.length
+		|| entries.some((entry) => typeof entry !== 'string' || !CAPABILITY_ATOMS.includes(entry)))) {
+		return denied('VALIDATION_FAILED', 'CAPABILITY_INPUT_INVALID');
+	}
+	const ownerCeiling = input.owner === 'press_app_implementer' ? CAPABILITY_ATOMS : ['read'];
+	const plannedCapabilities = CAPABILITY_ATOMS.filter((atom) => ownerCeiling.includes(atom)
+		&& lists.every((entries) => entries.includes(atom)));
+	if (plannedCapabilities.length === 0) return denied('CAPABILITY_UNAVAILABLE', 'EMPTY_CAPABILITY_INTERSECTION');
+	return {
+		status: 'RUNTIME_CAPABILITY_UNVERIFIED',
+		harness: input.harness,
+		owner: input.owner,
+		effectiveCapabilities: [],
+		sandboxCeiling: 'read-only',
+		plannedCapabilities,
+		plannedSandboxCeiling: plannedCapabilities.includes('workspace-write') ? 'workspace-write' : 'read-only',
+		reason: 'RUNTIME_ATTESTATION_UNAVAILABLE',
+	};
+}
 const forbidden = (value) => [...value].some((character) => { const code = character.codePointAt(0); return code !== undefined && (code < 32 || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)); });
 const strings = (value, maximum = 64) => Array.isArray(value) && value.length <= maximum && value.every((entry) => typeof entry === 'string' && entry.length > 0 && entry.length <= 256 && !forbidden(entry));
 const safePath = (value) => typeof value === 'string' && value.length > 0 && value.length <= 256 && !value.includes('\\') && !value.includes('..') && !/^[A-Za-z]:|^\\\\|[?*[\]{}]/.test(value) && !value.startsWith('/') && !value.includes('//') && !value.split('/').some((part) => part === '' || part === '.') && !/(?:vault|public-copy|publication|secret|credential)/i.test(value);
@@ -43,7 +77,15 @@ export function validateHandoff(payload, contract) {
 	let encoded;
 	try { encoded = JSON.stringify(payload); } catch { return 'HANDOFF_INVALID'; }
 	const identifiers = (value) => strings(value, 32) && value.every((entry) => /^BAP-[1-9][0-9]{0,5}$/.test(entry) || contract.owners.includes(entry) || contract.resources.includes(entry) || /^gpt-[a-z0-9.-]+\/(?:low|medium|high|xhigh|max|ultra)$/.test(entry));
-	const handoffPath = (value) => safePath(value) && /^(?:AGENTS\.md|(?:docs|config|scripts|tests|\.codex)\/[A-Za-z0-9._/-]+)$/.test(value);
+	const agentPaths = [
+		'.agents/agents/press_system_architect.md',
+		'.agents/agents/publication_contract_guardian.md',
+		'.agents/agents/agent_runtime_security_engineer.md',
+		'.agents/agents/press_app_implementer.md',
+		'.agents/agents/qa_release_reviewer.md',
+	];
+	const handoffPath = (value) => agentPaths.includes(value)
+		|| safePath(value) && /^(?:AGENTS\.md|(?:docs|config|scripts|tests|\.codex)\/[A-Za-z0-9._/-]+)$/.test(value);
 	const refs = (value) => strings(value, 32) && value.every((entry) => /^(?:evidence:BAP-84:[a-z0-9-]{1,64}|decision:BAP-84:[a-z0-9-]{1,64}|commit:[0-9a-f]{7,40}|test:BAP-84:[a-z0-9-]{1,64})$/.test(entry));
 	if (!plain(payload) || Buffer.byteLength(encoded, 'utf8') > contract.handoff.maximumBytes || !exact(payload, ['identifiers', 'paths', 'refs']) || !identifiers(payload.identifiers) || !strings(payload.paths, 32) || !payload.paths.every(handoffPath) || !refs(payload.refs)) return 'HANDOFF_INVALID';
 	return null;
@@ -308,7 +350,7 @@ function contextIsAdmitted(signal, policy, selectedContext, contextClass) {
 		|| signal.prerequisiteDecisionRefs.includes('decision:BAP-93:context-' + contextClass.toLowerCase());
 }
 
-const routeOptionKeys = ['contextClass', 'availableResources', 'preferCodegraph'];
+const routeOptionKeys = ['contextClass', 'availableResources', 'preferCodegraph', 'harness'];
 
 function validRouteOptions(options) {
 	return plain(options) && Object.keys(options).every((key) => routeOptionKeys.includes(key));
@@ -318,6 +360,9 @@ function planRoute(signal, selectedContext, contract, options, registryObservati
 	const rejected = checkRouteInputs(signal, selectedContext, contract);
 	if (rejected) return rejected;
 	if (!validRouteOptions(options)) return route('VALIDATION_FAILED');
+	const harness = options.harness === undefined ? (contract.liveRouting?.defaultHarness ?? 'codex') : options.harness;
+	if (typeof harness !== 'string' || !Array.isArray(contract.harnesses) || !contract.harnesses.includes(harness)
+		|| !SUPPORTED_HARNESSES.includes(harness)) return route('VALIDATION_FAILED');
 	const owner = ownerFor(signal);
 	const tier = owner === 'press_app_implementer' ? 'engineering-synthesizer'
 		: owner === 'press_system_architect' && signal.taskClass === 'analysis' ? 'worker' : 'judge';
@@ -335,7 +380,7 @@ function planRoute(signal, selectedContext, contract, options, registryObservati
 	if (!binding || binding.state !== 'active') return safe('CAPABILITY_UNAVAILABLE');
 	const metadata = {
 		capabilityLevel: level, lane: binding.lane, registryRevision: binding.revision,
-		contextClass, selectedContext: selectedContext.slice(),
+		contextClass, selectedContext: selectedContext.slice(), harness,
 	};
 	const model = binding.active;
 	const sandbox = owner === 'press_app_implementer' ? 'workspace-write' : 'read-only';
@@ -378,12 +423,13 @@ export async function routeTaskFromRegistry(signal, selectedContext, contract, o
 
 export function validateRoutePacket(packet, decision, contract) {
 	if (decision.status !== 'ROUTED' || decision.capabilityLevel !== 'L0' || decision.model !== null
+		|| !SUPPORTED_HARNESSES.includes(decision.harness)
 		|| !exact(packet, ['context', 'capability', 'deliveryAck', 'result'])) return 'HANDOFF_INVALID';
 	let serialized;
 	try { serialized = JSON.stringify(packet); } catch { return 'HANDOFF_INVALID'; }
 	if (Buffer.byteLength(serialized, 'utf8') > contract.handoff.maximumBytes) return 'HANDOFF_INVALID';
 	const context = { contextClass: decision.contextClass, paths: decision.selectedContext };
-	const capability = { owner: decision.primaryOwner, level: decision.capabilityLevel, lane: decision.lane,
+	const capability = { harness: decision.harness, owner: decision.primaryOwner, level: decision.capabilityLevel, lane: decision.lane,
 		revision: decision.registryRevision, model: decision.model, reasoning: decision.reasoningEffort, sandbox: decision.sandboxCeiling };
 	const ack = { owner: decision.primaryOwner, outcome: 'accepted' };
 	if (![ ['context', context], ['capability', capability], ['deliveryAck', ack] ].every(([key, expected]) =>
@@ -451,13 +497,27 @@ export function deriveCoverageTags(contract, entry, actual) {
 
 export function validateWorkflow(workflow, evaluations) {
 	const errors = [];
-	if (!exact(workflow, ['schemaVersion', 'contractVersion', 'owners', 'taskSignal', 'routeOutput', 'tiers', 'resources', 'registeredEvidenceRefs', 'settledDecisions', 'trustedContext', 'requiredGates', 'decisionCodes', 'fallbackCodes', 'handoff', 'historicalBap84', 'registryRouting'])
+	if (!exact(workflow, ['schemaVersion', 'contractVersion', 'harnesses', 'liveRouting', 'owners', 'taskSignal', 'routeOutput', 'tiers', 'resources', 'registeredEvidenceRefs', 'settledDecisions', 'trustedContext', 'requiredGates', 'decisionCodes', 'fallbackCodes', 'handoff', 'historicalBap84', 'registryRouting'])
 		|| !exact(workflow.historicalBap84, ['hostTuples', 'evaluationCoverage', 'candidatePromotions'])
 		|| !strings(workflow.resources, 32) || workflow.resources.some((id) => id.startsWith('tuple:'))) {
 		return { errors: ['CONTRACT_INVALID'], stats: { cases: 0 } };
 	}
 	const contract = historicalWorkflow(workflow);
 	if (contract.schemaVersion !== '1.0' || contract.contractVersion !== '1.0') errors.push('CONTRACT_INVALID');
+	const expectedAgentPaths = Array.isArray(workflow.owners)
+		? workflow.owners.map((owner) => `.agents/agents/${owner}.md`) : [];
+	if (!sameArray(workflow.harnesses, SUPPORTED_HARNESSES)
+		|| !exact(workflow.liveRouting, ['schemaVersion', 'defaultHarness', 'antigravity'])
+		|| workflow.liveRouting.schemaVersion !== '1.1' || workflow.liveRouting.defaultHarness !== 'codex'
+		|| !exact(workflow.liveRouting.antigravity, ['workspaceMode', 'maxDelegationDepth', 'allowConcurrentWriters'])
+		|| workflow.liveRouting.antigravity.workspaceMode !== 'inherit'
+		|| workflow.liveRouting.antigravity.maxDelegationDepth !== 1
+		|| workflow.liveRouting.antigravity.allowConcurrentWriters !== false
+		|| !Array.isArray(workflow.trustedContext)
+		|| !expectedAgentPaths.every((agentPath) => workflow.trustedContext.includes(agentPath))
+		|| workflow.trustedContext.some((entry) => typeof entry !== 'string' || entry.startsWith('.agents/skills/'))) {
+		errors.push('CONTRACT_SCHEMA_INVALID');
+	}
 	if (!validRegistryRouting(contract.registryRouting)) errors.push('REGISTRY_ROUTING_INVALID');
 	if (checkRegistrySnapshot(loadRegistrySnapshot()) !== 'INTEGRITY_VALID') errors.push('REGISTRY_INVALID');
 	if (!sameArray(contract.owners, ['press_system_architect', 'publication_contract_guardian', 'agent_runtime_security_engineer', 'press_app_implementer', 'qa_release_reviewer']) || !contractSchemaValid(contract)) errors.push('CONTRACT_SCHEMA_INVALID');
