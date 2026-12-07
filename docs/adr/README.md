@@ -11,3 +11,6 @@ An Accepted ADR is not substantively rewritten. Replace it with a new ADR that l
 | [0003](0003-successful-record-immutability.md) | Accepted | Immutable successful publication records |
 | [0004](0004-publish-adapter-isolation.md) | Accepted | Versioned publish adapter isolation |
 | [0005](0005-repository-layer-boundaries.md) | Accepted | Repository layer boundaries |
+| [0006](0006-desktop-first-durable-ledger-and-outbox.md) | Accepted | Desktop-first durable ledger and outbox |
+| [0007](0007-two-layer-release-verification.md) | Accepted | Two-layer release verification |
+| [0008](0008-release-integrity-and-git-cas-reconciliation.md) | Accepted | Release integrity and Git CAS reconciliation |
