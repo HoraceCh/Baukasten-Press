@@ -199,6 +199,8 @@ R3 independent QA does not require one specific OS Sandbox, but **must** establi
 
 Self-declared read-only status without structural/hash evidence is insufficient. If verifiable independent review cannot be established, the R3 gate must report **BLOCKED**.
 
+- **Windows pre/post SHA-256 snapshot helper & review boundary:** Under a single-operator trusted non-repository temporary directory prerequisite, the Coordinator or authorized writable plane runs `node scripts/r3-snapshot-hash.mjs record --out <external-new-path> <relPath1> [<relPath2> ...]` (create-new-only `O_EXCL`) before review and `node scripts/r3-snapshot-hash.mjs verify --manifest <external-new-path>` afterward. Running Windows Codex CLI with `codex exec -s read-only -c 'approval_policy="never"' --ignore-user-config --disable apps --ephemeral` disables user MCP configs and Codex Apps (exposing zero Linear, GitHub, Serena, or workspace-write MCP tools); however, if the host Codex runtime still exposes built-in platform MCP tools (such as `codex_security` or `data`) or blocks in-sandbox hash commands, this helper does **not** override the strict zero-MCP R3 requirement and the reviewer must report `BLOCKED` on runtime isolation while reporting technical diff/test findings so Owner R3 sign-off or a verified zero-MCP runtime can govern acceptance.
+
 ---
 
 ## 7. Parallel Execution & Worktree Policy
