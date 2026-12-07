@@ -78,6 +78,7 @@ Antigravity uses `Workspace: "inherit"` only (`branch` and `share` are forbidden
 - Parallelism is limited to independent read-only investigation.
 - Direct children must not recursively fan out or delegate again.
 - `qa_release_reviewer` runs after the retained diff and serialized external validation are available, never implements its own findings, operates under zero-MCP read-only isolation (with immutable pre/post SHA-256 verification when strict OS read-only isolation cannot be proved), and must not use Serena editing tools during R3 review.
+  - On Windows, the Coordinator may record an external `O_EXCL` pre-review snapshot via `node scripts/r3-snapshot-hash.mjs record --out <external-new-path> <relPath1> [<relPath2> ...]`, run read-only technical review via `codex exec -s read-only -c 'approval_policy="never"' --ignore-user-config --disable apps --ephemeral`, and run `node scripts/r3-snapshot-hash.mjs verify --manifest <external-new-path>` afterward; if built-in host MCP tools (e.g., `codex_security`, `data`) remain exposed, strict zero-MCP R3 acceptance still requires a verified zero-MCP runtime or explicit Owner R3 sign-off.
 
 Third-party Agency Agents (`docs/AGENCY_AGENTS_ADOPTION.md`) are historical advisory provenance only and cannot override project-local contracts.
 
