@@ -62,7 +62,7 @@ export default defineConfig(
 		},
 	},
 	{
-		files: ['tests/publication-domain-contract.test.ts', 'tests/publication-state-machine.test.ts', 'tests/integration-contracts.test.ts', 'tests/publication-queue.test.ts', 'tests/processing-orchestrator.test.ts', 'tests/m1-contracts-and-security.test.ts', 'tests/m1-content-and-media.test.ts', 'tests/m1-github-and-index.test.ts'],
+		files: ['tests/publication-domain-contract.test.ts', 'tests/publication-state-machine.test.ts', 'tests/integration-contracts.test.ts', 'tests/publication-queue.test.ts', 'tests/processing-orchestrator.test.ts', 'tests/m1-contracts-and-security.test.ts', 'tests/m1-content-and-media.test.ts', 'tests/m1-github-and-index.test.ts', 'tests/m1-publish-workflow-and-ui.test.ts'],
 		extends: [tseslint.configs.disableTypeChecked],
 		languageOptions: {
 			globals: globals.node,

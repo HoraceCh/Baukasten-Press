@@ -1,0 +1,2182 @@
+import {
+	evaluateRemoteTreeMatch,
+	type GitHubPublishPayload,
+	type GitPublishAssetEntry,
+	type PublishExecutionResult,
+	type RemoteSyncStatus,
+} from '../contracts/git-provider';
+import {
+	type PendingPublishIntentV1,
+	type PublicationIndexRecordV1,
+} from '../contracts/publication-index';
+import {
+	parsePluginDataEnvelope,
+	type AstroSiteProfileV1,
+} from '../contracts/site-profile';
+import {
+	ConfirmationSessionRegistry,
+	isSafeHttpsUrl,
+	isValidGitHubRepoSlug,
+	safeRepoTargetPath,
+	safeVaultContentPath,
+	sanitizeErrorSummary,
+	type PublishConfirmationArtifactPin,
+	type PublishConfirmationSession,
+} from '../contracts/v422-security';
+import { deriveDefaultPrBranch, posixJoin } from '../domain/astro-paths';
+import {
+	asIsoUtcTimestamp,
+	computeLineDiff,
+	isGitBlobSha1,
+	isGitCommitSha1,
+	type ContentSha256,
+	type DiffLine,
+	type GitBlobSha1,
+	type GitCommitSha1,
+	type PosixRelativePath,
+} from '../domain/v422-types';
+import {
+	type ContentDiagnostic,
+	type ContentPipeline,
+	type ProcessedContentResult,
+	type PublishSnapshot,
+	type UnresolvedRefAction,
+} from './content-pipeline';
+import {
+	type MediaDiagnostic,
+	type MediaPipeline,
+} from './media-pipeline';
+import {
+	type ClockPort,
+	type GitProviderPort,
+	type LocalPublicationIndexPort,
+	type SecretCredentialPort,
+	type VaultSourcePort,
+} from './ports';
+import { IndexCorruptedError } from './publication-index-service';
+import { type SiteProfileService } from './site-profile-service';
+
+const CONFIRMATION_TTL_MS = 5 * 60 * 1000;
+
+export const DEPLOYMENT_TRUTH_NOTICE =
+	'Git commit or pull request creation updates GitHub only; it does not confirm the Astro website is live.';
+
+export type WorkflowStateKind =
+	| 'empty'
+	| 'idle'
+	| 'unsaved-buffer'
+	| 'preparing'
+	| 'preflight-blocked'
+	| 'review-ready'
+	| 'confirming'
+	| 'publishing'
+	| 'stale'
+	| 'reconciling'
+	| 'reconciliation-required'
+	| 'index-corrupted'
+	| 'completed'
+	| 'error';
+
+export type PreflightDiagnosticSeverity = 'blocking' | 'decision-required' | 'advisory';
+
+export interface PreflightDiagnosticItem {
+	readonly source: 'content' | 'media' | 'sync' | 'config';
+	readonly code: string;
+	readonly severity: PreflightDiagnosticSeverity;
+	readonly message: string;
+	readonly line?: number;
+	readonly refId?: string;
+	readonly vaultPath?: PosixRelativePath;
+}
+
+export interface UnresolvedPrivateLinkItem {
+	readonly refId: string;
+	readonly rawText: string;
+	readonly message: string;
+	readonly lines: readonly number[];
+}
+
+export interface WorkflowContextSummary {
+	readonly activeSourcePath: PosixRelativePath | null;
+	readonly protectedNoteReason: string | null;
+	readonly profile: AstroSiteProfileV1 | null;
+	readonly hasPat: boolean;
+	readonly existingRecord: PublicationIndexRecordV1 | null;
+	readonly legacyQueueWarning: string | null;
+	readonly recoveredFromBackup: boolean;
+	readonly sourceChangedFromBaseline: boolean;
+	readonly baselineShaShort: string | null;
+}
+
+export interface PreparedReviewData {
+	readonly snapshot: PublishSnapshot;
+	readonly processedContent: ProcessedContentResult;
+	readonly processedAssets: readonly GitPublishAssetEntry[];
+	readonly mediaDiagnostics: readonly MediaDiagnostic[];
+	readonly diagnostics: readonly PreflightDiagnosticItem[];
+	readonly remoteSync: RemoteSyncStatus;
+	readonly isNoOp: boolean;
+	readonly hasConflict: boolean;
+	readonly conflictReason: string | null;
+	readonly remoteDiffLines: readonly DiffLine[];
+	readonly targetAdvancementNotice: boolean;
+	readonly requiresExplicitOverwriteAck: boolean;
+	readonly explicitOverwriteAcked: boolean;
+	readonly appliedResolutions: Readonly<Record<string, UnresolvedRefAction>>;
+}
+
+export interface PublishConfirmationSummary {
+	readonly session: PublishConfirmationSession;
+	readonly actionLabel: 'Direct commit' | 'Create pull request' | 'Update pull request';
+	readonly destinationSummary: string;
+	readonly targetBranch: string;
+	readonly existingPrNumber: number | null;
+	readonly remoteNotePath: PosixRelativePath;
+	readonly filesToWrite: readonly PosixRelativePath[];
+	readonly snapshotHash: ContentSha256;
+	readonly noteBlobSha1: GitBlobSha1;
+	readonly advisories: readonly PreflightDiagnosticItem[];
+	readonly hasConflict: boolean;
+	readonly conflictReason: string | null;
+	readonly defaultCommitMessage: string;
+	readonly defaultPrTitle: string;
+	readonly deploymentTruthNotice: string;
+}
+
+export type CompletedPublishOutcome =
+	| {
+		readonly outcome: 'committed-direct';
+		readonly commitSha: GitCommitSha1;
+		readonly publishedBlobSha: GitBlobSha1;
+		readonly commitUrl: string | null;
+		readonly remotePath: PosixRelativePath;
+		readonly updatedRecord: PublicationIndexRecordV1;
+		readonly deploymentTruthNotice: string;
+	}
+	| {
+		readonly outcome: 'committed-pr';
+		readonly commitSha: GitCommitSha1;
+		readonly publishedBlobSha: GitBlobSha1;
+		readonly prNumber: number;
+		readonly prBranch: string;
+		readonly prHeadSha: GitCommitSha1;
+		readonly prUrl: string | null;
+		readonly remotePath: PosixRelativePath;
+		readonly updatedRecord: PublicationIndexRecordV1;
+		readonly deploymentTruthNotice: string;
+	}
+	| {
+		readonly outcome: 'unchanged-noop';
+		readonly remotePath: PosixRelativePath;
+		readonly matchedBlobSha: GitBlobSha1;
+		readonly updatedRecord: PublicationIndexRecordV1 | null;
+		readonly summary: string;
+	}
+	| {
+		readonly outcome: 'reconciled-success';
+		readonly summary: string;
+		readonly remotePath: PosixRelativePath;
+		readonly updatedRecord: PublicationIndexRecordV1 | null;
+		readonly deploymentTruthNotice: string;
+	};
+
+export type WorkflowViewState =
+	| {
+		readonly kind: 'empty';
+		readonly context: WorkflowContextSummary;
+	}
+	| {
+		readonly kind: 'idle';
+		readonly context: WorkflowContextSummary;
+		readonly activeSourcePath: PosixRelativePath;
+	}
+	| {
+		readonly kind: 'unsaved-buffer';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly unsavedViews: readonly string[];
+	}
+	| {
+		readonly kind: 'preparing';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+	}
+	| {
+		readonly kind: 'preflight-blocked';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly snapshot: PublishSnapshot | null;
+		readonly processedContent: ProcessedContentResult | null;
+		readonly processedAssets: readonly GitPublishAssetEntry[];
+		readonly mediaDiagnostics: readonly MediaDiagnostic[];
+		readonly diagnostics: readonly PreflightDiagnosticItem[];
+		readonly unresolvedPrivateLinks: readonly UnresolvedPrivateLinkItem[];
+		readonly appliedResolutions: Readonly<Record<string, UnresolvedRefAction>>;
+	}
+	| {
+		readonly kind: 'review-ready';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly review: PreparedReviewData;
+	}
+	| {
+		readonly kind: 'confirming';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly review: PreparedReviewData;
+		readonly confirmation: PublishConfirmationSummary;
+	}
+	| {
+		readonly kind: 'publishing';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly review: PreparedReviewData;
+	}
+	| {
+		readonly kind: 'stale';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly driftedPaths: readonly PosixRelativePath[];
+		readonly review: PreparedReviewData;
+	}
+	| {
+		readonly kind: 'reconciling';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly pendingPublish: PendingPublishIntentV1;
+	}
+	| {
+		readonly kind: 'reconciliation-required';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly pendingPublish: PendingPublishIntentV1;
+		readonly reason: string;
+		readonly historyUrl: string;
+		readonly pagesFetched: number;
+		readonly commitsScanned: number;
+		readonly actionError: string | null;
+	}
+	| {
+		readonly kind: 'index-corrupted';
+		readonly context: WorkflowContextSummary;
+		readonly primaryError: string;
+		readonly backupError: string | null;
+		readonly actionError: string | null;
+	}
+	| {
+		readonly kind: 'completed';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath;
+		readonly result: CompletedPublishOutcome;
+	}
+	| {
+		readonly kind: 'error';
+		readonly context: WorkflowContextSummary;
+		readonly sourcePath: PosixRelativePath | null;
+		readonly summary: string;
+		readonly unchangedMessage: string;
+		readonly retryable: boolean;
+	};
+
+export interface PublishWorkflowCoordinatorDeps {
+	readonly vault: VaultSourcePort;
+	readonly siteProfileService: SiteProfileService;
+	readonly indexService: LocalPublicationIndexPort;
+	readonly contentPipeline: ContentPipeline;
+	readonly mediaPipeline: MediaPipeline;
+	readonly gitProvider: GitProviderPort;
+	readonly secretStore: SecretCredentialPort;
+	readonly confirmationRegistry: ConfirmationSessionRegistry;
+	readonly clock: ClockPort;
+	readonly uuidFactory?: () => string;
+}
+
+export type WorkflowStateListener = (state: WorkflowViewState) => void;
+
+function buildEmptyContext(): WorkflowContextSummary {
+	return {
+		activeSourcePath: null,
+		protectedNoteReason: null,
+		profile: null,
+		hasPat: false,
+		existingRecord: null,
+		legacyQueueWarning: null,
+		recoveredFromBackup: false,
+		sourceChangedFromBaseline: false,
+		baselineShaShort: null,
+	};
+}
+
+function buildConfirmationDestination(profile: AstroSiteProfileV1): {
+	readonly owner: string;
+	readonly repo: string;
+	readonly targetBranch: string;
+	readonly publishMode: 'direct' | 'pr';
+	readonly contentDir: PosixRelativePath;
+	readonly assetsDir: PosixRelativePath;
+} {
+	const parts = profile.targetRepo.split('/');
+	return {
+		owner: parts[0] ?? '',
+		repo: parts[1] ?? '',
+		targetBranch: profile.targetBranch,
+		publishMode: profile.publishMode,
+		contentDir: profile.contentDir,
+		assetsDir: profile.assetsDir,
+	};
+}
+
+function buildArtifactPins(
+	remoteNotePath: PosixRelativePath,
+	noteSha256: ContentSha256,
+	noteGitBlobSha1: GitBlobSha1,
+	assets: readonly GitPublishAssetEntry[],
+): PublishConfirmationArtifactPin[] {
+	const pins: PublishConfirmationArtifactPin[] = [
+		{
+			repoPath: remoteNotePath,
+			contentSha256: noteSha256,
+			gitBlobSha1: noteGitBlobSha1,
+		},
+	];
+	for (const asset of assets) {
+		pins.push({
+			repoPath: asset.targetRepoPath,
+			contentSha256: asset.outputSha256,
+			gitBlobSha1: asset.gitBlobSha1,
+		});
+	}
+	return pins;
+}
+
+function buildHistoryUrl(pending: PendingPublishIntentV1): string {
+	const branch = pending.publishMode === 'pr' && pending.prBranch
+		? pending.prBranch
+		: pending.targetBranch;
+	const parts = pending.targetRepo.split('/');
+	const owner = encodeURIComponent(parts[0] ?? '');
+	const repo = encodeURIComponent(parts[1] ?? '');
+	const encodedBranch = branch.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+	const candidate = `https://github.com/${owner}/${repo}/commits/${encodedBranch}`;
+	return isSafeHttpsUrl(candidate, 'github.com') ? candidate : 'https://github.com';
+}
+
+function isUnknownArray(value: unknown): value is readonly unknown[] {
+	return Array.isArray(value);
+}
+
+function computeLegacyQueueWarning(rawLegacyData: unknown): string | null {
+	if (typeof rawLegacyData !== 'object' || rawLegacyData === null) {
+		return null;
+	}
+	if ('queue' in rawLegacyData && isUnknownArray(rawLegacyData.queue) && rawLegacyData.queue.length > 0) {
+		return `Archived legacy queue data (${rawLegacyData.queue.length} historical item(s)) was preserved in plugin data; active publishing uses the current local index.`;
+	}
+	return 'Archived legacy plugin settings were preserved safely; review and save your Astro site profile to migrate.';
+}
+
+function mapContentDiagnostics(diagnostics: readonly ContentDiagnostic[]): PreflightDiagnosticItem[] {
+	return diagnostics.map((diag) => ({
+		source: 'content',
+		code: diag.code,
+		severity: diag.code === 'PRIVATE_WIKILINK'
+			? 'decision-required'
+			: diag.severity,
+		message: diag.message,
+		...(diag.line !== undefined ? { line: diag.line } : {}),
+		...(diag.refId !== undefined ? { refId: diag.refId } : {}),
+		...(diag.vaultPath !== undefined ? { vaultPath: diag.vaultPath } : {}),
+	}));
+}
+
+function mapMediaDiagnostics(diagnostics: readonly MediaDiagnostic[]): PreflightDiagnosticItem[] {
+	return diagnostics.map((diag) => ({
+		source: 'media',
+		code: diag.code,
+		severity: diag.severity,
+		message: diag.message,
+		vaultPath: diag.vaultPath,
+	}));
+}
+
+function extractUnresolvedPrivateLinks(diagnostics: readonly ContentDiagnostic[]): UnresolvedPrivateLinkItem[] {
+	const byRefId = new Map<string, { rawText: string; message: string; lines: number[] }>();
+	for (const diag of diagnostics) {
+		if (diag.code !== 'PRIVATE_WIKILINK' || !diag.refId) {
+			continue;
+		}
+		const rawInner = diag.refId.startsWith('wikilink:')
+			? diag.refId.slice('wikilink:'.length)
+			: diag.refId;
+		const existing = byRefId.get(diag.refId);
+		if (existing) {
+			if (diag.line !== undefined && !existing.lines.includes(diag.line)) {
+				existing.lines.push(diag.line);
+			}
+		} else {
+			byRefId.set(diag.refId, {
+				rawText: `[[${rawInner}]]`,
+				message: diag.message,
+				lines: diag.line !== undefined ? [diag.line] : [],
+			});
+		}
+	}
+
+	const items: UnresolvedPrivateLinkItem[] = [];
+	for (const [refId, entry] of byRefId.entries()) {
+		items.push({
+			refId,
+			rawText: entry.rawText,
+			message: entry.message,
+			lines: entry.lines,
+		});
+	}
+	return items;
+}
+
+function formatConflictExplanation(conflictReason: string | undefined): string {
+	switch (conflictReason) {
+		case 'REMOTE_FILE_ALREADY_EXISTS':
+			return 'A file already exists at the target repository path with no matching local baseline.';
+		case 'REMOTE_BASELINE_DRIFT':
+			return 'The remote target file was modified externally since the last recorded baseline.';
+		case 'POST_MERGE_EXTERNAL_MODIFICATION_DETECTED':
+			return 'The pull request was merged, and the target branch was subsequently modified externally.';
+		case 'MERGE_COMMIT_UNREACHABLE':
+			return 'The merged pull request commit could not be verified on GitHub.';
+		case 'PR_BRANCH_DELETED':
+			return 'The tracked pull request branch was deleted on GitHub.';
+		case 'PR_BRANCH_EXTERNAL_MODIFICATION':
+			return 'The open pull request branch contains external commits not recorded locally.';
+		default:
+			return 'Remote repository state differs from the expected local baseline.';
+	}
+}
+
+export class PublishWorkflowCoordinator {
+	private state: WorkflowViewState = {
+		kind: 'empty',
+		context: buildEmptyContext(),
+	};
+
+	private readonly listeners = new Set<WorkflowStateListener>();
+	private readonly uuidFactory: () => string;
+	private pendingResolutions: Record<string, UnresolvedRefAction> = {};
+	private workflowQueue: Promise<void> = Promise.resolve();
+
+	public constructor(private readonly deps: PublishWorkflowCoordinatorDeps) {
+		this.uuidFactory = deps.uuidFactory ?? (() => crypto.randomUUID());
+	}
+
+	public getState(): WorkflowViewState {
+		return this.state;
+	}
+
+	public subscribe(listener: WorkflowStateListener): () => void {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+
+	public selectNote(
+		sourcePath: PosixRelativePath | null,
+		options?: { readonly forceRefresh?: boolean },
+	): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.selectNoteInternal(sourcePath, options));
+	}
+
+	public prepareCurrentNote(
+		sourcePath: PosixRelativePath,
+		resolutions?: Readonly<Record<string, UnresolvedRefAction>>,
+	): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.prepareCurrentNoteInternal(sourcePath, resolutions));
+	}
+
+	private async selectNoteInternal(
+		sourcePath: PosixRelativePath | null,
+		options?: { readonly forceRefresh?: boolean },
+	): Promise<WorkflowViewState> {
+		if (
+			!options?.forceRefresh
+			&& sourcePath !== null
+			&& sourcePath === this.state.context.activeSourcePath
+			&& this.state.kind !== 'empty'
+		) {
+			return this.state;
+		}
+
+		this.pendingResolutions = {};
+
+		if (sourcePath === null) {
+			const ctx = await this.loadBaseContext(null, null);
+			if (ctx.corrupted) {
+				return this.emit({
+					kind: 'index-corrupted',
+					context: ctx.context,
+					primaryError: ctx.corrupted.primaryError,
+					backupError: ctx.corrupted.backupError,
+					actionError: null,
+				});
+			}
+			return this.emit({
+				kind: 'empty',
+				context: ctx.context,
+			});
+		}
+
+		if (!safeVaultContentPath(sourcePath, this.deps.vault.getConfigDir())) {
+			const ctx = await this.loadBaseContext(null, 'Protected vault configuration files and paths outside content scope cannot be published.');
+			if (ctx.corrupted) {
+				return this.emit({
+					kind: 'index-corrupted',
+					context: ctx.context,
+					primaryError: ctx.corrupted.primaryError,
+					backupError: ctx.corrupted.backupError,
+					actionError: null,
+				});
+			}
+			return this.emit({
+				kind: 'empty',
+				context: ctx.context,
+			});
+		}
+
+		const ctx = await this.loadBaseContext(sourcePath, null);
+		if (ctx.corrupted) {
+			return this.emit({
+				kind: 'index-corrupted',
+				context: ctx.context,
+				primaryError: ctx.corrupted.primaryError,
+				backupError: ctx.corrupted.backupError,
+				actionError: null,
+			});
+		}
+
+		const pending = ctx.context.existingRecord?.pendingPublish;
+		if (pending) {
+			return this.emit({
+				kind: 'reconciliation-required',
+				context: ctx.context,
+				sourcePath,
+				pendingPublish: pending,
+				reason: 'An unfinished publish operation is waiting for GitHub reconciliation.',
+				historyUrl: buildHistoryUrl(pending),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: null,
+			});
+		}
+
+		return this.emit({
+			kind: 'idle',
+			context: ctx.context,
+			activeSourcePath: sourcePath,
+		});
+	}
+
+	private async prepareCurrentNoteInternal(
+		sourcePath: PosixRelativePath,
+		resolutions?: Readonly<Record<string, UnresolvedRefAction>>,
+	): Promise<WorkflowViewState> {
+		if (!safeVaultContentPath(sourcePath, this.deps.vault.getConfigDir())) {
+			const ctx = await this.loadBaseContext(null, 'Protected vault configuration files cannot be published.');
+			return this.emit({
+				kind: 'empty',
+				context: ctx.context,
+			});
+		}
+
+		if (resolutions !== undefined) {
+			this.pendingResolutions = { ...resolutions };
+		} else if (this.state.context.activeSourcePath !== sourcePath) {
+			this.pendingResolutions = {};
+		}
+
+		const ctxLoad = await this.loadBaseContext(sourcePath, null);
+		if (ctxLoad.corrupted) {
+			return this.emit({
+				kind: 'index-corrupted',
+				context: ctxLoad.context,
+				primaryError: ctxLoad.corrupted.primaryError,
+				backupError: ctxLoad.corrupted.backupError,
+				actionError: null,
+			});
+		}
+
+		let context = ctxLoad.context;
+		const existingPending = context.existingRecord?.pendingPublish;
+		if (existingPending) {
+			return this.emit({
+				kind: 'reconciliation-required',
+				context,
+				sourcePath,
+				pendingPublish: existingPending,
+				reason: 'An unfinished publish operation must be reconciled before preparing a new update.',
+				historyUrl: buildHistoryUrl(existingPending),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: null,
+			});
+		}
+
+		const profile = context.profile;
+		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo)) {
+			const configDiag: PreflightDiagnosticItem = {
+				source: 'config',
+				code: 'MISSING_PROFILE',
+				severity: 'blocking',
+				message: 'Configure a valid Astro site profile and target repository in plugin settings before preparing.',
+			};
+			return this.emit({
+				kind: 'preflight-blocked',
+				context,
+				sourcePath,
+				snapshot: null,
+				processedContent: null,
+				processedAssets: [],
+				mediaDiagnostics: [],
+				diagnostics: [configDiag],
+				unresolvedPrivateLinks: [],
+				appliedResolutions: { ...this.pendingResolutions },
+			});
+		}
+
+		this.emit({
+			kind: 'preparing',
+			context,
+			sourcePath,
+		});
+
+		try {
+			const unsavedViews = await this.deps.vault.findUnsavedViews(sourcePath);
+			if (unsavedViews.length > 0) {
+				return this.emit({
+					kind: 'unsaved-buffer',
+					context,
+					sourcePath,
+					unsavedViews: [...unsavedViews],
+				});
+			}
+
+			const snapshot = await this.deps.contentPipeline.captureSnapshot(sourcePath, profile);
+			const targetPathRes = this.deps.contentPipeline.resolveTargetNotePath(
+				snapshot,
+				profile,
+				context.existingRecord,
+			);
+
+			let processedAssets: readonly GitPublishAssetEntry[] = [];
+			let mediaDiagnostics: readonly MediaDiagnostic[] = [];
+			let assetPathsBySource: Readonly<Record<string, PosixRelativePath>> = {};
+			const extraDiagnostics: PreflightDiagnosticItem[] = [];
+
+			if (targetPathRes.ok) {
+				const targetAssetDir = posixJoin(profile.assetsDir, targetPathRes.slug);
+				if (!safeRepoTargetPath(targetAssetDir)) {
+					extraDiagnostics.push({
+						source: 'config',
+						code: 'UNSAFE_TARGET_PATH',
+						severity: 'blocking',
+						message: `Derived asset target directory "${targetAssetDir}" is outside allowed repository paths.`,
+					});
+				} else {
+					const mediaResult = await this.deps.mediaPipeline.processAssets(snapshot.assets, targetAssetDir);
+					processedAssets = mediaResult.assets;
+					mediaDiagnostics = mediaResult.diagnostics;
+					assetPathsBySource = mediaResult.targetPathBySourceVaultPath;
+				}
+			}
+
+			const publishedSlugMap = await this.deps.indexService.buildPublishedSlugMap(profile);
+			const processedContent = await this.deps.contentPipeline.process(snapshot, profile, {
+				publishedSlugMap,
+				existingRecord: context.existingRecord,
+				resolutions: { ...this.pendingResolutions },
+				processedAssetPathsBySource: assetPathsBySource,
+				resolveVaultAssetPath: (linkTarget, fromPath) => this.deps.vault.resolveLinkTarget(linkTarget, fromPath),
+			});
+
+			const baselineSha = context.existingRecord?.lastSubmittedBlobSha ?? context.existingRecord?.lastMergedBlobSha ?? null;
+			const sourceChangedFromBaseline = baselineSha !== null && processedContent.noteGitBlobSha1 !== baselineSha;
+			context = {
+				...context,
+				sourceChangedFromBaseline,
+				baselineShaShort: baselineSha ? baselineSha.slice(0, 8) : null,
+			};
+
+			const token = await this.deps.secretStore.getGitHubPat();
+			if (!context.hasPat || token === null) {
+				extraDiagnostics.push({
+					source: 'config',
+					code: 'MISSING_PAT',
+					severity: 'blocking',
+					message: 'Save a valid GitHub personal access token in plugin settings before preparing remote checks.',
+				});
+			}
+
+			const allDiagnostics: PreflightDiagnosticItem[] = [
+				...mapContentDiagnostics(processedContent.diagnostics),
+				...mapMediaDiagnostics(mediaDiagnostics),
+				...extraDiagnostics,
+			];
+			const unresolvedPrivateLinks = extractUnresolvedPrivateLinks(processedContent.diagnostics);
+
+			const hasLocalBlocker = allDiagnostics.some(
+				(diag) => diag.severity === 'blocking' || diag.severity === 'decision-required',
+			);
+			if (hasLocalBlocker || token === null) {
+				return this.emit({
+					kind: 'preflight-blocked',
+					context,
+					sourcePath,
+					snapshot,
+					processedContent,
+					processedAssets,
+					mediaDiagnostics,
+					diagnostics: allDiagnostics,
+					unresolvedPrivateLinks,
+					appliedResolutions: { ...this.pendingResolutions },
+				});
+			}
+
+			let effectiveRecord = context.existingRecord;
+			const remoteSync = await this.deps.gitProvider.checkRemoteSyncStatus(
+				profile,
+				token,
+				processedContent.targetNotePath,
+				effectiveRecord,
+			);
+
+			if ('recoveredBaseline' in remoteSync && remoteSync.recoveredBaseline !== undefined) {
+				await this.deps.indexService.upsertRecord(remoteSync.recoveredBaseline.updatedRecord);
+				effectiveRecord = remoteSync.recoveredBaseline.updatedRecord;
+				const refreshedBaseline = effectiveRecord.lastSubmittedBlobSha ?? effectiveRecord.lastMergedBlobSha ?? null;
+				context = {
+					...context,
+					existingRecord: effectiveRecord,
+					sourceChangedFromBaseline: refreshedBaseline !== null && processedContent.noteGitBlobSha1 !== refreshedBaseline,
+					baselineShaShort: refreshedBaseline ? refreshedBaseline.slice(0, 8) : null,
+				};
+			}
+
+			if (remoteSync.kind === 'reconciliation-required') {
+				return this.emit({
+					kind: 'reconciliation-required',
+					context,
+					sourcePath,
+					pendingPublish: remoteSync.pendingIntent,
+					reason: remoteSync.reason,
+					historyUrl: buildHistoryUrl(remoteSync.pendingIntent),
+					pagesFetched: 0,
+					commitsScanned: 0,
+					actionError: null,
+				});
+			}
+
+			if (remoteSync.kind === 'empty-repository' && profile.publishMode === 'pr') {
+				allDiagnostics.push({
+					source: 'sync',
+					code: 'EMPTY_REPOSITORY_PR_UNSUPPORTED',
+					severity: 'blocking',
+					message: 'Target branch does not exist on GitHub yet. Create an initial commit on GitHub or switch to direct commit mode before opening a pull request.',
+				});
+				return this.emit({
+					kind: 'preflight-blocked',
+					context,
+					sourcePath,
+					snapshot,
+					processedContent,
+					processedAssets,
+					mediaDiagnostics,
+					diagnostics: allDiagnostics,
+					unresolvedPrivateLinks: [],
+					appliedResolutions: { ...this.pendingResolutions },
+				});
+			}
+
+			const treeMatch = evaluateRemoteTreeMatch(
+				remoteSync,
+				processedContent.noteGitBlobSha1,
+				processedAssets,
+			);
+
+			if (treeMatch.assetCollisions.length > 0) {
+				for (const collision of treeMatch.assetCollisions) {
+					allDiagnostics.push({
+						source: 'sync',
+						code: 'ASSET_COLLISION',
+						severity: 'blocking',
+						vaultPath: collision.sourceVaultPath,
+						message: `Asset target path "${collision.targetRepoPath}" already exists on GitHub with different blob content (${collision.remoteBlobSha.slice(0, 8)}).`,
+					});
+				}
+				return this.emit({
+					kind: 'preflight-blocked',
+					context,
+					sourcePath,
+					snapshot,
+					processedContent,
+					processedAssets,
+					mediaDiagnostics,
+					diagnostics: allDiagnostics,
+					unresolvedPrivateLinks: [],
+					appliedResolutions: { ...this.pendingResolutions },
+				});
+			}
+
+			const hasConflict = remoteSync.kind === 'conflict';
+			const isNoOp = !hasConflict && treeMatch.isNoOp;
+			const conflictReason = remoteSync.kind === 'conflict'
+				? formatConflictExplanation(remoteSync.conflictReason)
+				: null;
+			const remoteContent = remoteSync.kind === 'empty-repository' ? null : remoteSync.remoteContent;
+			const remoteDiffLines = remoteContent !== null
+				? computeLineDiff(remoteContent, processedContent.derivedMarkdown)
+				: [];
+			const targetAdvancementNotice = (remoteSync.kind === 'ready-direct' || remoteSync.kind === 'ready-pr')
+				&& remoteSync.targetAdvancementNotice === true;
+
+			const review: PreparedReviewData = {
+				snapshot,
+				processedContent,
+				processedAssets,
+				mediaDiagnostics,
+				diagnostics: allDiagnostics,
+				remoteSync,
+				isNoOp,
+				hasConflict,
+				conflictReason,
+				remoteDiffLines,
+				targetAdvancementNotice,
+				requiresExplicitOverwriteAck: hasConflict,
+				explicitOverwriteAcked: false,
+				appliedResolutions: { ...this.pendingResolutions },
+			};
+
+			return this.emit({
+				kind: 'review-ready',
+				context,
+				sourcePath,
+				review,
+			});
+		} catch (error: unknown) {
+			if (error instanceof IndexCorruptedError) {
+				return this.emit({
+					kind: 'index-corrupted',
+					context,
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: null,
+				});
+			}
+			return this.emit({
+				kind: 'error',
+				context,
+				sourcePath,
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+	}
+
+	public saveUnsavedAndContinue(sourcePath: PosixRelativePath): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.saveUnsavedAndContinueInternal(sourcePath));
+	}
+
+	public resolvePrivateReferences(
+		resolutions: Readonly<Record<string, UnresolvedRefAction>>,
+	): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.resolvePrivateReferencesInternal(resolutions));
+	}
+
+	private async saveUnsavedAndContinueInternal(sourcePath: PosixRelativePath): Promise<WorkflowViewState> {
+		if (!this.deps.vault.saveUnsavedViews) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: 'The active vault adapter cannot save open editor views automatically.',
+				unchangedMessage: 'Save the open note editor manually, then refresh preparation.',
+				retryable: false,
+			});
+		}
+		try {
+			await this.deps.vault.saveUnsavedViews(sourcePath);
+		} catch (error: unknown) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'Open note buffers could not be saved; no GitHub actions ran.',
+				retryable: true,
+			});
+		}
+		return this.prepareCurrentNoteInternal(sourcePath);
+	}
+
+	private async resolvePrivateReferencesInternal(
+		resolutions: Readonly<Record<string, UnresolvedRefAction>>,
+	): Promise<WorkflowViewState> {
+		const sourcePath = this.state.context.activeSourcePath;
+		if (sourcePath === null) {
+			return this.state;
+		}
+		const merged: Record<string, UnresolvedRefAction> = {
+			...this.pendingResolutions,
+			...resolutions,
+		};
+		this.pendingResolutions = merged;
+		return this.prepareCurrentNoteInternal(sourcePath, merged);
+	}
+
+	public setConflictOverwriteAcknowledged(acked: boolean): WorkflowViewState {
+		if (this.state.kind !== 'review-ready') {
+			return this.state;
+		}
+		return this.emit({
+			kind: 'review-ready',
+			context: this.state.context,
+			sourcePath: this.state.sourcePath,
+			review: {
+				...this.state.review,
+				explicitOverwriteAcked: acked,
+			},
+		});
+	}
+
+	public requestConfirmation(): PublishConfirmationSummary {
+		if (this.state.kind !== 'review-ready') {
+			throw new Error('Publication confirmation requires a completed review-ready state.');
+		}
+		const { context, sourcePath, review } = this.state;
+		const profile = context.profile;
+		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo)) {
+			throw new Error('Cannot request publication confirmation without a valid site profile.');
+		}
+		const hasBlocking = review.diagnostics.some(
+			(diag) => diag.severity === 'blocking' || diag.severity === 'decision-required',
+		);
+		if (hasBlocking) {
+			throw new Error('Cannot confirm publication while blocking diagnostics remain.');
+		}
+		if (review.hasConflict && !review.explicitOverwriteAcked) {
+			throw new Error('Explicit remote conflict overwrite acknowledgement is required before confirming.');
+		}
+
+		const nowMs = this.deps.clock.nowMs();
+		const issuedAt = asIsoUtcTimestamp(new Date(nowMs).toISOString());
+		const expiresAt = asIsoUtcTimestamp(new Date(nowMs + CONFIRMATION_TTL_MS).toISOString());
+		const destination = buildConfirmationDestination(profile);
+		const artifactPins = buildArtifactPins(
+			review.processedContent.targetNotePath,
+			review.processedContent.noteSha256,
+			review.processedContent.noteGitBlobSha1,
+			review.processedAssets,
+		);
+
+		const session = this.deps.confirmationRegistry.issue({
+			profileId: profile.profileId,
+			destination,
+			snapshotHash: review.snapshot.sourceSha256,
+			artifactPins,
+			issuedAt,
+			expiresAt,
+		});
+
+		const existingOpenPr = review.remoteSync.kind === 'ready-pr' ? review.remoteSync.existingOpenPr : null;
+		const actionLabel: PublishConfirmationSummary['actionLabel'] = profile.publishMode === 'direct'
+			? 'Direct commit'
+			: existingOpenPr !== null
+				? 'Update pull request'
+				: 'Create pull request';
+
+		const filesToWrite: PosixRelativePath[] = [
+			review.processedContent.targetNotePath,
+			...review.processedAssets.map((asset) => asset.targetRepoPath),
+		];
+		const advisories = review.diagnostics.filter((diag) => diag.severity === 'advisory');
+		const summary: PublishConfirmationSummary = {
+			session,
+			actionLabel,
+			destinationSummary: `${profile.targetRepo}@${profile.targetBranch}`,
+			targetBranch: profile.targetBranch,
+			existingPrNumber: existingOpenPr?.prNumber ?? null,
+			remoteNotePath: review.processedContent.targetNotePath,
+			filesToWrite,
+			snapshotHash: review.snapshot.sourceSha256,
+			noteBlobSha1: review.processedContent.noteGitBlobSha1,
+			advisories,
+			hasConflict: review.hasConflict,
+			conflictReason: review.conflictReason,
+			defaultCommitMessage: `Publish ${review.processedContent.slug}`,
+			defaultPrTitle: `Publish ${review.processedContent.slug}`,
+			deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+		};
+
+		this.emit({
+			kind: 'confirming',
+			context,
+			sourcePath,
+			review,
+			confirmation: summary,
+		});
+
+		return summary;
+	}
+
+	public cancelConfirmation(): WorkflowViewState {
+		if (this.state.kind !== 'confirming') {
+			return this.state;
+		}
+		this.consumeSessionQuietly(
+			this.state.confirmation.session.sessionId,
+			this.state.context.profile,
+			this.state.review,
+		);
+		return this.emit({
+			kind: 'review-ready',
+			context: this.state.context,
+			sourcePath: this.state.sourcePath,
+			review: this.state.review,
+		});
+	}
+
+	public executeConfirmedPublish(
+		sessionId: string,
+		commitMessage?: string,
+		prTitle?: string,
+	): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.executeConfirmedPublishInternal(sessionId, commitMessage, prTitle));
+	}
+
+	private async executeConfirmedPublishInternal(
+		sessionId: string,
+		commitMessage?: string,
+		prTitle?: string,
+	): Promise<WorkflowViewState> {
+		if (this.state.kind !== 'confirming' || this.state.confirmation.session.sessionId !== sessionId) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath: this.state.context.activeSourcePath,
+				summary: 'Confirmation session is invalid or no longer active. Review and confirm again.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		const { context, sourcePath, review, confirmation } = this.state;
+		const profile = context.profile;
+		if (profile === null) {
+			return this.emit({
+				kind: 'error',
+				context,
+				sourcePath,
+				summary: 'Active site profile could not be loaded.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: false,
+			});
+		}
+
+		// C-03: verify source and asset freshness synchronously before any WAL or remote write.
+		const freshness = await this.deps.contentPipeline.verifySnapshotFreshness(review.snapshot);
+		if (!freshness.fresh) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: freshness.driftedPaths,
+				review,
+			});
+		}
+
+		// P1-02: exact No-Op completes with zero WAL writes and zero GitHub write calls.
+		if (review.isNoOp) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'completed',
+				context,
+				sourcePath,
+				result: {
+					outcome: 'unchanged-noop',
+					remotePath: review.processedContent.targetNotePath,
+					matchedBlobSha: review.processedContent.noteGitBlobSha1,
+					updatedRecord: context.existingRecord,
+					summary: 'Remote note and processed assets already match local output; no commit was created.',
+				},
+			});
+		}
+
+		const token = await this.deps.secretStore.getGitHubPat();
+		if (token === null) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'error',
+				context: { ...context, hasPat: false },
+				sourcePath,
+				summary: 'GitHub token is missing; save a token in plugin settings and retry.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		this.emit({
+			kind: 'publishing',
+			context,
+			sourcePath,
+			review,
+		});
+
+		const remoteSync = review.remoteSync;
+		if (remoteSync.kind === 'reconciliation-required') {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'reconciliation-required',
+				context,
+				sourcePath,
+				pendingPublish: remoteSync.pendingIntent,
+				reason: remoteSync.reason,
+				historyUrl: buildHistoryUrl(remoteSync.pendingIntent),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: null,
+			});
+		}
+
+		const intentId = this.uuidFactory();
+		const baseCommitSha: GitCommitSha1 | null = remoteSync.kind === 'empty-repository'
+			? null
+			: remoteSync.baseCommitSha;
+		const existingOpenPr = remoteSync.kind === 'ready-pr' ? remoteSync.existingOpenPr : null;
+		const initialPrBranch = profile.publishMode === 'pr'
+			? (existingOpenPr?.prBranch ?? deriveDefaultPrBranch(review.processedContent.targetNotePath))
+			: null;
+
+		const pendingIntent: PendingPublishIntentV1 = {
+			intentId,
+			publishMode: profile.publishMode,
+			targetRepo: profile.targetRepo,
+			targetBranch: profile.targetBranch,
+			remotePath: review.processedContent.targetNotePath,
+			expectedBlobSha: review.processedContent.noteGitBlobSha1,
+			snapshotHash: review.snapshot.sourceSha256,
+			prBranch: initialPrBranch,
+			startedAt: this.deps.clock.nowIso(),
+			baseCommitSha,
+		};
+
+		const baselineRecord: PublicationIndexRecordV1 = context.existingRecord ?? {
+			localPath: sourcePath,
+			profileId: profile.profileId,
+			targetRepo: profile.targetRepo,
+			targetBranch: profile.targetBranch,
+			remotePath: review.processedContent.targetNotePath,
+			lastMergedBlobSha: null,
+			lastSubmittedBlobSha: null,
+			lastCommitSha: null,
+			lastPrNumber: null,
+			prBranch: null,
+			prHeadSha: null,
+			updatedAt: this.deps.clock.nowIso(),
+		};
+
+		let persistedWithWal: PublicationIndexRecordV1;
+		try {
+			persistedWithWal = await this.deps.indexService.setPendingPublish(
+				sourcePath,
+				profile.profileId,
+				baselineRecord,
+				pendingIntent,
+			);
+		} catch (error: unknown) {
+			if (error instanceof IndexCorruptedError) {
+				return this.emit({
+					kind: 'index-corrupted',
+					context,
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: null,
+				});
+			}
+			return this.emit({
+				kind: 'error',
+				context,
+				sourcePath,
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'Could not write local publication intent before sending to GitHub; no remote changes ran.',
+				retryable: true,
+			});
+		}
+
+		const finalCommitMessage = (commitMessage && commitMessage.trim().length > 0)
+			? commitMessage.trim()
+			: confirmation.defaultCommitMessage;
+		const finalPrTitle = (prTitle && prTitle.trim().length > 0)
+			? prTitle.trim()
+			: confirmation.defaultPrTitle;
+
+		const payload: GitHubPublishPayload = {
+			profile,
+			localVaultPath: sourcePath,
+			remotePath: review.processedContent.targetNotePath,
+			markdownContent: review.processedContent.derivedMarkdown,
+			markdownSha256: review.processedContent.noteSha256,
+			markdownBlobSha1: review.processedContent.noteGitBlobSha1,
+			assets: review.processedAssets,
+			baseCommitSha,
+			...((remoteSync.kind === 'ready-direct' || remoteSync.kind === 'ready-pr')
+				&& remoteSync.baseTreeSha !== undefined
+				? { baseTreeSha: remoteSync.baseTreeSha }
+				: {}),
+			expectedRemoteBlobSha: remoteSync.kind === 'empty-repository'
+				? null
+				: remoteSync.remoteBlobSha,
+			forceOverwriteConflict: review.hasConflict && review.explicitOverwriteAcked,
+			commitMessage: finalCommitMessage,
+			prTitle: finalPrTitle,
+			existingPrBranch: existingOpenPr?.prBranch ?? null,
+			existingPrNumber: existingOpenPr?.prNumber ?? null,
+			intentId,
+			snapshotHash: review.snapshot.sourceSha256,
+			confirmationSessionId: sessionId,
+		};
+
+		const publishResult = await this.deps.gitProvider.publish(payload, token);
+		return this.handlePublishExecutionResult(
+			sourcePath,
+			profile,
+			context,
+			persistedWithWal,
+			pendingIntent,
+			publishResult,
+		);
+	}
+
+	public reconcilePending(): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.reconcilePendingInternal());
+	}
+
+	private async reconcilePendingInternal(): Promise<WorkflowViewState> {
+		if (
+			this.state.kind !== 'reconciliation-required'
+			&& this.state.kind !== 'reconciling'
+		) {
+			return this.state;
+		}
+		const { context, sourcePath, pendingPublish } = this.state;
+		const profile = context.profile;
+		if (profile === null) {
+			return this.emit({
+				kind: 'reconciliation-required',
+				context,
+				sourcePath,
+				pendingPublish,
+				reason: 'Cannot reconcile without an active site profile.',
+				historyUrl: buildHistoryUrl(pendingPublish),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: 'Configure the site profile in settings before reconciling.',
+			});
+		}
+
+		const token = await this.deps.secretStore.getGitHubPat();
+		if (token === null) {
+			return this.emit({
+				kind: 'reconciliation-required',
+				context: { ...context, hasPat: false },
+				sourcePath,
+				pendingPublish,
+				reason: 'GitHub token is missing.',
+				historyUrl: buildHistoryUrl(pendingPublish),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: 'Save a GitHub personal access token in plugin settings before reconciling.',
+			});
+		}
+
+		this.emit({
+			kind: 'reconciling',
+			context,
+			sourcePath,
+			pendingPublish,
+		});
+
+		const baseRecord: PublicationIndexRecordV1 = context.existingRecord ?? {
+			localPath: sourcePath,
+			profileId: profile.profileId,
+			targetRepo: pendingPublish.targetRepo,
+			targetBranch: pendingPublish.targetBranch,
+			remotePath: pendingPublish.remotePath,
+			lastMergedBlobSha: null,
+			lastSubmittedBlobSha: null,
+			lastCommitSha: null,
+			lastPrNumber: null,
+			prBranch: pendingPublish.prBranch,
+			prHeadSha: null,
+			updatedAt: this.deps.clock.nowIso(),
+			pendingPublish,
+		};
+
+		const recordWithPending: PublicationIndexRecordV1 = {
+			...baseRecord,
+			pendingPublish,
+		};
+
+		let outcome: Awaited<ReturnType<typeof this.deps.gitProvider.reconcilePending>>;
+		try {
+			outcome = await this.deps.gitProvider.reconcilePending(profile, token, recordWithPending);
+		} catch (error: unknown) {
+			return this.emit({
+				kind: 'reconciliation-required',
+				context,
+				sourcePath,
+				pendingPublish,
+				reason: 'Automatic reconciliation failed.',
+				historyUrl: buildHistoryUrl(pendingPublish),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: sanitizeErrorSummary(error),
+			});
+		}
+
+		switch (outcome.status) {
+			case 'committed-and-merged': {
+				const nextRecord = buildRecordWithoutPending(recordWithPending, {
+					remotePath: pendingPublish.remotePath,
+					lastMergedBlobSha: outcome.blobSha,
+					lastSubmittedBlobSha: outcome.blobSha,
+					lastCommitSha: outcome.commitSha,
+					lastPrNumber: null,
+					prBranch: null,
+					prHeadSha: null,
+					updatedAt: outcome.updatedAt,
+				});
+				const persisted = await this.persistReconciledRecord(
+					nextRecord,
+					context,
+					sourcePath,
+					pendingPublish,
+					`Reconciled direct commit ${outcome.commitSha.slice(0, 8)} on GitHub`,
+				);
+				if (!persisted.ok) {
+					return persisted.state;
+				}
+				return this.emit({
+					kind: 'completed',
+					context: withUpdatedRecord(context, nextRecord),
+					sourcePath,
+					result: {
+						outcome: 'reconciled-success',
+						summary: `Reconciled remote direct commit ${outcome.commitSha.slice(0, 8)} and cleared pending state.`,
+						remotePath: pendingPublish.remotePath,
+						updatedRecord: nextRecord,
+						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+					},
+				});
+			}
+			case 'pr-open': {
+				const nextRecord = buildRecordWithoutPending(recordWithPending, {
+					remotePath: pendingPublish.remotePath,
+					lastSubmittedBlobSha: outcome.blobSha,
+					lastCommitSha: outcome.prHeadSha,
+					lastPrNumber: outcome.prNumber,
+					prBranch: outcome.prBranch,
+					prHeadSha: outcome.prHeadSha,
+					updatedAt: outcome.updatedAt,
+				});
+				const persisted = await this.persistReconciledRecord(
+					nextRecord,
+					context,
+					sourcePath,
+					pendingPublish,
+					`Reconciled pull request #${outcome.prNumber} on GitHub`,
+				);
+				if (!persisted.ok) {
+					return persisted.state;
+				}
+				return this.emit({
+					kind: 'completed',
+					context: withUpdatedRecord(context, nextRecord),
+					sourcePath,
+					result: {
+						outcome: 'reconciled-success',
+						summary: `Reconciled pull request #${outcome.prNumber} on "${outcome.prBranch}" and cleared pending state.`,
+						remotePath: pendingPublish.remotePath,
+						updatedRecord: nextRecord,
+						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+					},
+				});
+			}
+			case 'pr-merged': {
+				const nextRecord = buildRecordWithoutPending(recordWithPending, {
+					remotePath: pendingPublish.remotePath,
+					lastMergedBlobSha: outcome.blobSha,
+					lastSubmittedBlobSha: outcome.blobSha,
+					lastCommitSha: outcome.commitSha,
+					lastPrNumber: null,
+					prBranch: null,
+					prHeadSha: null,
+					updatedAt: outcome.updatedAt,
+				});
+				const persisted = await this.persistReconciledRecord(
+					nextRecord,
+					context,
+					sourcePath,
+					pendingPublish,
+					`Reconciled merged pull request #${outcome.prNumber} on GitHub`,
+				);
+				if (!persisted.ok) {
+					return persisted.state;
+				}
+				return this.emit({
+					kind: 'completed',
+					context: withUpdatedRecord(context, nextRecord),
+					sourcePath,
+					result: {
+						outcome: 'reconciled-success',
+						summary: `Reconciled merged pull request #${outcome.prNumber} and updated baseline SHA.`,
+						remotePath: pendingPublish.remotePath,
+						updatedRecord: nextRecord,
+						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+					},
+				});
+			}
+			case 'not-found-cleared': {
+				try {
+					const cleared = await this.deps.indexService.clearPendingPublish(sourcePath, profile.profileId);
+					return this.emit({
+						kind: 'error',
+						context: withUpdatedRecord(context, cleared),
+						sourcePath,
+						summary: outcome.reason,
+						unchangedMessage: 'Pending publish lock was cleared safely because no matching remote commit landed.',
+						retryable: true,
+					});
+				} catch (error: unknown) {
+					return this.emitReconcilePersistenceFailure(
+						error,
+						context,
+						sourcePath,
+						pendingPublish,
+						'No matching commit landed on GitHub, but clearing the local pending lock failed.',
+					);
+				}
+			}
+			case 'unresolved-reconciliation-required': {
+				return this.emit({
+					kind: 'reconciliation-required',
+					context,
+					sourcePath,
+					pendingPublish,
+					reason: outcome.reason,
+					historyUrl: isSafeHttpsUrl(outcome.historyUrl, 'github.com')
+						? outcome.historyUrl
+						: buildHistoryUrl(pendingPublish),
+					pagesFetched: outcome.pagesFetched,
+					commitsScanned: outcome.commitsScanned,
+					actionError: null,
+				});
+			}
+			case 'failed': {
+				return this.emit({
+					kind: 'reconciliation-required',
+					context,
+					sourcePath,
+					pendingPublish,
+					reason: 'Automatic reconciliation failed.',
+					historyUrl: buildHistoryUrl(pendingPublish),
+					pagesFetched: 0,
+					commitsScanned: 0,
+					actionError: outcome.summary,
+				});
+			}
+		}
+	}
+
+	public manualBindCommitSha(rawCommitSha: string): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.manualBindCommitShaInternal(rawCommitSha));
+	}
+
+	private async manualBindCommitShaInternal(rawCommitSha: string): Promise<WorkflowViewState> {
+		if (this.state.kind !== 'reconciliation-required') {
+			return this.state;
+		}
+		const { context, sourcePath, pendingPublish } = this.state;
+		const profile = context.profile;
+		if (profile === null) {
+			return this.emit({
+				...this.state,
+				actionError: 'Configure the site profile in settings before binding a commit SHA.',
+			});
+		}
+
+		const normalizedSha = rawCommitSha.trim().toLowerCase();
+		if (!isGitCommitSha1(normalizedSha)) {
+			return this.emit({
+				...this.state,
+				actionError: 'Enter a valid 40-character lowercase hexadecimal commit SHA.',
+			});
+		}
+
+		const token = await this.deps.secretStore.getGitHubPat();
+		if (token === null) {
+			return this.emit({
+				...this.state,
+				actionError: 'GitHub token is missing; save a token in plugin settings first.',
+			});
+		}
+
+		let verification: Awaited<ReturnType<typeof this.deps.gitProvider.verifyCommitBySha>>;
+		try {
+			verification = await this.deps.gitProvider.verifyCommitBySha(
+				profile,
+				token,
+				normalizedSha,
+				pendingPublish.remotePath,
+			);
+		} catch (error: unknown) {
+			return this.emit({
+				...this.state,
+				actionError: sanitizeErrorSummary(error),
+			});
+		}
+		if (!verification.ok) {
+			return this.emit({
+				...this.state,
+				actionError: verification.summary,
+			});
+		}
+
+		const verifiedBlobSha = verification.blobSha ?? pendingPublish.expectedBlobSha;
+		const existingBase: PublicationIndexRecordV1 = context.existingRecord ?? {
+			localPath: sourcePath,
+			profileId: profile.profileId,
+			targetRepo: pendingPublish.targetRepo,
+			targetBranch: pendingPublish.targetBranch,
+			remotePath: pendingPublish.remotePath,
+			lastMergedBlobSha: null,
+			lastSubmittedBlobSha: null,
+			lastCommitSha: null,
+			lastPrNumber: null,
+			prBranch: pendingPublish.prBranch,
+			prHeadSha: null,
+			updatedAt: this.deps.clock.nowIso(),
+		};
+
+		const nextRecord = pendingPublish.publishMode === 'direct'
+			? buildRecordWithoutPending(existingBase, {
+				remotePath: pendingPublish.remotePath,
+				lastMergedBlobSha: verifiedBlobSha,
+				lastSubmittedBlobSha: verifiedBlobSha,
+				lastCommitSha: verification.commitSha,
+				lastPrNumber: null,
+				prBranch: null,
+				prHeadSha: null,
+				updatedAt: this.deps.clock.nowIso(),
+			})
+			: buildRecordWithoutPending(existingBase, {
+				remotePath: pendingPublish.remotePath,
+				lastSubmittedBlobSha: verifiedBlobSha,
+				lastCommitSha: verification.commitSha,
+				prBranch: pendingPublish.prBranch ?? existingBase.prBranch,
+				prHeadSha: verification.commitSha,
+				updatedAt: this.deps.clock.nowIso(),
+			});
+
+		const persisted = await this.persistReconciledRecord(
+			nextRecord,
+			context,
+			sourcePath,
+			pendingPublish,
+			`Verified commit ${verification.commitSha.slice(0, 8)} on GitHub`,
+		);
+		if (!persisted.ok) {
+			return persisted.state;
+		}
+		return this.emit({
+			kind: 'completed',
+			context: withUpdatedRecord(context, nextRecord),
+			sourcePath,
+			result: {
+				outcome: 'reconciled-success',
+				summary: `Verified commit ${verification.commitSha.slice(0, 8)} on GitHub and updated the local publication index.`,
+				remotePath: pendingPublish.remotePath,
+				updatedRecord: nextRecord,
+				deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+			},
+		});
+	}
+
+	public manualConfirmNotLanded(): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.manualConfirmNotLandedInternal());
+	}
+
+	private async manualConfirmNotLandedInternal(): Promise<WorkflowViewState> {
+		if (this.state.kind !== 'reconciliation-required') {
+			return this.state;
+		}
+		const { context, sourcePath } = this.state;
+		const profile = context.profile;
+		if (profile === null) {
+			return this.emit({
+				...this.state,
+				actionError: 'Configure the site profile before clearing pending state.',
+			});
+		}
+
+		try {
+			const updated = await this.deps.indexService.clearPendingPublish(sourcePath, profile.profileId);
+			return this.emit({
+				kind: 'idle',
+				context: withUpdatedRecord(context, updated),
+				activeSourcePath: sourcePath,
+			});
+		} catch (error: unknown) {
+			if (error instanceof IndexCorruptedError) {
+				return this.emit({
+					kind: 'index-corrupted',
+					context,
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: null,
+				});
+			}
+			return this.emit({
+				...this.state,
+				actionError: sanitizeErrorSummary(error),
+			});
+		}
+	}
+
+	public manualRelink(
+		remotePath: PosixRelativePath,
+		recoveredMergedBlobSha?: GitBlobSha1 | null,
+	): Promise<WorkflowViewState> {
+		return this.enqueue(() => this.manualRelinkInternal(remotePath, recoveredMergedBlobSha));
+	}
+
+	private async manualRelinkInternal(
+		remotePath: PosixRelativePath,
+		recoveredMergedBlobSha?: GitBlobSha1 | null,
+	): Promise<WorkflowViewState> {
+		if (this.state.kind === 'index-corrupted') {
+			return this.emit({
+				...this.state,
+				actionError: 'Manual relink cannot write while the local publication index is corrupted and locked. Repair or remove the corrupted index files before relinking.',
+			});
+		}
+		const sourcePath = this.state.context.activeSourcePath;
+		const profile = this.state.context.profile;
+		if (sourcePath === null || profile === null) {
+			return this.state;
+		}
+		if (!safeRepoTargetPath(remotePath)) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: 'Target repository path is invalid or points to a protected directory.',
+				unchangedMessage: 'Publication index was not modified.',
+				retryable: false,
+			});
+		}
+		if (recoveredMergedBlobSha !== undefined && recoveredMergedBlobSha !== null && !isGitBlobSha1(recoveredMergedBlobSha)) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: 'Recovered blob SHA must be empty or a 40-character lowercase hex SHA-1.',
+				unchangedMessage: 'Publication index was not modified.',
+				retryable: false,
+			});
+		}
+
+		try {
+			const updatedRecord = await this.deps.indexService.manualRelink({
+				localPath: sourcePath,
+				remotePath,
+				profile,
+				...(recoveredMergedBlobSha !== undefined ? { recoveredMergedBlobSha } : {}),
+			});
+			const nextContext = withUpdatedRecord({
+				...this.state.context,
+				recoveredFromBackup: false,
+			}, updatedRecord);
+			return this.emit({
+				kind: 'idle',
+				context: nextContext,
+				activeSourcePath: sourcePath,
+			});
+		} catch (error: unknown) {
+			if (error instanceof IndexCorruptedError) {
+				return this.emit({
+					kind: 'index-corrupted',
+					context: this.state.context,
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: 'Publication index files on disk remain corrupted and locked. Repair or remove the corrupted index files before relinking.',
+				});
+			}
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'Publication index was not modified.',
+				retryable: true,
+			});
+		}
+	}
+
+	private async handlePublishExecutionResult(
+		sourcePath: PosixRelativePath,
+		profile: AstroSiteProfileV1,
+		context: WorkflowContextSummary,
+		recordWithWal: PublicationIndexRecordV1,
+		pendingIntent: PendingPublishIntentV1,
+		publishResult: PublishExecutionResult,
+	): Promise<WorkflowViewState> {
+		switch (publishResult.status) {
+			case 'succeeded-direct': {
+				const nextRecord = buildRecordWithoutPending(recordWithWal, {
+					remotePath: pendingIntent.remotePath,
+					lastMergedBlobSha: publishResult.publishedBlobSha,
+					lastSubmittedBlobSha: publishResult.publishedBlobSha,
+					lastCommitSha: publishResult.commitSha,
+					lastPrNumber: null,
+					prBranch: null,
+					prHeadSha: null,
+					updatedAt: publishResult.updatedAt,
+				});
+				try {
+					await this.deps.indexService.upsertRecord(nextRecord);
+				} catch (error: unknown) {
+					return this.emitPostCommitPersistenceFailure(
+						error,
+						context,
+						sourcePath,
+						`GitHub direct commit ${publishResult.commitSha.slice(0, 8)} succeeded, but saving the updated publication index failed.`,
+					);
+				}
+				return this.emit({
+					kind: 'completed',
+					context: withUpdatedRecord(context, nextRecord),
+					sourcePath,
+					result: {
+						outcome: 'committed-direct',
+						commitSha: publishResult.commitSha,
+						publishedBlobSha: publishResult.publishedBlobSha,
+						commitUrl: publishResult.commitUrl,
+						remotePath: pendingIntent.remotePath,
+						updatedRecord: nextRecord,
+						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+					},
+				});
+			}
+			case 'succeeded-pr': {
+				// PR submission must NEVER advance lastMergedBlobSha before merge is verified.
+				const nextRecord = buildRecordWithoutPending(recordWithWal, {
+					remotePath: pendingIntent.remotePath,
+					lastSubmittedBlobSha: publishResult.publishedBlobSha,
+					lastCommitSha: publishResult.commitSha,
+					lastPrNumber: publishResult.prNumber,
+					prBranch: publishResult.prBranch,
+					prHeadSha: publishResult.prHeadSha,
+					updatedAt: publishResult.updatedAt,
+				});
+				try {
+					await this.deps.indexService.upsertRecord(nextRecord);
+				} catch (error: unknown) {
+					return this.emitPostCommitPersistenceFailure(
+						error,
+						context,
+						sourcePath,
+						`GitHub pull request #${publishResult.prNumber} succeeded, but saving the updated publication index failed.`,
+					);
+				}
+				return this.emit({
+					kind: 'completed',
+					context: withUpdatedRecord(context, nextRecord),
+					sourcePath,
+					result: {
+						outcome: 'committed-pr',
+						commitSha: publishResult.commitSha,
+						publishedBlobSha: publishResult.publishedBlobSha,
+						prNumber: publishResult.prNumber,
+						prBranch: publishResult.prBranch,
+						prHeadSha: publishResult.prHeadSha,
+						prUrl: publishResult.prUrl,
+						remotePath: pendingIntent.remotePath,
+						updatedRecord: nextRecord,
+						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+					},
+				});
+			}
+			case 'reconciliation-required': {
+				let updatedPending = pendingIntent;
+				let updatedWalRecord = recordWithWal;
+				if (publishResult.prBranch !== null && publishResult.prBranch !== pendingIntent.prBranch) {
+					updatedPending = {
+						...pendingIntent,
+						prBranch: publishResult.prBranch,
+					};
+					try {
+						updatedWalRecord = await this.deps.indexService.setPendingPublish(
+							sourcePath,
+							profile.profileId,
+							recordWithWal,
+							updatedPending,
+						);
+					} catch (error: unknown) {
+						return this.emitReconcilePersistenceFailure(
+							error,
+							context,
+							sourcePath,
+							updatedPending,
+							'GitHub publish entered reconciliation, and updating pending pull request metadata in the local index failed.',
+						);
+					}
+				}
+
+				this.emit({
+					kind: 'reconciliation-required',
+					context: withUpdatedRecord(context, updatedWalRecord),
+					sourcePath,
+					pendingPublish: updatedPending,
+					reason: publishResult.reason,
+					historyUrl: buildHistoryUrl(updatedPending),
+					pagesFetched: 0,
+					commitsScanned: 0,
+					actionError: null,
+				});
+
+				return this.reconcilePendingInternal();
+			}
+			case 'conflict': {
+				try {
+					const cleared = await this.deps.indexService.clearPendingPublish(sourcePath, profile.profileId);
+					return this.emit({
+						kind: 'error',
+						context: withUpdatedRecord(context, cleared),
+						sourcePath,
+						summary: `Remote ref conflict during publish: ${publishResult.reason}`,
+						unchangedMessage: 'Pending lock was cleared; refresh preparation to review updated remote changes.',
+						retryable: true,
+					});
+				} catch (error: unknown) {
+					return this.emitPostCommitPersistenceFailure(
+						error,
+						context,
+						sourcePath,
+						`Remote ref conflict occurred (${publishResult.reason}) and clearing the local pending lock failed.`,
+					);
+				}
+			}
+			case 'failed': {
+				try {
+					const cleared = await this.deps.indexService.clearPendingPublish(sourcePath, profile.profileId);
+					return this.emit({
+						kind: 'error',
+						context: withUpdatedRecord(context, cleared),
+						sourcePath,
+						summary: publishResult.summary,
+						unchangedMessage: 'Publish failed before updating the remote branch; pending lock cleared safely.',
+						retryable: publishResult.retryable,
+					});
+				} catch (error: unknown) {
+					return this.emitPostCommitPersistenceFailure(
+						error,
+						context,
+						sourcePath,
+						`Publish failed (${publishResult.summary}) and clearing the local pending lock failed.`,
+					);
+				}
+			}
+		}
+	}
+
+	private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+		const run = this.workflowQueue.then(operation, operation);
+		this.workflowQueue = run.then(() => undefined, () => undefined);
+		return run;
+	}
+
+	private async persistReconciledRecord(
+		nextRecord: PublicationIndexRecordV1,
+		context: WorkflowContextSummary,
+		sourcePath: PosixRelativePath,
+		pendingPublish: PendingPublishIntentV1,
+		remoteOutcomeSummary: string,
+	): Promise<{ readonly ok: true } | { readonly ok: false; readonly state: WorkflowViewState }> {
+		try {
+			await this.deps.indexService.upsertRecord(nextRecord);
+			return { ok: true };
+		} catch (error: unknown) {
+			return {
+				ok: false,
+				state: this.emitReconcilePersistenceFailure(
+					error,
+					context,
+					sourcePath,
+					pendingPublish,
+					`${remoteOutcomeSummary}, but saving the local publication index failed.`,
+				),
+			};
+		}
+	}
+
+	private emitReconcilePersistenceFailure(
+		error: unknown,
+		context: WorkflowContextSummary,
+		sourcePath: PosixRelativePath,
+		pendingPublish: PendingPublishIntentV1,
+		message: string,
+	): WorkflowViewState {
+		if (error instanceof IndexCorruptedError) {
+			return this.emit({
+				kind: 'index-corrupted',
+				context,
+				primaryError: error.primaryError,
+				backupError: error.backupError,
+				actionError: `${message} (${error.message})`,
+			});
+		}
+		return this.emit({
+			kind: 'reconciliation-required',
+			context,
+			sourcePath,
+			pendingPublish,
+			reason: message,
+			historyUrl: buildHistoryUrl(pendingPublish),
+			pagesFetched: 0,
+			commitsScanned: 0,
+			actionError: `${message} ${sanitizeErrorSummary(error)}`,
+		});
+	}
+
+	private emitPostCommitPersistenceFailure(
+		error: unknown,
+		context: WorkflowContextSummary,
+		sourcePath: PosixRelativePath,
+		remoteOutcomeHint: string,
+	): WorkflowViewState {
+		if (error instanceof IndexCorruptedError) {
+			return this.emit({
+				kind: 'index-corrupted',
+				context,
+				primaryError: error.primaryError,
+				backupError: error.backupError,
+				actionError: remoteOutcomeHint,
+			});
+		}
+		return this.emit({
+			kind: 'error',
+			context,
+			sourcePath,
+			summary: sanitizeErrorSummary(error),
+			unchangedMessage: remoteOutcomeHint,
+			retryable: true,
+		});
+	}
+
+	private async loadBaseContext(
+		sourcePath: PosixRelativePath | null,
+		protectedNoteReason: string | null,
+	): Promise<{
+		readonly context: WorkflowContextSummary;
+		readonly corrupted: IndexCorruptedError | null;
+	}> {
+		const [dataState, hasPat] = await Promise.all([
+			this.deps.siteProfileService.loadState(),
+			this.deps.siteProfileService.getPatPresence(),
+		]);
+
+		let profile: AstroSiteProfileV1 | null = null;
+		let legacyQueueWarning: string | null = null;
+		if (dataState.kind === 'v3' || dataState.kind === 'fresh-empty') {
+			profile = dataState.envelope.activeProfile;
+			if (dataState.envelope.legacyQueueArchive !== undefined) {
+				legacyQueueWarning = computeLegacyQueueWarning(dataState.envelope.legacyQueueArchive);
+			}
+		} else if (dataState.kind === 'legacy-v1' || dataState.kind === 'legacy-v2') {
+			legacyQueueWarning = computeLegacyQueueWarning(dataState.rawLegacyData);
+		} else if (dataState.kind === 'corrupted') {
+			legacyQueueWarning = `Plugin settings data is corrupted (${dataState.error}); save will remain blocked until repaired.`;
+		} else {
+			const rechecked = parsePluginDataEnvelope(null);
+			if (rechecked.kind === 'fresh-empty') {
+				profile = rechecked.envelope.activeProfile;
+			}
+		}
+
+		try {
+			const indexStatus = await this.deps.indexService.loadWithStatus();
+			let existingRecord: PublicationIndexRecordV1 | null = null;
+			if (sourcePath !== null && profile !== null) {
+				existingRecord = await this.deps.indexService.getRecord(sourcePath, profile.profileId);
+			}
+
+			const baselineSha = existingRecord?.lastSubmittedBlobSha ?? existingRecord?.lastMergedBlobSha ?? null;
+			let sourceChangedFromBaseline = false;
+			if (sourcePath !== null && profile !== null && existingRecord !== null && baselineSha !== null) {
+				sourceChangedFromBaseline = await this.detectFastSourceChange(
+					sourcePath,
+					profile,
+					existingRecord,
+					baselineSha,
+				);
+			}
+
+			return {
+				corrupted: null,
+				context: {
+					activeSourcePath: sourcePath,
+					protectedNoteReason,
+					profile,
+					hasPat,
+					existingRecord,
+					legacyQueueWarning,
+					recoveredFromBackup: indexStatus.recoveredFromBackup,
+					sourceChangedFromBaseline,
+					baselineShaShort: baselineSha ? baselineSha.slice(0, 8) : null,
+				},
+			};
+		} catch (error: unknown) {
+			if (error instanceof IndexCorruptedError) {
+				return {
+					corrupted: error,
+					context: {
+						activeSourcePath: sourcePath,
+						protectedNoteReason,
+						profile,
+						hasPat,
+						existingRecord: null,
+						legacyQueueWarning,
+						recoveredFromBackup: false,
+						sourceChangedFromBaseline: false,
+						baselineShaShort: null,
+					},
+				};
+			}
+			throw error;
+		}
+	}
+
+	private async detectFastSourceChange(
+		sourcePath: PosixRelativePath,
+		profile: AstroSiteProfileV1,
+		existingRecord: PublicationIndexRecordV1,
+		baselineSha: GitBlobSha1,
+	): Promise<boolean> {
+		try {
+			const rawMarkdown = await this.deps.vault.readNote(sourcePath);
+			if (rawMarkdown === null) {
+				return false;
+			}
+			const referencedAssets = this.deps.contentPipeline.discoverReferencedAssets(
+				rawMarkdown,
+				profile,
+				sourcePath,
+				(linkTarget, fromPath) => this.deps.vault.resolveLinkTarget(linkTarget, fromPath),
+			);
+			if (referencedAssets.length > 0) {
+				return false;
+			}
+			const snapshot = await this.deps.contentPipeline.captureSnapshot(sourcePath, profile);
+			const publishedSlugMap = await this.deps.indexService.buildPublishedSlugMap(profile);
+			const processed = await this.deps.contentPipeline.process(snapshot, profile, {
+				publishedSlugMap,
+				existingRecord,
+				processedAssetPathsBySource: {},
+				resolveVaultAssetPath: (linkTarget, fromPath) => this.deps.vault.resolveLinkTarget(linkTarget, fromPath),
+			});
+			if (!processed.ok) {
+				return false;
+			}
+			return processed.noteGitBlobSha1 !== baselineSha;
+		} catch {
+			return false;
+		}
+	}
+
+	private consumeSessionQuietly(
+		sessionId: string,
+		profile: AstroSiteProfileV1 | null,
+		review: PreparedReviewData,
+	): void {
+		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo)) {
+			return;
+		}
+		try {
+			this.deps.confirmationRegistry.consume(sessionId, {
+				profileId: profile.profileId,
+				destination: buildConfirmationDestination(profile),
+				snapshotHash: review.snapshot.sourceSha256,
+				artifactPins: buildArtifactPins(
+					review.processedContent.targetNotePath,
+					review.processedContent.noteSha256,
+					review.processedContent.noteGitBlobSha1,
+					review.processedAssets,
+				),
+			});
+		} catch {
+			// Ignore expiration or replay if already consumed/expired.
+		}
+	}
+
+	private emit(nextState: WorkflowViewState): WorkflowViewState {
+		this.state = nextState;
+		for (const listener of this.listeners) {
+			listener(nextState);
+		}
+		return nextState;
+	}
+}
+
+function buildRecordWithoutPending(
+	base: PublicationIndexRecordV1,
+	updates: {
+		readonly remotePath: PosixRelativePath;
+		readonly lastMergedBlobSha?: GitBlobSha1 | null;
+		readonly lastSubmittedBlobSha?: GitBlobSha1 | null;
+		readonly lastCommitSha?: GitCommitSha1 | null;
+		readonly lastPrNumber?: number | null;
+		readonly prBranch?: string | null;
+		readonly prHeadSha?: GitCommitSha1 | null;
+		readonly updatedAt: PublicationIndexRecordV1['updatedAt'];
+	},
+): PublicationIndexRecordV1 {
+	return {
+		localPath: base.localPath,
+		profileId: base.profileId,
+		targetRepo: base.targetRepo,
+		targetBranch: base.targetBranch,
+		remotePath: updates.remotePath,
+		lastMergedBlobSha: updates.lastMergedBlobSha !== undefined ? updates.lastMergedBlobSha : base.lastMergedBlobSha,
+		lastSubmittedBlobSha: updates.lastSubmittedBlobSha !== undefined
+			? updates.lastSubmittedBlobSha
+			: base.lastSubmittedBlobSha,
+		lastCommitSha: updates.lastCommitSha !== undefined ? updates.lastCommitSha : base.lastCommitSha,
+		lastPrNumber: updates.lastPrNumber !== undefined ? updates.lastPrNumber : base.lastPrNumber,
+		prBranch: updates.prBranch !== undefined ? updates.prBranch : base.prBranch,
+		prHeadSha: updates.prHeadSha !== undefined ? updates.prHeadSha : base.prHeadSha,
+		updatedAt: updates.updatedAt,
+		...(Object.prototype.hasOwnProperty.call(base, 'optionalAnchorId')
+			? { optionalAnchorId: base.optionalAnchorId }
+			: {}),
+	};
+}
+
+function withUpdatedRecord(
+	context: WorkflowContextSummary,
+	record: PublicationIndexRecordV1 | null,
+): WorkflowContextSummary {
+	return {
+		...context,
+		existingRecord: record,
+	};
+}

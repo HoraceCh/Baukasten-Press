@@ -38,9 +38,17 @@ No cross-project shared mutable state, persistence, private schema, ORM, hidden 
 
 Dependency direction is inward: UI, agents, and adapters depend on application ports; application depends on domain/contracts; domain does not depend outward. Forbidden imports include domain-to-UI/Obsidian/provider/infrastructure imports, adapters or agents importing state mutation authority other than the canonical application/domain path, and any Website/Admin private schema import. [ADR 0005](adr/0005-repository-layer-boundaries.md) records this repository-local mapping without requiring a cosmetic refactor.
 
-### Existing non-canonical scaffold
+### Historical Phase 0–1 modules (isolated in place)
 
-Tracked `src/domain/publication.ts`, `src/application/publication-queue.ts`, and `src/main.ts` are pre-foundation pending-queue scaffold/legacy mapping. They are not canonical authority, are not evidence for this architecture, and require future Phase 1 reconciliation only. This index neither edits nor maps untracked later-phase product work into the Phase 0 design.
+Tracked Phase 0–1 modules (`src/domain/publication-contract.ts`, `src/domain/publication-state-machine.ts`, `src/contracts/integration-contracts.ts`, `src/application/durable-ledger.ts`, `src/application/processing-orchestrator.ts`, and `src/application/publication-queue.ts`) remain isolated in place solely to support their existing contract suites (`tests/publication-*.test.ts`, `tests/integration-contracts.test.ts`, `tests/processing-orchestrator.test.ts`). None of them are imported by active `src/main.ts` or any M1-Slice-1 module.
+
+## M1-Slice-1 Architecture B runtime modules
+
+- `src/domain/`: `v422-types.ts`, `astro-paths.ts`, and `png-chunks.ts` (pure primitives, diffing, path normalization, deterministic asset naming, binary PNG/JPEG header/chunk checks).
+- `src/contracts/`: `v422-security.ts`, `site-profile.ts`, `publication-index.ts`, and `git-provider.ts` (schema validation, path & token hygiene, `ConfirmationSessionRegistry`).
+- `src/application/`: `ports.ts`, `content-pipeline.ts`, `media-pipeline.ts`, `site-profile-service.ts`, `publication-index-service.ts`, and `publish-workflow.ts` (`PublishWorkflowCoordinator`).
+- `src/adapters/`: `github/github-provider.ts` and `obsidian/*` (`obsidian-yaml-codec.ts`, `obsidian-canvas-rotator.ts`, `obsidian-http-transport.ts`, `plugin-data-store.ts`, `config-dir-index-store.ts`, `vault-intake-adapter.ts`).
+- `src/ui/` & `src/main.ts`: `PublishingWorkspaceView`, `BaukastenPressSettingTab`, workflow modals (`UnsavedBufferModal`, `PrivateLinkResolutionModal`, `PublicationConfirmModal`, `TimeoutReconcileModal`, `ManualRelinkModal`), and plugin lifecycle registration.
 
 ## Human gates and safe failures
 

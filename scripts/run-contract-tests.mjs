@@ -19,6 +19,7 @@ export const canonicalTypeScriptTests = Object.freeze([
 	'tests/m1-contracts-and-security.test.ts',
 	'tests/m1-content-and-media.test.ts',
 	'tests/m1-github-and-index.test.ts',
+	'tests/m1-publish-workflow-and-ui.test.ts',
 ]);
 export const environmentTest = 'tests/environment-contract.test.mjs';
 
@@ -34,6 +35,7 @@ export const canonicalChildPlan = Object.freeze([
 	Object.freeze({ testPath: outputRelativePath(canonicalTypeScriptTests[5]), failureCode: 'M1_CONTRACTS_SECURITY_TESTS_INVALID' }),
 	Object.freeze({ testPath: outputRelativePath(canonicalTypeScriptTests[6]), failureCode: 'M1_CONTENT_MEDIA_TESTS_INVALID' }),
 	Object.freeze({ testPath: outputRelativePath(canonicalTypeScriptTests[7]), failureCode: 'M1_GITHUB_INDEX_TESTS_INVALID' }),
+	Object.freeze({ testPath: outputRelativePath(canonicalTypeScriptTests[8]), failureCode: 'M1_WORKFLOW_UI_TESTS_INVALID' }),
 ]);
 const childFailures = Object.freeze(Object.fromEntries(
 	canonicalChildPlan.map(({ failureCode }) => [failureCode, Object.freeze({ failureCode })]),

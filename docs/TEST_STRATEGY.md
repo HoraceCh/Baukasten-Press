@@ -58,3 +58,14 @@ Future PR validation consumes this command without broadening its permissions. R
 `tests/codex-workflow.test.mjs` protects the BAP-84 / BAP-93 routing boundary. It verifies strict JSON parsing, closed signal and context handling, Model Registry snapshot integrity and freshness checks, model/resource safe states, and deterministic evaluation coverage. `scripts/validate-agent-infrastructure.mjs` runs the same workflow validation as part of agent-governance validation, preventing documentation, contract, evaluation, or role-projection drift from silently changing routing. Skill Registry governance runs independently via `npm run validate:skills` (`scripts/validate-skill-registry.mjs`).
 
 `.npm-cache/contract-tests/` is generated, ignored evidence only. It is neither a fixture source nor a committed artifact. The canonical tests and this document are the reviewable source of truth.
+
+## M1-Slice-1 deterministic suites (Architecture B)
+
+`npm run test:contracts` also bundles and runs the four deterministic M1-Slice-1 Architecture B suites under the same read-only Node permission boundary (`--allow-fs-read=<repoRoot>`, no network, no vault access, and no filesystem writes outside ignored bundler cache):
+
+| Suite | Boundary covered | Required proof |
+| --- | --- | --- |
+| `tests/m1-contracts-and-security.test.ts` | M1 contracts, security, path hygiene | strict validation of `AstroSiteProfileV1`, `PluginSettingsEnvelopeV3`, `PublicationIndexFileV1`, PAT rules, safe vault/repo path guards, error sanitization, and single-use `ConfirmationSessionRegistry` |
+| `tests/m1-content-and-media.test.ts` | Content & media pipelines | snapshot capture, `C-03` freshness verification, frontmatter mapping, unpublished wikilink fail-closed/resolutions, comment/embed handling, PNG/JPEG EXIF orientation and stripping, and deterministic Astro paths |
+| `tests/m1-github-and-index.test.ts` | `GitHubProvider` & `PublicationIndexService` | Direct Push, No-Op, Baseline Drift conflict, all 8 PR lifecycle scenarios including `C-01` merge recovery, `C-06` bounded timeout reconciliation, `.bak` failover, `EBUSY` retries, and `SiteProfileService` |
+| `tests/m1-publish-workflow-and-ui.test.ts` | `PublishWorkflowCoordinator` & UI CSS/safety | end-to-end vertical slice states (`unsaved-buffer`, `preflight-blocked`, `review-ready`, `confirming`, `stale`, `reconciliation-required`, `index-corrupted`, `completed`), `.baukasten-press` CSS scope checks, URL/XSS safety, and historical bundle isolation |

@@ -6,67 +6,34 @@ This repository is deliberately separate from the vault. The vault's `.obsidian/
 
 ## Current status
 
-The current foundation provides:
+The M1-Slice-1 (Architecture B) implementation provides:
 
-- a minimal loadable Obsidian plugin entry point;
-- an Obsidian command that adds the active Markdown note to a persistent pending queue;
-- the official sample plugin's TypeScript, esbuild, and ESLint approach;
-- initial domain types for the agreed publication workflow;
-- a project-local Horace Linear-style UI baseline adapted to Obsidian themes;
-- no publishing integration, model call, custom queue view, or source-note write.
+- a desktop Obsidian plugin (`minAppVersion: "1.11.5"`, `isDesktopOnly: true`) with an explicit publishing workspace view (`baukasten-press-workspace`), ribbon action, commands, and plugin settings tab;
+- fail-closed local intake of read-only source notes (`ObsidianVaultSourceAdapter`) with unsaved editor detection, `C-03` snapshot freshness checks, Markdown/frontmatter/callout/wikilink transformation (`ContentPipeline`), and serial PNG/JPEG privacy metadata stripping (`MediaPipeline`);
+- schema-v3 Astro site profile storage (`data.json`) that preserves archived legacy `schemaVersion` 1/2 data non-destructively, paired with fine-grained GitHub token storage in Obsidian SecretStorage (`github_pat` validation, never written to `data.json`);
+- atomic local publication index persistence under `<configDir>/plugins/baukasten-press/publication-index.json` with `.bak` single-generation failover, `EBUSY` backoff retries, rename rekeying, and fail-closed lock on dual corruption;
+- `GitHubProvider` publishing over HTTPS (`api.github.com`) supporting direct commits, pull-request creation/updates, `C-01` post-merge baseline recovery, `C-07` remote-tree asset collision checks, and `C-06` pending-intent reconciliation;
+- `.baukasten-press`-scoped Horace Linear-style workspace, settings, and confirmation modals (`src/ui/`), with historical Phase 0–1 modules (`publication-queue`, `durable-ledger`, `processing-orchestrator`, `publication-state-machine`, `domain/publication`) left isolated in place and excluded from the active bundle.
 
-## Add the current note to the queue
+## Publishing workflow and safety boundaries
 
-With a Markdown note active, run **Baukasten Press: 加入待处理队列** from Obsidian's command palette. The command records only the note's vault-relative `sourcePath` and an ISO `queuedAt` timestamp. Adding the same path again leaves the queue unchanged and shows a native Obsidian notice.
-
-The schema-v1 queue is stored through Obsidian's plugin data API in Baukasten Press's own `data.json`:
-
-```json
-{
-  "schemaVersion": 1,
-  "queue": [
-    {
-      "sourcePath": "folder/note.md",
-      "queuedAt": "2026-08-02T00:00:00.000Z"
-    }
-  ]
-}
-```
-
-The command does not read or modify the note body, frontmatter, or any other vault file. A queue view, source snapshots, public-copy generation, Agent execution, review, and publishing remain outside this feature.
-
-## Safety boundaries
-
-- Source notes are read-only inputs.
-- Pending-queue metadata is stored only in the plugin-owned `data.json` through Obsidian's plugin data API.
-- A public copy and processing runtime data may only be written under an explicitly configured publication scope.
-- No publication scope is selected by default.
-- Agent profiles, subtasks, and repair loops belong to Baukasten Press and must remain isolated from general-purpose vault agents.
+- Source notes are strictly read-only inputs; the plugin never writes to vault notes or non-plugin vault folders.
+- Local index writes are restricted exclusively to `<configDir>/plugins/baukasten-press/publication-index.json` and `.bak`.
+- Unpublished `[[wikilinks]]` block preparation until the user explicitly chooses to redact or render plain text per reference.
+- Pre-submit drift (`C-03`) aborts before any WAL or GitHub write, and single-use `ConfirmationSessionRegistry` pins guard every remote write.
+- Previewing derived Markdown or opening a pull request/commit confirms GitHub state only; deployment truth notices explicitly clarify that live website hosting is not verified.
 - This project must not modify `Baukasten_Nexus`, its `.obsidian` configuration, `98 Publish`, or user notes during development.
 
-## Planned workflow boundaries
+## Source layout
 
-The UI and orchestration will be added incrementally under these boundaries:
-
-1. Add the active note to the publication queue.
-2. Process queued notes into public copies and run an initial check.
-3. Attempt at most two repairs, then at most one full regeneration.
-4. Route remaining failures to manual intervention.
-5. Review the read-only source beside an editable public copy with traceable differences.
-6. Confirm publication and retain a published record.
-7. Configure publication rules and Baukasten Press-specific agent profiles.
-
-Source layout:
-
-- `src/main.ts`: Obsidian lifecycle entry point and future feature registration.
-- `src/domain/publication.ts`: workflow vocabulary and safety-relevant data shapes.
-- `src/application/publication-queue.ts`: schema-v1 queue validation and idempotent enqueue behavior.
-- `docs/design/UI_DESIGN.md`: canonical UI, theme, accessibility, and workflow-state contract.
-- `.agents/skills/baukasten-press-ui/SKILL.md`: repeatable workflow for implementing and reviewing plugin UI.
-- `styles.css`: Obsidian-native, `.baukasten-press`-scoped design tokens and baseline component styles.
-- Future `src/ui/`: Obsidian views, commands, and settings UI.
-- Future additions under `src/application/`: later workflow coordination beyond the pending queue.
-- Future `src/adapters/`: storage, model-provider, and publishing integrations selected later.
+- `src/main.ts`: Obsidian plugin entrypoint registering commands, settings tab, workspace view, active-note sync, and note-rename index rekeying (zero historical imports).
+- `src/domain/`: pure value brands, `computeLineDiff`, Astro path derivation (`astro-paths.ts`), and strict PNG/JPEG binary parsers (`png-chunks.ts`).
+- `src/contracts/`: `v422-security.ts`, `site-profile.ts`, `publication-index.ts`, and `git-provider.ts`.
+- `src/application/`: `ports.ts`, `content-pipeline.ts`, `media-pipeline.ts`, `site-profile-service.ts`, `publication-index-service.ts`, and `publish-workflow.ts`.
+- `src/adapters/`: `github/github-provider.ts` and `obsidian/*` (`vault-intake-adapter.ts`, `plugin-data-store.ts`, `config-dir-index-store.ts`, `obsidian-http-transport.ts`, `obsidian-canvas-rotator.ts`, `obsidian-yaml-codec.ts`).
+- `src/ui/`: `workspace-view.ts`, `settings-tab.ts`, and `modals.ts`.
+- `styles.css`: `.baukasten-press`-scoped Obsidian semantic styles and responsive rules.
+- `docs/design/UI_DESIGN.md`, `docs/TEST_STRATEGY.md`, `docs/FOUNDATION_ARCHITECTURE.md`: canonical UI, test, and architecture specifications.
 - Agent & Skill governance: `docs/ADAPTIVE_AGENT_GOVERNANCE.md` (BP-GOV-03), `docs/AGENT_ROUTING.md`, and `npm run validate:skills`.
 
 ## UI baseline
@@ -102,18 +69,12 @@ On the scaffold machine, the system npm cache was not writable, so the initial i
 
 For a later manual test, copy `manifest.json`, the generated `main.js`, and `styles.css` into a test vault at `.obsidian/plugins/baukasten-press/`. Do not use the production `Baukasten_Nexus` vault as the development vault.
 
-## Environment and unresolved interfaces
+## Deferred interfaces (post-M1)
 
-The following choices are intentionally deferred until their contracts are agreed:
+The following capabilities remain intentionally out of M1-Slice-1 scope until their interfaces are approved:
 
-- the publication-scope layout and persistence format beyond the plugin-owned pending queue;
-- how source snapshots and editable public-copy revisions are stored for traceable diffs;
-- the website publishing target and its confirmation/rollback contract;
-- credential storage and transport for OpenAI, Anthropic, DeepSeek, and compatible endpoints;
-- the provider-neutral local agent execution adapter contract (OpenCode active harness integration was retired under BP-GOV-03);
-- model-profile schema, task prompts, cancellation, retry, and audit records;
-- whether future local execution requires marking the plugin desktop-only;
-- the minimum supported Obsidian version for the first release.
+- live Astro build/deploy verification and website rollback hooks beyond GitHub branch commits and pull requests;
+- editable intermediate public-copy revision storage beyond the M1 derived-Markdown preview;
+- credential storage and transport for OpenAI, Anthropic, DeepSeek, and compatible model endpoints;
+- a provider-neutral local agent execution adapter contract (OpenCode active harness integration was retired under BP-GOV-03), model-profile schema, and repair/regeneration runtime wiring;
 - release author attribution and repository license.
-
-Until those decisions are made, the project contains no real provider or publishing implementation.

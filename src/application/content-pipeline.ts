@@ -707,6 +707,117 @@ export class ContentPipeline {
 		};
 	}
 
+	public resolveTargetNotePath(
+		snapshot: PublishSnapshot,
+		profile: AstroSiteProfileV1,
+		existingRecord: PublicationIndexRecordV1 | null,
+	): { readonly ok: true; readonly slug: string; readonly targetPath: PosixRelativePath } | { readonly ok: false } {
+		const normalizedSource = normalizeLfText(snapshot.rawMarkdown);
+		const parsedRoot = markdownParser.parse(normalizedSource);
+		const stripped = stripObsidianComments(parsedRoot);
+		const frontmatterRes = this.extractMappedFrontmatter(stripped.root, profile);
+		if (!frontmatterRes.ok) {
+			return { ok: false };
+		}
+		const derived = deriveTargetNoteSlugAndPath(
+			snapshot.sourcePath,
+			frontmatterRes.mappedFrontmatter,
+			profile,
+			existingRecord,
+		);
+		return {
+			ok: true,
+			slug: derived.slug,
+			targetPath: derived.targetPath,
+		};
+	}
+
+	private extractMappedFrontmatter(
+		workingTree: Root,
+		profile: AstroSiteProfileV1,
+	):
+		| {
+			readonly ok: true;
+			readonly topYaml: Yaml | null;
+			readonly mappedFrontmatter: Record<string, unknown>;
+			readonly imageKeyAliases: ReadonlySet<string>;
+		}
+		| {
+			readonly ok: false;
+			readonly diagnostic: ContentDiagnostic;
+		} {
+		const firstWorkingNode = workingTree.children[0];
+		const topYaml = firstWorkingNode?.type === 'yaml' ? firstWorkingNode : null;
+		const rawFrontmatter: Record<string, unknown> = {};
+
+		if (topYaml && topYaml.value.trim().length > 0) {
+			let parsedYaml: unknown;
+			try {
+				parsedYaml = this.yaml.parse(topYaml.value);
+			} catch (error: unknown) {
+				return {
+					ok: false,
+					diagnostic: {
+						code: 'MALFORMED_YAML',
+						severity: 'blocking',
+						message: `Malformed YAML frontmatter: ${sanitizeErrorSummary(error)}`,
+						...(topYaml.position?.start.line !== undefined ? { line: topYaml.position.start.line } : {}),
+					},
+				};
+			}
+
+			if (parsedYaml !== undefined) {
+				if (hasUnsafeKeysDeep(parsedYaml, { allowValidDate: true }) || !isPlainRecord(parsedYaml)) {
+					return {
+						ok: false,
+						diagnostic: {
+							code: 'MALFORMED_YAML',
+							severity: 'blocking',
+							message: 'YAML frontmatter root must be a safe key-value mapping.',
+							...(topYaml.position?.start.line !== undefined ? { line: topYaml.position.start.line } : {}),
+						},
+					};
+				}
+
+				for (const [key, value] of Object.entries(parsedYaml)) {
+					rawFrontmatter[key] = value;
+				}
+			}
+		}
+
+		const mappedFrontmatter: Record<string, unknown> = {};
+		const imageKeySet = new Set(profile.frontmatterImageKeys);
+		const imageKeyAliases = new Set<string>(profile.frontmatterImageKeys);
+
+		for (const [sourceKey, value] of Object.entries(rawFrontmatter)) {
+			const hasCustomMapping = Object.prototype.hasOwnProperty.call(profile.frontmatterFieldMap, sourceKey);
+			const targetKey = hasCustomMapping ? (profile.frontmatterFieldMap[sourceKey] ?? sourceKey) : sourceKey;
+
+			if (targetKey === '__proto__' || targetKey === 'constructor' || targetKey === 'prototype') {
+				return {
+					ok: false,
+					diagnostic: {
+						code: 'UNSAFE_FRONTMATTER_KEYS',
+						severity: 'blocking',
+						message: `Frontmatter field mapping target "${targetKey}" is unsafe.`,
+					},
+				};
+			}
+
+			if (imageKeySet.has(sourceKey) || imageKeySet.has(targetKey)) {
+				imageKeyAliases.add(targetKey);
+			}
+			mappedFrontmatter[targetKey] = value;
+		}
+
+		return {
+			ok: true,
+			topYaml,
+			mappedFrontmatter,
+			imageKeyAliases,
+		};
+	}
+
 	public async process(
 		snapshot: PublishSnapshot,
 		profile: AstroSiteProfileV1,
@@ -727,63 +838,12 @@ export class ContentPipeline {
 		}
 
 		const workingTree = stripped.root;
-		const firstWorkingNode = workingTree.children[0];
-		const topYaml = firstWorkingNode?.type === 'yaml' ? firstWorkingNode : null;
-		const rawFrontmatter: Record<string, unknown> = {};
-
-		if (topYaml && topYaml.value.trim().length > 0) {
-			let parsedYaml: unknown;
-			try {
-				parsedYaml = this.yaml.parse(topYaml.value);
-			} catch (error: unknown) {
-				diagnostics.push({
-					code: 'MALFORMED_YAML',
-					severity: 'blocking',
-					message: `Malformed YAML frontmatter: ${sanitizeErrorSummary(error)}`,
-					...(topYaml.position?.start.line !== undefined ? { line: topYaml.position.start.line } : {}),
-				});
-				return this.buildFailedResult(snapshot, profile, options.existingRecord, stripped.strippedCount, diagnostics);
-			}
-
-			if (parsedYaml !== undefined) {
-				if (hasUnsafeKeysDeep(parsedYaml, { allowValidDate: true }) || !isPlainRecord(parsedYaml)) {
-					diagnostics.push({
-						code: 'MALFORMED_YAML',
-						severity: 'blocking',
-						message: 'YAML frontmatter root must be a safe key-value mapping.',
-						...(topYaml.position?.start.line !== undefined ? { line: topYaml.position.start.line } : {}),
-					});
-					return this.buildFailedResult(snapshot, profile, options.existingRecord, stripped.strippedCount, diagnostics);
-				}
-
-				for (const [key, value] of Object.entries(parsedYaml)) {
-					rawFrontmatter[key] = value;
-				}
-			}
+		const frontmatterRes = this.extractMappedFrontmatter(workingTree, profile);
+		if (!frontmatterRes.ok) {
+			diagnostics.push(frontmatterRes.diagnostic);
+			return this.buildFailedResult(snapshot, profile, options.existingRecord, stripped.strippedCount, diagnostics);
 		}
-
-		const mappedFrontmatter: Record<string, unknown> = {};
-		const imageKeySet = new Set(profile.frontmatterImageKeys);
-		const imageKeyAliases = new Set<string>(profile.frontmatterImageKeys);
-
-		for (const [sourceKey, value] of Object.entries(rawFrontmatter)) {
-			const hasCustomMapping = Object.prototype.hasOwnProperty.call(profile.frontmatterFieldMap, sourceKey);
-			const targetKey = hasCustomMapping ? (profile.frontmatterFieldMap[sourceKey] ?? sourceKey) : sourceKey;
-
-			if (targetKey === '__proto__' || targetKey === 'constructor' || targetKey === 'prototype') {
-				diagnostics.push({
-					code: 'UNSAFE_FRONTMATTER_KEYS',
-					severity: 'blocking',
-					message: `Frontmatter field mapping target "${targetKey}" is unsafe.`,
-				});
-				return this.buildFailedResult(snapshot, profile, options.existingRecord, stripped.strippedCount, diagnostics);
-			}
-
-			if (imageKeySet.has(sourceKey) || imageKeySet.has(targetKey)) {
-				imageKeyAliases.add(targetKey);
-			}
-			mappedFrontmatter[targetKey] = value;
-		}
+		const { topYaml, mappedFrontmatter, imageKeyAliases } = frontmatterRes;
 
 		const derivedPathResult = deriveTargetNoteSlugAndPath(
 			snapshot.sourcePath,

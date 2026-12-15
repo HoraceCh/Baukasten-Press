@@ -237,3 +237,62 @@ export type RepositoryAccessCheckResult =
 		readonly summary: string;
 		readonly forbiddenScopes?: readonly string[];
 	};
+
+export interface RemoteTreeAssetCollision {
+	readonly sourceVaultPath: PosixRelativePath;
+	readonly targetRepoPath: PosixRelativePath;
+	readonly expectedBlobSha: GitBlobSha1;
+	readonly remoteBlobSha: GitBlobSha1;
+}
+
+export interface RemoteTreeMatchResult {
+	readonly isNoOp: boolean;
+	readonly noteMatches: boolean;
+	readonly assetCollisions: readonly RemoteTreeAssetCollision[];
+	readonly missingOrChangedAssetPaths: readonly PosixRelativePath[];
+}
+
+export function evaluateRemoteTreeMatch(
+	syncStatus: RemoteSyncStatus,
+	markdownBlobSha1: GitBlobSha1,
+	assets: readonly GitPublishAssetEntry[],
+): RemoteTreeMatchResult {
+	if (syncStatus.kind !== 'ready-direct' && syncStatus.kind !== 'ready-pr') {
+		return {
+			isNoOp: false,
+			noteMatches: false,
+			assetCollisions: [],
+			missingOrChangedAssetPaths: assets.map((asset) => asset.targetRepoPath),
+		};
+	}
+
+	const noteMatches = syncStatus.remoteBlobSha === markdownBlobSha1;
+	const remoteTree = syncStatus.remoteTreeBlobs ?? {};
+	const assetCollisions: RemoteTreeAssetCollision[] = [];
+	const missingOrChangedAssetPaths: PosixRelativePath[] = [];
+
+	for (const asset of assets) {
+		const remoteSha = Object.prototype.hasOwnProperty.call(remoteTree, asset.targetRepoPath)
+			? remoteTree[asset.targetRepoPath]
+			: undefined;
+		if (remoteSha === undefined) {
+			missingOrChangedAssetPaths.push(asset.targetRepoPath);
+			continue;
+		}
+		if (remoteSha !== asset.gitBlobSha1) {
+			assetCollisions.push({
+				sourceVaultPath: asset.sourceVaultPath,
+				targetRepoPath: asset.targetRepoPath,
+				expectedBlobSha: asset.gitBlobSha1,
+				remoteBlobSha: remoteSha,
+			});
+		}
+	}
+
+	return {
+		isNoOp: noteMatches && assetCollisions.length === 0 && missingOrChangedAssetPaths.length === 0,
+		noteMatches,
+		assetCollisions,
+		missingOrChangedAssetPaths,
+	};
+}

@@ -1,3 +1,4 @@
+import { deriveBranchSlug } from '../../domain/astro-paths';
 import {
 	asGitBlobSha1,
 	asGitCommitSha1,
@@ -24,17 +25,25 @@ import {
 	validateGitHubPatInput,
 	type PublishConfirmationArtifactPin,
 } from '../../contracts/v422-security';
-import type {
-	CommitVerificationResult,
-	GitHubPublishPayload,
-	GitPublishAssetEntry,
-	GitProviderErrorCode,
-	ManualReconcileOutcome,
-	PublishExecutionResult,
-	RecoveredBaselineCleanup,
-	RemoteSyncStatus,
-	RepositoryAccessCheckResult,
+import {
+	evaluateRemoteTreeMatch,
+	type CommitVerificationResult,
+	type GitHubPublishPayload,
+	type GitProviderErrorCode,
+	type ManualReconcileOutcome,
+	type PublishExecutionResult,
+	type RecoveredBaselineCleanup,
+	type RemoteSyncStatus,
+	type RemoteTreeAssetCollision,
+	type RemoteTreeMatchResult,
+	type RepositoryAccessCheckResult,
 } from '../../contracts/git-provider';
+
+export {
+	evaluateRemoteTreeMatch,
+	type RemoteTreeAssetCollision,
+	type RemoteTreeMatchResult,
+};
 import type { PublicationIndexRecordV1 } from '../../contracts/publication-index';
 import { parseAstroSiteProfileV1, type AstroSiteProfileV1 } from '../../contracts/site-profile';
 import type {
@@ -76,65 +85,6 @@ export class GitHubProviderError extends Error {
 			this.forbiddenScopes = options.forbiddenScopes;
 		}
 	}
-}
-
-export interface RemoteTreeAssetCollision {
-	readonly sourceVaultPath: PosixRelativePath;
-	readonly targetRepoPath: PosixRelativePath;
-	readonly expectedBlobSha: GitBlobSha1;
-	readonly remoteBlobSha: GitBlobSha1;
-}
-
-export interface RemoteTreeMatchResult {
-	readonly isNoOp: boolean;
-	readonly noteMatches: boolean;
-	readonly assetCollisions: readonly RemoteTreeAssetCollision[];
-	readonly missingOrChangedAssetPaths: readonly PosixRelativePath[];
-}
-
-export function evaluateRemoteTreeMatch(
-	syncStatus: RemoteSyncStatus,
-	markdownBlobSha1: GitBlobSha1,
-	assets: readonly GitPublishAssetEntry[],
-): RemoteTreeMatchResult {
-	if (syncStatus.kind !== 'ready-direct' && syncStatus.kind !== 'ready-pr') {
-		return {
-			isNoOp: false,
-			noteMatches: false,
-			assetCollisions: [],
-			missingOrChangedAssetPaths: assets.map((asset) => asset.targetRepoPath),
-		};
-	}
-
-	const noteMatches = syncStatus.remoteBlobSha === markdownBlobSha1;
-	const remoteTree = syncStatus.remoteTreeBlobs ?? {};
-	const assetCollisions: RemoteTreeAssetCollision[] = [];
-	const missingOrChangedAssetPaths: PosixRelativePath[] = [];
-
-	for (const asset of assets) {
-		const remoteSha = Object.prototype.hasOwnProperty.call(remoteTree, asset.targetRepoPath)
-			? remoteTree[asset.targetRepoPath]
-			: undefined;
-		if (remoteSha === undefined) {
-			missingOrChangedAssetPaths.push(asset.targetRepoPath);
-			continue;
-		}
-		if (remoteSha !== asset.gitBlobSha1) {
-			assetCollisions.push({
-				sourceVaultPath: asset.sourceVaultPath,
-				targetRepoPath: asset.targetRepoPath,
-				expectedBlobSha: asset.gitBlobSha1,
-				remoteBlobSha: remoteSha,
-			});
-		}
-	}
-
-	return {
-		isNoOp: noteMatches && assetCollisions.length === 0 && missingOrChangedAssetPaths.length === 0,
-		noteMatches,
-		assetCollisions,
-		missingOrChangedAssetPaths,
-	};
 }
 
 interface ParsedRepoSlug {
@@ -222,21 +172,6 @@ function mapHttpErrorCode(status: number, headers: Readonly<Record<string, strin
 		return 'validation-error';
 	}
 	return 'api-error';
-}
-
-function deriveBranchSlug(remotePath: PosixRelativePath): string {
-	const segments = remotePath.split('/');
-	const last = segments[segments.length - 1] ?? 'note';
-	const stem = last.toLowerCase().endsWith('.md') ? last.slice(0, -3) : last;
-	const normalized = stem
-		.normalize('NFKD')
-		.replace(/[\u0300-\u036f]/g, '')
-		.toLowerCase()
-		.replace(/[^a-z0-9-]+/g, '-')
-		.replace(/-+/g, '-')
-		.replace(/^-|-$/g, '');
-	const candidate = normalized.length > 0 ? normalized.slice(0, 64) : 'note';
-	return candidate.replace(/-+$/g, '') || 'note';
 }
 
 function formatCommitMessageWithIntent(commitMessage: string, intentId: string): string {

@@ -265,3 +265,22 @@ export function deriveTargetNoteSlugAndPath(
 		diagnostic: null,
 	};
 }
+
+export function deriveBranchSlug(remotePath: PosixRelativePath): string {
+	const segments = remotePath.split('/');
+	const last = segments[segments.length - 1] ?? 'note';
+	const stem = last.toLowerCase().endsWith('.md') ? last.slice(0, -3) : last;
+	const normalized = stem
+		.normalize('NFKD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.toLowerCase()
+		.replace(/[^a-z0-9-]+/g, '-')
+		.replace(/-+/g, '-')
+		.replace(/^-|-$/g, '');
+	const candidate = normalized.length > 0 ? normalized.slice(0, 64) : 'note';
+	return candidate.replace(/-+$/g, '') || 'note';
+}
+
+export function deriveDefaultPrBranch(remotePath: PosixRelativePath): string {
+	return `baukasten/${deriveBranchSlug(remotePath)}`;
+}

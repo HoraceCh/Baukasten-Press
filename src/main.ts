@@ -1,69 +1,241 @@
-import { MarkdownView, Notice, Plugin, TFile } from 'obsidian';
+import { Notice, Plugin, TFile, normalizePath, type WorkspaceLeaf } from 'obsidian';
 
+import { GitHubProvider } from './adapters/github/github-provider';
 import {
-	PublicationQueue,
-	hashSourceContent,
-	migrateLegacyPublicationQueue,
-	type SourceCapture,
-} from './application/publication-queue';
+	ObsidianConfigDirIndexStore,
+	createObsidianSleep,
+} from './adapters/obsidian/config-dir-index-store';
+import { createObsidianCanvasImageRotator } from './adapters/obsidian/obsidian-canvas-rotator';
+import { ObsidianHttpTransport } from './adapters/obsidian/obsidian-http-transport';
+import { ObsidianYamlCodec } from './adapters/obsidian/obsidian-yaml-codec';
+import {
+	ObsidianSecretCredentialStore,
+	ObsidianSiteProfileStore,
+} from './adapters/obsidian/plugin-data-store';
+import { ObsidianVaultSourceAdapter } from './adapters/obsidian/vault-intake-adapter';
+import { ContentPipeline } from './application/content-pipeline';
+import { MediaPipeline } from './application/media-pipeline';
+import type { ClockPort } from './application/ports';
+import { PublicationIndexService } from './application/publication-index-service';
+import { PublishWorkflowCoordinator } from './application/publish-workflow';
+import { SiteProfileService } from './application/site-profile-service';
+import { ConfirmationSessionRegistry, safeVaultContentPath } from './contracts/v422-security';
+import {
+	asIsoUtcTimestamp,
+	asPosixRelativePath,
+	isPosixRelativePath,
+	type PosixRelativePath,
+} from './domain/v422-types';
+import { BaukastenPressSettingTab } from './ui/settings-tab';
+import {
+	PUBLISHING_WORKSPACE_VIEW_TYPE,
+	PublishingWorkspaceView,
+} from './ui/workspace-view';
+
+interface ObsidianSettingManagerLike {
+	readonly open: () => void;
+	readonly openTabById: (id: string) => void;
+}
+
+interface AppWithSettingManager {
+	readonly setting: ObsidianSettingManagerLike;
+}
+
+function hasSettingManager(value: unknown): value is AppWithSettingManager {
+	if (typeof value !== 'object' || value === null || !('setting' in value)) {
+		return false;
+	}
+	const settingValue = value.setting;
+	if (typeof settingValue !== 'object' || settingValue === null) {
+		return false;
+	}
+	return (
+		'open' in settingValue
+		&& typeof settingValue.open === 'function'
+		&& 'openTabById' in settingValue
+		&& typeof settingValue.openTabById === 'function'
+	);
+}
 
 export default class BaukastenPressPlugin extends Plugin {
-	private queue: PublicationQueue | null = null;
+	public async onload(): Promise<void> {
+		const clock: ClockPort = {
+			nowIso: () => asIsoUtcTimestamp(new Date().toISOString()),
+			nowMs: () => Date.now(),
+		};
 
-	async onload(): Promise<void> {
-		try {
-			const rawData: unknown = await this.loadData();
-			const data = await migrateLegacyPublicationQueue(rawData, (sourcePath) => this.captureSource(sourcePath));
-			this.queue = new PublicationQueue(data, { save: (next) => this.saveData(next) });
-			if (hasSchemaVersion(rawData, 1)) await this.saveData(data);
-		} catch (error) {
-			console.error('Baukasten Press could not load its publication queue.', error);
-			new Notice(
-				'无法加载待处理队列。未更改任何数据，请重新加载插件后重试。',
-			);
-			return;
-		}
+		const vault = new ObsidianVaultSourceAdapter(this.app);
+		const yamlCodec = new ObsidianYamlCodec();
+		const imageRotator = createObsidianCanvasImageRotator();
+		const httpTransport = new ObsidianHttpTransport();
+		const siteProfileStore = new ObsidianSiteProfileStore(this);
+		const secretStore = new ObsidianSecretCredentialStore(this.app);
+		const siteProfileService = new SiteProfileService(siteProfileStore, secretStore);
+		const indexStore = new ObsidianConfigDirIndexStore(this.app);
+		const indexService = new PublicationIndexService(indexStore, {
+			sleep: createObsidianSleep(),
+			clock,
+		});
+		const contentPipeline = new ContentPipeline(vault, yamlCodec, clock);
+		const mediaPipeline = new MediaPipeline(imageRotator);
+		const confirmationRegistry = new ConfirmationSessionRegistry(() => clock.nowIso());
+		const gitProvider = new GitHubProvider(httpTransport, clock, confirmationRegistry);
+
+		const coordinator = new PublishWorkflowCoordinator({
+			vault,
+			siteProfileService,
+			indexService,
+			contentPipeline,
+			mediaPipeline,
+			gitProvider,
+			secretStore,
+			confirmationRegistry,
+			clock,
+		});
+
+		this.registerView(
+			PUBLISHING_WORKSPACE_VIEW_TYPE,
+			(leaf: WorkspaceLeaf) => new PublishingWorkspaceView(
+				leaf,
+				coordinator,
+				() => {
+					this.openPluginSettings();
+				},
+			),
+		);
+
+		this.addSettingTab(
+			new BaukastenPressSettingTab(this.app, this, {
+				siteProfileService,
+				secretStore,
+				gitProvider,
+				onSettingsChanged: () => {
+					void this.syncActiveMarkdownNote(coordinator, true);
+				},
+			}),
+		);
+
+		this.addRibbonIcon('send', 'Open publishing workspace', () => {
+			void this.activateWorkspaceView();
+		});
 
 		this.addCommand({
-			id: 'add-current-note-to-queue',
-			name: '加入待处理队列',
-			checkCallback: (checking) => {
-				const activeFile = this.app.workspace.getActiveViewOfType(MarkdownView)?.file;
+			id: 'open-publishing-workspace',
+			name: 'Open publishing workspace',
+			callback: () => {
+				void this.activateWorkspaceView();
+			},
+		});
 
-				if (!activeFile) {
+		this.addCommand({
+			id: 'prepare-current-note-for-publication',
+			name: 'Prepare current note for publication',
+			checkCallback: (checking: boolean): boolean => {
+				const activePath = this.resolveActiveMarkdownNotePath();
+				if (activePath === null || !safeVaultContentPath(activePath, vault.getConfigDir())) {
 					return false;
 				}
-
 				if (!checking) {
-					void this.enqueueCurrentNote(activeFile);
+					void this.activateWorkspaceView().then(() => coordinator.prepareCurrentNote(activePath));
 				}
-
 				return true;
 			},
 		});
+
+		this.addCommand({
+			id: 'open-publishing-settings',
+			name: 'Open publishing settings',
+			callback: () => {
+				this.openPluginSettings();
+			},
+		});
+
+		this.registerEvent(
+			this.app.workspace.on('active-leaf-change', (leaf) => {
+				if (leaf?.view instanceof PublishingWorkspaceView) {
+					return;
+				}
+				const activePath = this.resolveActiveMarkdownNotePath();
+				const currentState = coordinator.getState();
+				if (activePath !== null && activePath === currentState.context.activeSourcePath && currentState.kind !== 'empty') {
+					return;
+				}
+				void this.syncActiveMarkdownNote(coordinator, false);
+			}),
+		);
+
+		this.registerEvent(
+			this.app.vault.on('rename', (file, oldPath) => {
+				if (!(file instanceof TFile) || file.extension.toLowerCase() !== 'md') {
+					return;
+				}
+				const configDir = vault.getConfigDir();
+				const normalizedOld = normalizePath(oldPath);
+				const normalizedNew = normalizePath(file.path);
+				if (!isPosixRelativePath(normalizedOld) || !isPosixRelativePath(normalizedNew)) {
+					return;
+				}
+				const oldRel = asPosixRelativePath(normalizedOld);
+				const newRel = asPosixRelativePath(normalizedNew);
+				if (!safeVaultContentPath(newRel, configDir)) {
+					return;
+				}
+				void indexService.rekeyOnRename(oldRel, newRel).then(
+					(moved) => {
+						if (moved) {
+							void this.syncActiveMarkdownNote(coordinator, true);
+						}
+					},
+					(error: unknown) => {
+						console.warn('Failed to update publication index on note rename.', error);
+					},
+				);
+			}),
+		);
+
+		this.app.workspace.onLayoutReady(() => {
+			void this.syncActiveMarkdownNote(coordinator, true);
+		});
 	}
 
-	private async enqueueCurrentNote(file: TFile): Promise<void> {
-		if (!this.queue) return;
-		try {
-			const source = await this.captureSource(file.path);
-			const result = await this.queue.enqueue({ ...source, itemId: crypto.randomUUID(), sourceNoteRefId: crypto.randomUUID(), correlationId: crypto.randomUUID() });
-			new Notice(result === 'added' ? `已加入待处理队列：${file.path}` : `该修订已在队列中：${file.path}`);
-		} catch (error: unknown) {
-			console.error('Baukasten Press could not add a note to its queue.', error);
-			new Notice(`未能加入待处理队列：${file.path}。队列未更改，请重试。`);
+	private resolveActiveMarkdownNotePath(): PosixRelativePath | null {
+		const activeFile = this.app.workspace.getActiveFile();
+		if (!(activeFile instanceof TFile) || activeFile.extension.toLowerCase() !== 'md') {
+			return null;
 		}
+		const normalized = normalizePath(activeFile.path);
+		if (!isPosixRelativePath(normalized)) {
+			return null;
+		}
+		return asPosixRelativePath(normalized);
 	}
 
-	private async captureSource(sourcePath: string): Promise<SourceCapture> {
-		const file = this.app.vault.getAbstractFileByPath(sourcePath);
-		if (!(file instanceof TFile)) throw new Error('source note is unavailable');
-		const content = await this.app.vault.read(file);
-		const contentHash = await hashSourceContent(content);
-		return { sourcePath, content, contentHash, capturedAt: new Date().toISOString() };
+	private async syncActiveMarkdownNote(
+		coordinator: PublishWorkflowCoordinator,
+		forceRefresh = false,
+	): Promise<void> {
+		const activePath = this.resolveActiveMarkdownNotePath();
+		await coordinator.selectNote(activePath, { forceRefresh });
 	}
-}
 
-function hasSchemaVersion(value: unknown, version: number): value is { readonly schemaVersion: number } {
-	return typeof value === 'object' && value !== null && !Array.isArray(value) && 'schemaVersion' in value && value.schemaVersion === version;
+	private async activateWorkspaceView(): Promise<void> {
+		const { workspace } = this.app;
+		const existing = workspace.getLeavesOfType(PUBLISHING_WORKSPACE_VIEW_TYPE);
+		const targetLeaf = existing[0] ?? workspace.getRightLeaf(false) ?? workspace.getLeaf(true);
+		await targetLeaf.setViewState({
+			type: PUBLISHING_WORKSPACE_VIEW_TYPE,
+			active: true,
+		});
+		await workspace.revealLeaf(targetLeaf);
+	}
+
+	private openPluginSettings(): void {
+		const rawApp: unknown = this.app;
+		if (hasSettingManager(rawApp)) {
+			rawApp.setting.open();
+			rawApp.setting.openTabById(this.manifest.id);
+			return;
+		}
+		new Notice('Open Obsidian settings to configure the publishing plugin.');
+	}
 }

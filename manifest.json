@@ -2,8 +2,8 @@
 	"id": "baukasten-press",
 	"name": "Baukasten Press",
 	"version": "0.1.0",
-	"minAppVersion": "0.15.0",
-	"description": "Creates controlled public copies from a Baukasten_Nexus vault.",
+	"minAppVersion": "1.11.5",
+	"description": "Creates controlled public copies from vault notes and publishes them to GitHub Astro repositories.",
 	"author": "Baukasten Press contributors",
-	"isDesktopOnly": false
+	"isDesktopOnly": true
 }
