@@ -35,6 +35,7 @@ export interface PendingPublishIntentV1 {
 	readonly snapshotHash: ContentSha256;
 	readonly prBranch: string | null;
 	readonly startedAt: IsoUtcTimestamp;
+	readonly baseCommitSha?: GitCommitSha1 | null;
 }
 
 export interface PublicationIndexRecordV1 {
@@ -100,6 +101,11 @@ const PENDING_PUBLISH_KEYS: readonly string[] = [
 	'startedAt',
 ];
 
+const PENDING_PUBLISH_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+	...PENDING_PUBLISH_KEYS,
+	'baseCommitSha',
+]);
+
 function isNonEmptyOpaqueText(value: unknown): value is string {
 	return typeof value === 'string' && value.length > 0 && value.trim() === value && !hasControlCharacter(value);
 }
@@ -120,11 +126,7 @@ function parsePendingPublishIntentV1(raw: unknown): { readonly ok: true; readonl
 	if (!isPlainRecord(raw)) {
 		return { ok: false, error: 'pendingPublish must be a plain object.' };
 	}
-	const actualKeys = Object.keys(raw);
-	if (
-		actualKeys.length !== PENDING_PUBLISH_KEYS.length
-		|| !PENDING_PUBLISH_KEYS.every((key) => Object.prototype.hasOwnProperty.call(raw, key))
-	) {
+	if (!hasAllRequiredAndOnlyAllowedKeys(raw, PENDING_PUBLISH_KEYS, PENDING_PUBLISH_ALLOWED_KEYS)) {
 		return { ok: false, error: 'pendingPublish has missing or unexpected fields.' };
 	}
 	if (!isNonEmptyOpaqueText(raw.intentId)) {
@@ -155,6 +157,20 @@ function parsePendingPublishIntentV1(raw: unknown): { readonly ok: true; readonl
 		return { ok: false, error: 'pendingPublish.startedAt must be a strict UTC ISO timestamp.' };
 	}
 
+	let hasBaseCommitSha = false;
+	let baseCommitSha: GitCommitSha1 | null = null;
+	if (Object.prototype.hasOwnProperty.call(raw, 'baseCommitSha') && raw.baseCommitSha !== undefined) {
+		if (raw.baseCommitSha === null) {
+			hasBaseCommitSha = true;
+			baseCommitSha = null;
+		} else if (isGitCommitSha1(raw.baseCommitSha)) {
+			hasBaseCommitSha = true;
+			baseCommitSha = asGitCommitSha1(raw.baseCommitSha);
+		} else {
+			return { ok: false, error: 'pendingPublish.baseCommitSha must be null or a 40-char lowercase hex SHA-1.' };
+		}
+	}
+
 	return {
 		ok: true,
 		value: {
@@ -167,6 +183,7 @@ function parsePendingPublishIntentV1(raw: unknown): { readonly ok: true; readonl
 			snapshotHash: asContentSha256(raw.snapshotHash),
 			prBranch: raw.prBranch,
 			startedAt: asIsoUtcTimestamp(raw.startedAt),
+			...(hasBaseCommitSha ? { baseCommitSha } : {}),
 		},
 	};
 }

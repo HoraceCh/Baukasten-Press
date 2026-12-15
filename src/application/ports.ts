@@ -1,4 +1,5 @@
 import type {
+	CommitVerificationResult,
 	GitHubPublishPayload,
 	ManualReconcileOutcome,
 	PublishExecutionResult,
@@ -15,11 +16,12 @@ import type {
 	PluginDataLoadResult,
 	PluginSettingsEnvelopeV3,
 } from '../contracts/site-profile';
-import type { IsoUtcTimestamp, PosixRelativePath } from '../domain/v422-types';
+import type { GitBlobSha1, GitCommitSha1, IsoUtcTimestamp, PosixRelativePath } from '../domain/v422-types';
 
 export interface VaultSourcePort {
 	getConfigDir(): string;
 	findUnsavedViews(sourcePath: PosixRelativePath): Promise<readonly string[]> | readonly string[];
+	saveUnsavedViews?(sourcePath: PosixRelativePath): Promise<void>;
 	readNote(sourcePath: PosixRelativePath): Promise<string | null>;
 	readAssetBytes(vaultPath: PosixRelativePath): Promise<Uint8Array | null>;
 	exists(vaultPath: PosixRelativePath): Promise<boolean>;
@@ -51,6 +53,7 @@ export interface SecretCredentialPort {
 
 export interface LocalPublicationIndexPort {
 	load(): Promise<PublicationIndexFileV1>;
+	loadWithStatus(): Promise<{ readonly index: PublicationIndexFileV1; readonly recoveredFromBackup: boolean }>;
 	getRecord(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV1 | null>;
 	upsertRecord(record: PublicationIndexRecordV1): Promise<void>;
 	setPendingPublish(
@@ -60,6 +63,14 @@ export interface LocalPublicationIndexPort {
 		pending: PendingPublishIntentV1,
 	): Promise<PublicationIndexRecordV1>;
 	clearPendingPublish(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV1 | null>;
+	rekeyOnRename(oldPath: PosixRelativePath, newPath: PosixRelativePath): Promise<boolean>;
+	manualRelink(input: {
+		readonly localPath: PosixRelativePath;
+		readonly remotePath: PosixRelativePath;
+		readonly profile: AstroSiteProfileV1;
+		readonly recoveredMergedBlobSha?: GitBlobSha1 | null;
+	}): Promise<PublicationIndexRecordV1>;
+	buildPublishedSlugMap(profile: AstroSiteProfileV1): Promise<ReadonlyMap<string, string>>;
 }
 
 export interface HttpRequestOptions {
@@ -95,6 +106,12 @@ export interface GitProviderPort {
 		token: string,
 		record: PublicationIndexRecordV1,
 	): Promise<ManualReconcileOutcome>;
+	verifyCommitBySha(
+		profile: AstroSiteProfileV1,
+		token: string,
+		commitSha: GitCommitSha1,
+		remotePath: PosixRelativePath,
+	): Promise<CommitVerificationResult>;
 }
 
 export interface ClockPort {

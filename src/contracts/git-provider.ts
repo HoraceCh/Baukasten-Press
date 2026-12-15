@@ -56,24 +56,32 @@ export type RemoteSyncStatus =
 	| {
 		readonly kind: 'ready-direct';
 		readonly baseCommitSha: GitCommitSha1;
+		readonly baseTreeSha?: string;
 		readonly remoteBlobSha: GitBlobSha1 | null;
 		readonly remoteContent: string | null;
+		readonly targetAdvancementNotice?: boolean;
+		readonly remoteTreeBlobs?: Readonly<Record<string, GitBlobSha1>>;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
 	}
 	| {
 		readonly kind: 'ready-pr';
 		readonly baseCommitSha: GitCommitSha1;
+		readonly baseTreeSha?: string;
 		readonly remoteBlobSha: GitBlobSha1 | null;
 		readonly remoteContent: string | null;
+		readonly currentPrBlobSha?: GitBlobSha1 | null;
+		readonly targetAdvancementNotice?: boolean;
+		readonly remoteTreeBlobs?: Readonly<Record<string, GitBlobSha1>>;
 		readonly existingOpenPr: OpenPullRequestRef | null;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
 	}
 	| {
 		readonly kind: 'conflict';
 		readonly baseCommitSha: GitCommitSha1;
-		readonly remoteBlobSha: GitBlobSha1;
-		readonly remoteContent: string;
+		readonly remoteBlobSha: GitBlobSha1 | null;
+		readonly remoteContent: string | null;
 		readonly expectedBaselineBlobSha: GitBlobSha1 | null;
+		readonly conflictReason?: string;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
 	}
 	| {
@@ -94,6 +102,7 @@ export interface GitHubPublishPayload {
 	readonly markdownBlobSha1: GitBlobSha1;
 	readonly assets: readonly GitPublishAssetEntry[];
 	readonly baseCommitSha: GitCommitSha1 | null;
+	readonly baseTreeSha?: string | null;
 	readonly expectedRemoteBlobSha: GitBlobSha1 | null;
 	readonly forceOverwriteConflict: boolean;
 	readonly commitMessage: string;
@@ -102,6 +111,8 @@ export interface GitHubPublishPayload {
 	readonly existingPrBranch?: string | null;
 	readonly existingPrNumber?: number | null;
 	readonly intentId: string;
+	readonly snapshotHash: ContentSha256;
+	readonly confirmationSessionId: string;
 }
 
 export type GitProviderErrorCode =
@@ -183,9 +194,30 @@ export type ManualReconcileOutcome =
 		readonly updatedAt: IsoUtcTimestamp;
 	}
 	| {
+		readonly status: 'unresolved-reconciliation-required';
+		readonly reason: string;
+		readonly historyUrl: string;
+		readonly pagesFetched: number;
+		readonly commitsScanned: number;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
 		readonly status: 'failed';
 		readonly summary: string;
 		readonly retryable: boolean;
+	};
+
+export type CommitVerificationResult =
+	| {
+		readonly ok: true;
+		readonly commitSha: GitCommitSha1;
+		readonly blobSha: GitBlobSha1 | null;
+		readonly commitUrl: string | null;
+	}
+	| {
+		readonly ok: false;
+		readonly code: GitProviderErrorCode;
+		readonly summary: string;
 	};
 
 export type RepositoryAccessCheckResult =
