@@ -1,0 +1,209 @@
+import type {
+	ContentSha256,
+	GitBlobSha1,
+	GitCommitSha1,
+	IsoUtcTimestamp,
+	PosixRelativePath,
+} from '../domain/v422-types';
+import type {
+	PendingPublishIntentV1,
+	PublicationIndexRecordV1,
+} from './publication-index';
+import type { AstroSiteProfileV1 } from './site-profile';
+
+export type AssetTransformKind =
+	| 'exif-stripped'
+	| 'metadata-stripped'
+	| 'canvas-reencoded'
+	| 'passthrough';
+
+export interface GitPublishAssetEntry {
+	readonly sourceVaultPath: PosixRelativePath;
+	readonly targetRepoPath: PosixRelativePath;
+	readonly outputBytes: Uint8Array;
+	readonly outputSha256: ContentSha256;
+	readonly gitBlobSha1: GitBlobSha1;
+	readonly transformKind: AssetTransformKind;
+	readonly iccRetained: boolean;
+}
+
+export type ProcessedAssetOutput = GitPublishAssetEntry;
+
+export type RecoveredBaselineCleanup =
+	| {
+		readonly kind: 'pr-merged';
+		readonly prNumber: number;
+		readonly mergedCommitSha: GitCommitSha1;
+		readonly promotedMergedBlobSha: GitBlobSha1;
+		readonly updatedRecord: PublicationIndexRecordV1;
+	}
+	| {
+		readonly kind: 'pr-closed';
+		readonly prNumber: number;
+		readonly updatedRecord: PublicationIndexRecordV1;
+	};
+
+export interface OpenPullRequestRef {
+	readonly prNumber: number;
+	readonly prBranch: string;
+	readonly prHeadSha: GitCommitSha1;
+}
+
+export type RemoteSyncStatus =
+	| {
+		readonly kind: 'empty-repository';
+		readonly targetBranch: string;
+		readonly recoveredBaseline?: RecoveredBaselineCleanup;
+	}
+	| {
+		readonly kind: 'ready-direct';
+		readonly baseCommitSha: GitCommitSha1;
+		readonly remoteBlobSha: GitBlobSha1 | null;
+		readonly remoteContent: string | null;
+		readonly recoveredBaseline?: RecoveredBaselineCleanup;
+	}
+	| {
+		readonly kind: 'ready-pr';
+		readonly baseCommitSha: GitCommitSha1;
+		readonly remoteBlobSha: GitBlobSha1 | null;
+		readonly remoteContent: string | null;
+		readonly existingOpenPr: OpenPullRequestRef | null;
+		readonly recoveredBaseline?: RecoveredBaselineCleanup;
+	}
+	| {
+		readonly kind: 'conflict';
+		readonly baseCommitSha: GitCommitSha1;
+		readonly remoteBlobSha: GitBlobSha1;
+		readonly remoteContent: string;
+		readonly expectedBaselineBlobSha: GitBlobSha1 | null;
+		readonly recoveredBaseline?: RecoveredBaselineCleanup;
+	}
+	| {
+		readonly kind: 'reconciliation-required';
+		readonly pendingIntent: PendingPublishIntentV1;
+		readonly reason: string;
+		readonly remoteHeadCommitSha: GitCommitSha1 | null;
+		readonly remoteBlobSha: GitBlobSha1 | null;
+		readonly openPrNumber: number | null;
+	};
+
+export interface GitHubPublishPayload {
+	readonly profile: AstroSiteProfileV1;
+	readonly localVaultPath: PosixRelativePath;
+	readonly remotePath: PosixRelativePath;
+	readonly markdownContent: string;
+	readonly markdownSha256: ContentSha256;
+	readonly markdownBlobSha1: GitBlobSha1;
+	readonly assets: readonly GitPublishAssetEntry[];
+	readonly baseCommitSha: GitCommitSha1 | null;
+	readonly expectedRemoteBlobSha: GitBlobSha1 | null;
+	readonly forceOverwriteConflict: boolean;
+	readonly commitMessage: string;
+	readonly prTitle?: string;
+	readonly prBody?: string;
+	readonly existingPrBranch?: string | null;
+	readonly existingPrNumber?: number | null;
+	readonly intentId: string;
+}
+
+export type GitProviderErrorCode =
+	| 'invalid-token'
+	| 'forbidden-scope'
+	| 'unauthorized'
+	| 'forbidden'
+	| 'not-found'
+	| 'rate-limited'
+	| 'network-error'
+	| 'validation-error'
+	| 'api-error';
+
+export type PublishExecutionResult =
+	| {
+		readonly status: 'succeeded-direct';
+		readonly commitSha: GitCommitSha1;
+		readonly publishedBlobSha: GitBlobSha1;
+		readonly commitUrl: string | null;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'succeeded-pr';
+		readonly commitSha: GitCommitSha1;
+		readonly publishedBlobSha: GitBlobSha1;
+		readonly prNumber: number;
+		readonly prBranch: string;
+		readonly prHeadSha: GitCommitSha1;
+		readonly prUrl: string | null;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'reconciliation-required';
+		readonly reason: string;
+		readonly partialCommitSha: GitCommitSha1 | null;
+		readonly prNumber: number | null;
+		readonly prBranch: string | null;
+		readonly prHeadSha: GitCommitSha1 | null;
+	}
+	| {
+		readonly status: 'conflict';
+		readonly reason: string;
+		readonly remoteCommitSha: GitCommitSha1;
+		readonly remoteBlobSha: GitBlobSha1;
+	}
+	| {
+		readonly status: 'failed';
+		readonly code: GitProviderErrorCode;
+		readonly summary: string;
+		readonly retryable: boolean;
+		readonly httpStatus?: number;
+	};
+
+export type ManualReconcileOutcome =
+	| {
+		readonly status: 'committed-and-merged';
+		readonly commitSha: GitCommitSha1;
+		readonly blobSha: GitBlobSha1;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'pr-open';
+		readonly prNumber: number;
+		readonly prBranch: string;
+		readonly prHeadSha: GitCommitSha1;
+		readonly blobSha: GitBlobSha1;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'pr-merged';
+		readonly prNumber: number;
+		readonly commitSha: GitCommitSha1;
+		readonly blobSha: GitBlobSha1;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'not-found-cleared';
+		readonly reason: string;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'failed';
+		readonly summary: string;
+		readonly retryable: boolean;
+	};
+
+export type RepositoryAccessCheckResult =
+	| {
+		readonly ok: true;
+		readonly owner: string;
+		readonly repo: string;
+		readonly defaultBranch: string;
+		readonly targetBranchExists: boolean;
+		readonly canPush: boolean;
+		readonly oauthScopes: readonly string[];
+		readonly isFineGrainedToken: boolean;
+	}
+	| {
+		readonly ok: false;
+		readonly code: GitProviderErrorCode;
+		readonly summary: string;
+		readonly forbiddenScopes?: readonly string[];
+	};

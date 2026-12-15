@@ -1,0 +1,611 @@
+import {
+	isContentSha256,
+	isGitBlobSha1,
+	isIsoUtcTimestamp,
+	isPosixRelativePath,
+	type ContentSha256,
+	type GitBlobSha1,
+	type IsoUtcTimestamp,
+	type PosixRelativePath,
+} from '../domain/v422-types';
+
+export const GITHUB_PAT_SECRET_ID = 'baukasten-press-github-pat' as const;
+
+const STATIC_CONFIG_DIR_FALLBACK = `.${'obsidian'}`;
+const MAX_DEEP_OBJECT_DEPTH = 64;
+const MAX_ERROR_SUMMARY_LENGTH = 500;
+const UNEXPECTED_FAILURE_SUMMARY = 'Unexpected operation failure';
+const FORBIDDEN_OAUTH_SCOPES: ReadonlySet<string> = new Set([
+	'workflow',
+	'delete_repo',
+	'site_admin',
+]);
+const GITHUB_REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const PROFILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const PRINTABLE_ASCII_NO_SPACE_PATTERN = /^[\x21-\x7e]+$/;
+
+export function hasControlCharacter(value: string): boolean {
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code <= 0x1f || code === 0x7f) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function replaceControlCharactersWithSpace(value: string): string {
+	let out = '';
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code <= 0x1f || code === 0x7f) {
+			out += ' ';
+		} else {
+			out += value[index] ?? '';
+		}
+	}
+	return out;
+}
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+		return false;
+	}
+	const proto: unknown = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+export function isValidProfileId(value: unknown): value is string {
+	return typeof value === 'string' && PROFILE_ID_PATTERN.test(value) && !value.includes('..');
+}
+
+export function isValidGitHubRepoSlug(value: unknown): value is string {
+	if (typeof value !== 'string' || !GITHUB_REPO_SLUG_PATTERN.test(value)) {
+		return false;
+	}
+	const parts = value.split('/');
+	const owner = parts[0];
+	const repo = parts[1];
+	if (!owner || !repo || parts.length !== 2) {
+		return false;
+	}
+	if (owner === '.' || owner === '..' || repo === '.' || repo === '..') {
+		return false;
+	}
+	return owner.length <= 100 && repo.length <= 100;
+}
+
+export function isValidGitBranchName(value: unknown): value is string {
+	if (typeof value !== 'string' || value.length === 0 || value.length > 255) {
+		return false;
+	}
+	if (hasControlCharacter(value) || /\s/.test(value)) {
+		return false;
+	}
+	if (value.startsWith('-') || value.startsWith('/') || value.endsWith('/') || value.startsWith('.') || value.endsWith('.')) {
+		return false;
+	}
+	if (value.includes('//') || value.includes('..') || value.includes('@{') || value.includes('\\')) {
+		return false;
+	}
+	if (/[~^:?*[]/.test(value) || value.endsWith('.lock')) {
+		return false;
+	}
+	return !value.split('/').some((segment) => segment.length === 0 || segment.startsWith('.') || segment.endsWith('.lock'));
+}
+
+export function safeVaultContentPath(vaultPath: unknown, vaultConfigDir: unknown): vaultPath is PosixRelativePath {
+	if (!isPosixRelativePath(vaultConfigDir) || !isPosixRelativePath(vaultPath)) {
+		return false;
+	}
+	if (/%(?:2e%2e|2f|5c)/i.test(vaultPath)) {
+		return false;
+	}
+
+	const normalizedPath = vaultPath.normalize('NFC');
+	const normalizedConfigDir = vaultConfigDir.normalize('NFC');
+	const lowerPath = normalizedPath.toLowerCase();
+	const lowerConfigDir = normalizedConfigDir.toLowerCase();
+	const segments = normalizedPath.split('/');
+
+	for (const segment of segments) {
+		if (segment.toLowerCase() === STATIC_CONFIG_DIR_FALLBACK) {
+			return false;
+		}
+	}
+
+	if (lowerPath === lowerConfigDir || lowerPath.startsWith(`${lowerConfigDir}/`)) {
+		return false;
+	}
+
+	if (!lowerConfigDir.includes('/')) {
+		for (const segment of segments) {
+			if (segment.toLowerCase() === lowerConfigDir) {
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+export function safeRepoTargetPath(
+	repoPath: unknown,
+	options?: { readonly allowEmptyRoot?: boolean },
+): boolean {
+	if (repoPath === '') {
+		return options?.allowEmptyRoot === true;
+	}
+	if (!isPosixRelativePath(repoPath)) {
+		return false;
+	}
+	for (const segment of repoPath.split('/')) {
+		const lower = segment.toLowerCase();
+		if (lower === '.git' || lower === '.github') {
+			return false;
+		}
+	}
+	return true;
+}
+
+export function hasUnsafeKeysDeep(
+	value: unknown,
+	options?: { readonly allowValidDate?: boolean },
+): boolean {
+	const ancestors = new WeakSet<object>();
+	const safeSubtreeHeight = new WeakMap<object, number>();
+	const allowValidDate = options?.allowValidDate === true;
+
+	const inspect = (node: unknown, depth: number): { readonly unsafe: boolean; readonly height: number } => {
+		if (depth > MAX_DEEP_OBJECT_DEPTH) {
+			return { unsafe: true, height: 0 };
+		}
+		if (
+			node === null
+			|| node === undefined
+			|| typeof node === 'boolean'
+			|| typeof node === 'number'
+			|| typeof node === 'string'
+		) {
+			return { unsafe: false, height: 0 };
+		}
+		if (typeof node !== 'object') {
+			return { unsafe: true, height: 0 };
+		}
+
+		if (ancestors.has(node)) {
+			return { unsafe: true, height: 0 };
+		}
+
+		const cachedHeight = safeSubtreeHeight.get(node);
+		if (cachedHeight !== undefined) {
+			return {
+				unsafe: depth + cachedHeight > MAX_DEEP_OBJECT_DEPTH,
+				height: cachedHeight,
+			};
+		}
+
+		if (allowValidDate && node instanceof Date) {
+			if (
+				Object.getPrototypeOf(node) !== Date.prototype
+				|| !Number.isFinite(node.getTime())
+				|| Reflect.ownKeys(node).length > 0
+			) {
+				return { unsafe: true, height: 0 };
+			}
+			safeSubtreeHeight.set(node, 0);
+			return { unsafe: false, height: 0 };
+		}
+
+		const proto: unknown = Object.getPrototypeOf(node);
+		if (Array.isArray(node)) {
+			if (proto !== Array.prototype) {
+				return { unsafe: true, height: 0 };
+			}
+		} else if (proto !== Object.prototype && proto !== null) {
+			return { unsafe: true, height: 0 };
+		}
+
+		ancestors.add(node);
+		let maxChildHeight = 0;
+
+		try {
+			for (const key of Reflect.ownKeys(node)) {
+				if (typeof key === 'symbol') {
+					return { unsafe: true, height: 0 };
+				}
+				if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+					return { unsafe: true, height: 0 };
+				}
+				const descriptor = Object.getOwnPropertyDescriptor(node, key);
+				if (!descriptor || descriptor.get !== undefined || descriptor.set !== undefined) {
+					return { unsafe: true, height: 0 };
+				}
+				const child = inspect(descriptor.value, depth + 1);
+				if (child.unsafe) {
+					return { unsafe: true, height: 0 };
+				}
+				const nextHeight = child.height + 1;
+				if (nextHeight > maxChildHeight) {
+					maxChildHeight = nextHeight;
+				}
+			}
+		} finally {
+			ancestors.delete(node);
+		}
+
+		safeSubtreeHeight.set(node, maxChildHeight);
+		return { unsafe: false, height: maxChildHeight };
+	};
+
+	return inspect(value, 0).unsafe;
+}
+
+export function sanitizeErrorSummary(raw: unknown): string {
+	const base = typeof raw === 'string'
+		? raw
+		: raw instanceof Error
+			? raw.message
+			: UNEXPECTED_FAILURE_SUMMARY;
+
+	let sanitized = base.replace(/\r?\n\s*at\s+[\s\S]*$/, '');
+	sanitized = sanitized.replace(
+		/\s+at\s+(?:(?:(?:async|new)\s+)?[^\s()]+\s+\([^)]+:\d+:\d+\)|\([^)]+:\d+:\d+\)|[^\s()]+:\d+:\d+)/g,
+		' ',
+	);
+	sanitized = sanitized.replace(/\bstack\s*trace\b/gi, ' ');
+	sanitized = sanitized.replace(/github_pat_[A-Za-z0-9_]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/gh[pousr]_[A-Za-z0-9_]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/https?:\/\/[^/\s:@]+(?::[^/\s@]*)?@/gi, 'https://[REDACTED]@');
+	sanitized = sanitized.replace(/\bAuthorization\s*[:=]\s*[^\s,;]+(?:\s+[^\s,;]+)?/gi, 'Authorization: [REDACTED]');
+	sanitized = sanitized.replace(/\b(?:Bearer|Basic|token)\s+\S+/gi, '[REDACTED_AUTH]');
+	sanitized = sanitized.replace(
+		/\b(?:access_token|refresh_token|token|password|passwd|secret|api_key|apikey|pat)\s*[:=]\s*[^\s&;,\]]+/gi,
+		'[REDACTED_CREDENTIAL]',
+	);
+	sanitized = replaceControlCharactersWithSpace(sanitized);
+	sanitized = sanitized.replace(/\s+/g, ' ').trim();
+
+	if (sanitized.length === 0) {
+		return UNEXPECTED_FAILURE_SUMMARY;
+	}
+	if (sanitized.length <= MAX_ERROR_SUMMARY_LENGTH) {
+		return sanitized;
+	}
+	return `${sanitized.slice(0, MAX_ERROR_SUMMARY_LENGTH - 3).trimEnd()}...`;
+}
+
+export type GitHubPatValidationResult =
+	| { readonly ok: true; readonly token: string; readonly isFineGrained: boolean }
+	| { readonly ok: false; readonly error: string };
+
+export function validateGitHubPatInput(raw: unknown): GitHubPatValidationResult {
+	if (typeof raw !== 'string') {
+		return { ok: false, error: 'GitHub token must be a string.' };
+	}
+	if (hasControlCharacter(raw)) {
+		return { ok: false, error: 'GitHub token cannot contain control characters or line breaks.' };
+	}
+	const token = raw.trim();
+	if (token.length === 0) {
+		return { ok: false, error: 'GitHub token cannot be empty.' };
+	}
+	if (/^bearer(?:\s|$)/i.test(token)) {
+		return { ok: false, error: 'Enter the raw token without a Bearer prefix.' };
+	}
+	if (!PRINTABLE_ASCII_NO_SPACE_PATTERN.test(token)) {
+		return { ok: false, error: 'GitHub token must contain only printable ASCII characters without whitespace.' };
+	}
+	return {
+		ok: true,
+		token,
+		isFineGrained: token.startsWith('github_pat_'),
+	};
+}
+
+export function hasForbiddenOAuthScopes(headerValue: string | null | undefined): readonly string[] {
+	if (typeof headerValue !== 'string' || headerValue.trim().length === 0) {
+		return [];
+	}
+	const flagged: string[] = [];
+	const seen = new Set<string>();
+	for (const part of headerValue.split(',')) {
+		const scope = part.trim().toLowerCase();
+		if (scope.length > 0 && FORBIDDEN_OAUTH_SCOPES.has(scope) && !seen.has(scope)) {
+			seen.add(scope);
+			flagged.push(scope);
+		}
+	}
+	return flagged;
+}
+
+export function isSafeHttpsUrl(raw: unknown, requiredHost?: string): boolean {
+	if (typeof raw !== 'string' || raw.length === 0 || hasControlCharacter(raw)) {
+		return false;
+	}
+	try {
+		const parsed = new URL(raw);
+		if (parsed.protocol !== 'https:' || parsed.hostname.length === 0) {
+			return false;
+		}
+		if (parsed.username !== '' || parsed.password !== '') {
+			return false;
+		}
+		if (requiredHost !== undefined && parsed.hostname.toLowerCase() !== requiredHost.toLowerCase()) {
+			return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export interface PublishConfirmationArtifactPin {
+	readonly repoPath: PosixRelativePath;
+	readonly contentSha256: ContentSha256;
+	readonly gitBlobSha1: GitBlobSha1;
+}
+
+export interface PublishConfirmationDestination {
+	readonly owner: string;
+	readonly repo: string;
+	readonly targetBranch: string;
+	readonly publishMode: 'direct' | 'pr';
+	readonly contentDir: PosixRelativePath;
+	readonly assetsDir: PosixRelativePath;
+}
+
+export interface PublishConfirmationSession {
+	readonly sessionId: string;
+	readonly profileId: string;
+	readonly destination: PublishConfirmationDestination;
+	readonly snapshotHash: ContentSha256;
+	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly issuedAt: IsoUtcTimestamp;
+	readonly expiresAt: IsoUtcTimestamp;
+	readonly consumed: boolean;
+}
+
+export interface IssueConfirmationSessionInput {
+	readonly sessionId?: string;
+	readonly profileId: string;
+	readonly destination: PublishConfirmationDestination;
+	readonly snapshotHash: ContentSha256;
+	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly issuedAt: IsoUtcTimestamp;
+	readonly expiresAt: IsoUtcTimestamp;
+}
+
+export interface PublishConfirmationVerifier {
+	readonly now?: IsoUtcTimestamp;
+	readonly profileId?: string;
+	readonly destination: PublishConfirmationDestination;
+	readonly snapshotHash: ContentSha256;
+	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+}
+
+export type ConfirmationConsumeErrorCode =
+	| 'not_found'
+	| 'already_consumed'
+	| 'expired'
+	| 'invalid_verifier'
+	| 'destination_mismatch'
+	| 'snapshot_mismatch'
+	| 'artifact_mismatch';
+
+export type ConsumeConfirmationResult =
+	| { readonly ok: true; readonly session: PublishConfirmationSession }
+	| { readonly ok: false; readonly code: ConfirmationConsumeErrorCode; readonly reason: string };
+
+interface StoredConfirmationSession {
+	readonly sessionId: string;
+	readonly profileId: string;
+	readonly destination: PublishConfirmationDestination;
+	readonly snapshotHash: ContentSha256;
+	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly issuedAt: IsoUtcTimestamp;
+	readonly expiresAt: IsoUtcTimestamp;
+	consumed: boolean;
+}
+
+function isValidDestination(destination: PublishConfirmationDestination): boolean {
+	return (
+		typeof destination.owner === 'string'
+		&& destination.owner.length > 0
+		&& !hasControlCharacter(destination.owner)
+		&& typeof destination.repo === 'string'
+		&& destination.repo.length > 0
+		&& !hasControlCharacter(destination.repo)
+		&& isValidGitHubRepoSlug(`${destination.owner}/${destination.repo}`)
+		&& isValidGitBranchName(destination.targetBranch)
+		&& (destination.publishMode === 'direct' || destination.publishMode === 'pr')
+		&& isPosixRelativePath(destination.contentDir)
+		&& safeRepoTargetPath(destination.contentDir)
+		&& isPosixRelativePath(destination.assetsDir)
+		&& safeRepoTargetPath(destination.assetsDir)
+	);
+}
+
+function cloneDestination(destination: PublishConfirmationDestination): PublishConfirmationDestination {
+	return {
+		owner: destination.owner,
+		repo: destination.repo,
+		targetBranch: destination.targetBranch,
+		publishMode: destination.publishMode,
+		contentDir: destination.contentDir,
+		assetsDir: destination.assetsDir,
+	};
+}
+
+function normalizeArtifactPins(pins: readonly PublishConfirmationArtifactPin[]): readonly PublishConfirmationArtifactPin[] | null {
+	const rawPins: unknown = pins;
+	if (!Array.isArray(rawPins) || pins.length === 0) {
+		return null;
+	}
+	const seenPaths = new Set<string>();
+	const copied: PublishConfirmationArtifactPin[] = [];
+	for (const pin of pins) {
+		const rawPin: unknown = pin;
+		if (
+			!isPlainRecord(rawPin)
+			|| !isPosixRelativePath(pin.repoPath)
+			|| !safeRepoTargetPath(pin.repoPath)
+			|| !isContentSha256(pin.contentSha256)
+			|| !isGitBlobSha1(pin.gitBlobSha1)
+			|| seenPaths.has(pin.repoPath)
+		) {
+			return null;
+		}
+		seenPaths.add(pin.repoPath);
+		copied.push({
+			repoPath: pin.repoPath,
+			contentSha256: pin.contentSha256,
+			gitBlobSha1: pin.gitBlobSha1,
+		});
+	}
+	copied.sort((left, right) => (left.repoPath < right.repoPath ? -1 : left.repoPath > right.repoPath ? 1 : 0));
+	return copied;
+}
+
+function destinationsEqual(left: PublishConfirmationDestination, right: PublishConfirmationDestination): boolean {
+	return (
+		left.owner === right.owner
+		&& left.repo === right.repo
+		&& left.targetBranch === right.targetBranch
+		&& left.publishMode === right.publishMode
+		&& left.contentDir === right.contentDir
+		&& left.assetsDir === right.assetsDir
+	);
+}
+
+function artifactPinsEqual(
+	expected: readonly PublishConfirmationArtifactPin[],
+	actual: readonly PublishConfirmationArtifactPin[],
+): boolean {
+	if (expected.length !== actual.length) {
+		return false;
+	}
+	for (let index = 0; index < expected.length; index += 1) {
+		const left = expected[index];
+		const right = actual[index];
+		if (!left || !right) {
+			return false;
+		}
+		if (
+			left.repoPath !== right.repoPath
+			|| left.contentSha256 !== right.contentSha256
+			|| left.gitBlobSha1 !== right.gitBlobSha1
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function snapshotSession(entry: StoredConfirmationSession): PublishConfirmationSession {
+	return {
+		sessionId: entry.sessionId,
+		profileId: entry.profileId,
+		destination: cloneDestination(entry.destination),
+		snapshotHash: entry.snapshotHash,
+		artifactPins: entry.artifactPins.map((pin) => ({
+			repoPath: pin.repoPath,
+			contentSha256: pin.contentSha256,
+			gitBlobSha1: pin.gitBlobSha1,
+		})),
+		issuedAt: entry.issuedAt,
+		expiresAt: entry.expiresAt,
+		consumed: entry.consumed,
+	};
+}
+
+export class ConfirmationSessionRegistry {
+	private readonly sessions = new Map<string, StoredConfirmationSession>();
+	private readonly nowProvider: () => IsoUtcTimestamp;
+
+	public constructor(nowProvider?: () => IsoUtcTimestamp) {
+		this.nowProvider = nowProvider ?? (() => new Date().toISOString() as IsoUtcTimestamp);
+	}
+
+	public issue(input: IssueConfirmationSessionInput): PublishConfirmationSession {
+		const sessionId = input.sessionId ?? crypto.randomUUID();
+		if (typeof sessionId !== 'string' || sessionId.trim().length === 0 || hasControlCharacter(sessionId)) {
+			throw new TypeError('Confirmation sessionId must be a non-empty string without control characters');
+		}
+		if (this.sessions.has(sessionId)) {
+			throw new Error('Confirmation sessionId already exists');
+		}
+		if (!isValidProfileId(input.profileId)) {
+			throw new TypeError('Confirmation session requires a valid profileId');
+		}
+		if (!isValidDestination(input.destination)) {
+			throw new TypeError('Confirmation session destination is invalid or targets a protected path');
+		}
+		if (!isContentSha256(input.snapshotHash)) {
+			throw new TypeError('Confirmation session requires a valid SHA-256 snapshotHash');
+		}
+		if (!isIsoUtcTimestamp(input.issuedAt) || !isIsoUtcTimestamp(input.expiresAt)) {
+			throw new TypeError('Confirmation session requires strict UTC ISO timestamps');
+		}
+		if (Date.parse(input.expiresAt) < Date.parse(input.issuedAt)) {
+			throw new RangeError('Confirmation session expiresAt cannot precede issuedAt');
+		}
+		const normalizedPins = normalizeArtifactPins(input.artifactPins);
+		if (!normalizedPins) {
+			throw new TypeError('Confirmation session requires at least one valid unique artifact pin');
+		}
+
+		const stored: StoredConfirmationSession = {
+			sessionId,
+			profileId: input.profileId,
+			destination: cloneDestination(input.destination),
+			snapshotHash: input.snapshotHash,
+			artifactPins: normalizedPins,
+			issuedAt: input.issuedAt,
+			expiresAt: input.expiresAt,
+			consumed: false,
+		};
+		this.sessions.set(sessionId, stored);
+		return snapshotSession(stored);
+	}
+
+	public consume(sessionId: string, verifier: PublishConfirmationVerifier): ConsumeConfirmationResult {
+		if (typeof sessionId !== 'string' || sessionId.length === 0) {
+			return { ok: false, code: 'not_found', reason: 'Confirmation session was not found.' };
+		}
+		const entry = this.sessions.get(sessionId);
+		if (!entry) {
+			return { ok: false, code: 'not_found', reason: 'Confirmation session was not found.' };
+		}
+		if (entry.consumed) {
+			return { ok: false, code: 'already_consumed', reason: 'Confirmation session has already been consumed.' };
+		}
+
+		const nowTimestamp = verifier.now ?? this.nowProvider();
+		if (!isIsoUtcTimestamp(nowTimestamp)) {
+			return { ok: false, code: 'invalid_verifier', reason: 'Current verification timestamp is invalid.' };
+		}
+		if (Date.parse(nowTimestamp) > Date.parse(entry.expiresAt)) {
+			return { ok: false, code: 'expired', reason: 'Confirmation session has expired; preview and confirm again.' };
+		}
+
+		if (verifier.profileId !== undefined && verifier.profileId !== entry.profileId) {
+			return { ok: false, code: 'destination_mismatch', reason: 'Profile ID does not match confirmation session.' };
+		}
+		if (!isValidDestination(verifier.destination) || !destinationsEqual(entry.destination, verifier.destination)) {
+			return { ok: false, code: 'destination_mismatch', reason: 'Target destination does not match confirmation session.' };
+		}
+		if (!isContentSha256(verifier.snapshotHash) || verifier.snapshotHash !== entry.snapshotHash) {
+			return { ok: false, code: 'snapshot_mismatch', reason: 'Snapshot hash does not match confirmation session.' };
+		}
+
+		const normalizedVerifierPins = normalizeArtifactPins(verifier.artifactPins);
+		if (!normalizedVerifierPins || !artifactPinsEqual(entry.artifactPins, normalizedVerifierPins)) {
+			return { ok: false, code: 'artifact_mismatch', reason: 'Artifact pins do not match confirmation session.' };
+		}
+
+		// Synchronously mark single-use session consumed before returning to prevent TOCTOU replay.
+		entry.consumed = true;
+		return { ok: true, session: snapshotSession(entry) };
+	}
+}
