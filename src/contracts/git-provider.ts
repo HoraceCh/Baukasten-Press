@@ -12,10 +12,8 @@ import type {
 import type { AstroSiteProfileV1 } from './site-profile';
 
 export type AssetTransformKind =
-	| 'exif-stripped'
-	| 'metadata-stripped'
-	| 'canvas-reencoded'
-	| 'passthrough';
+	| 'lossless-strip'
+	| 'oriented-srgb-reencode';
 
 export interface GitPublishAssetEntry {
 	readonly sourceVaultPath: PosixRelativePath;

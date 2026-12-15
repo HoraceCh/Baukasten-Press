@@ -39,6 +39,7 @@ test('contract runner accepts no arguments and uses only the canonical contract 
 		'tests/publication-queue.test.ts',
 		'tests/processing-orchestrator.test.ts',
 		'tests/m1-contracts-and-security.test.ts',
+		'tests/m1-content-and-media.test.ts',
 	]);
 	assert.equal(environmentTest, 'tests/environment-contract.test.mjs');
 });
@@ -68,6 +69,7 @@ test('contract child has fixed permissioned arguments and no user-provided paths
 		path.join('.npm-cache', 'contract-tests', 'publication-queue.test.mjs'),
 		path.join('.npm-cache', 'contract-tests', 'processing-orchestrator.test.mjs'),
 		path.join('.npm-cache', 'contract-tests', 'm1-contracts-and-security.test.mjs'),
+		path.join('.npm-cache', 'contract-tests', 'm1-content-and-media.test.mjs'),
 	]);
 });
 
@@ -82,6 +84,7 @@ test('contract child plan is immutable and exactly maps the fixed canonical suit
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'publication-queue.test.mjs'), failureCode: 'PUBLICATION_QUEUE_TESTS_INVALID' },
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'processing-orchestrator.test.mjs'), failureCode: 'PROCESSING_ORCHESTRATOR_TESTS_INVALID' },
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'm1-contracts-and-security.test.mjs'), failureCode: 'M1_CONTRACTS_SECURITY_TESTS_INVALID' },
+		{ testPath: path.join('.npm-cache', 'contract-tests', 'm1-content-and-media.test.mjs'), failureCode: 'M1_CONTENT_MEDIA_TESTS_INVALID' },
 	]);
 });
 

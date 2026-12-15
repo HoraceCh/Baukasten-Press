@@ -19,8 +19,9 @@ import type { IsoUtcTimestamp, PosixRelativePath } from '../domain/v422-types';
 
 export interface VaultSourcePort {
 	getConfigDir(): string;
-	readTextFile(vaultPath: PosixRelativePath): Promise<string | null>;
-	readBinaryFile(vaultPath: PosixRelativePath): Promise<Uint8Array | null>;
+	findUnsavedViews(sourcePath: PosixRelativePath): Promise<readonly string[]> | readonly string[];
+	readNote(sourcePath: PosixRelativePath): Promise<string | null>;
+	readAssetBytes(vaultPath: PosixRelativePath): Promise<Uint8Array | null>;
 	exists(vaultPath: PosixRelativePath): Promise<boolean>;
 	resolveLinkTarget(linkPath: string, fromSourcePath: PosixRelativePath): PosixRelativePath | null;
 }
@@ -31,9 +32,9 @@ export interface YamlCodecPort {
 }
 
 export interface ImageRotatorPort {
-	reencodeWithoutMetadata(
+	rotateUpright(
 		bytes: Uint8Array,
-		mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
+		mimeType: 'image/jpeg' | 'image/png',
 	): Promise<Uint8Array>;
 }
 
