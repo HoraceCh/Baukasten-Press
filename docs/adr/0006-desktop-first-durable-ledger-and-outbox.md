@@ -1,10 +1,10 @@
 # 0006: Desktop-first durable ledger and outbox
 
-- Status: Accepted
+- Status: Superseded
 - Date: 2026-12-06
 - Deciders: Project Owner, press_system_architect, publication_contract_guardian
 - Supersedes: none
-- Superseded by: none
+- Superseded by: [0009](0009-architecture-b-direct-publishing-and-publication-index.md)
 
 ## Context
 

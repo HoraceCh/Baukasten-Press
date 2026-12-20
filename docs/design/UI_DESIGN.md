@@ -198,3 +198,9 @@ Before accepting a UI change, verify:
 - reduced motion and forced colors remain functional;
 - no new dependency, framework, font, or icon set was introduced;
 - a preview or confirmation preparation cannot be mistaken for completed publication.
+
+## M1-Slice-1 implemented surfaces
+
+- `src/ui/workspace-view.ts` (`PublishingWorkspaceView`): implements the restrained header, live status bar, non-destructive context banners, 5-step publication trail (`Source snapshot`, `Pre-flight checks`, `Human review and diff`, `Remote delivery on GitHub`, `Deployment truth notice`), grouped pre-flight diagnostics (`Blocking`, `Decision required`, `Advisory`), read-only source snapshot vs derived Markdown preview + asset mapping table, non-color line-prefixed remote diff, and explicit reconciliation/index-lock states.
+- `src/ui/modals.ts`: implements `UnsavedBufferModal`, `PrivateLinkResolutionModal`, `PublicationConfirmModal` (with un-prechecked conflict overwrite acknowledgement), `TimeoutReconcileModal` (with validated GitHub history links and SHA verification), and `ManualRelinkModal`.
+- `src/ui/settings-tab.ts` (`BaukastenPressSettingTab`): separates `GitHub authentication` (boolean token presence via Obsidian SecretStorage, never exposing stored secrets), `Astro site profile`, and read-only `Local index boundaries`.

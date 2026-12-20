@@ -19,6 +19,7 @@ export default defineConfig(
 		languageOptions: {
 			globals: {
 				...globals.browser,
+				createEl: 'readonly',
 			},
 			parserOptions: {
 				projectService: {
@@ -61,7 +62,7 @@ export default defineConfig(
 		},
 	},
 	{
-		files: ['tests/publication-domain-contract.test.ts', 'tests/publication-state-machine.test.ts', 'tests/integration-contracts.test.ts', 'tests/publication-queue.test.ts', 'tests/processing-orchestrator.test.ts'],
+		files: ['tests/publication-domain-contract.test.ts', 'tests/publication-state-machine.test.ts', 'tests/integration-contracts.test.ts', 'tests/publication-queue.test.ts', 'tests/processing-orchestrator.test.ts', 'tests/m1-contracts-and-security.test.ts', 'tests/m1-content-and-media.test.ts', 'tests/m1-github-and-index.test.ts', 'tests/m1-publish-workflow-and-ui.test.ts'],
 		extends: [tseslint.configs.disableTypeChecked],
 		languageOptions: {
 			globals: globals.node,
@@ -78,6 +79,8 @@ export default defineConfig(
 			'obsidianmd/prefer-create-el': 'off',
 			'obsidianmd/prefer-file-manager-trash-file': 'off',
 			'obsidianmd/prefer-instanceof': 'off',
+			'obsidianmd/prefer-window-timers': 'off',
+			'import/no-extraneous-dependencies': 'off',
 		},
 	},
 );
