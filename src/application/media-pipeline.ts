@@ -100,29 +100,43 @@ export function createBrowserCanvasImageRotator(
 ): ImageRotatorPort {
 	return {
 		async rotateUpright(bytes: Uint8Array, mimeType: 'image/jpeg' | 'image/png'): Promise<Uint8Array> {
-			const bytesCopy = new Uint8Array(bytes.byteLength);
-			bytesCopy.set(bytes);
-			const inputBlob = new Blob([bytesCopy], { type: mimeType });
+			const blobBytes: Uint8Array<ArrayBuffer> = (
+				bytes.buffer instanceof ArrayBuffer
+				&& bytes.byteOffset === 0
+				&& bytes.byteLength === bytes.buffer.byteLength
+			)
+				? new Uint8Array(bytes.buffer)
+				: bytes.slice();
+			const inputBlob = new Blob([blobBytes], { type: mimeType });
 			const bitmap = await decodeImageBitmap(inputBlob, { imageOrientation: 'from-image' });
-			const canvas = createCanvas();
+			let canvas: HTMLCanvasElement | null = null;
+			let bitmapClosed = false;
+			let canvasReleased = false;
 
 			try {
+				canvas = createCanvas();
+				const activeCanvas = canvas;
 				if (bitmap.width > MAX_ROTATION_DIMENSION || bitmap.height > MAX_ROTATION_DIMENSION) {
 					throw new Error(
 						`Decoded image dimensions (${bitmap.width}x${bitmap.height}) exceed ${MAX_ROTATION_DIMENSION}x${MAX_ROTATION_DIMENSION} rotation limit.`,
 					);
 				}
-				canvas.width = bitmap.width;
-				canvas.height = bitmap.height;
-				const context = canvas.getContext('2d', { willReadFrequently: true });
+				activeCanvas.width = bitmap.width;
+				activeCanvas.height = bitmap.height;
+				const context = activeCanvas.getContext('2d', { willReadFrequently: true });
 				if (!context) {
 					throw new Error('Could not acquire 2D canvas context for upright image rotation.');
 				}
-				context.drawImage(bitmap, 0, 0);
+				try {
+					context.drawImage(bitmap, 0, 0);
+				} finally {
+					bitmapClosed = true;
+					bitmap.close();
+				}
 
 				const quality = mimeType === 'image/jpeg' ? 0.92 : undefined;
 				const outputBlob = await new Promise<Blob>((resolve, reject) => {
-					canvas.toBlob(
+					activeCanvas.toBlob(
 						(encoded) => {
 							if (!encoded) {
 								reject(new Error('Canvas image re-encoding returned null output.'));
@@ -135,11 +149,19 @@ export function createBrowserCanvasImageRotator(
 					);
 				});
 
+				canvasReleased = true;
+				activeCanvas.width = 0;
+				activeCanvas.height = 0;
+
 				return new Uint8Array(await outputBlob.arrayBuffer());
 			} finally {
-				bitmap.close();
-				canvas.width = 0;
-				canvas.height = 0;
+				if (!bitmapClosed) {
+					bitmap.close();
+				}
+				if (canvas && !canvasReleased) {
+					canvas.width = 0;
+					canvas.height = 0;
+				}
 			}
 		},
 	};

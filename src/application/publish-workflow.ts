@@ -2,6 +2,7 @@ import {
 	evaluateRemoteTreeMatch,
 	type GitHubPublishPayload,
 	type GitPublishAssetEntry,
+	type PendingCommitVerificationContext,
 	type PublishExecutionResult,
 	type RemoteSyncStatus,
 } from '../contracts/git-provider';
@@ -754,6 +755,7 @@ export class PublishWorkflowCoordinator {
 				token,
 				processedContent.targetNotePath,
 				effectiveRecord,
+				processedAssets.map((asset) => asset.targetRepoPath),
 			);
 
 			if ('recoveredBaseline' in remoteSync && remoteSync.recoveredBaseline !== undefined) {
@@ -1523,11 +1525,68 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
+		let liveProfile: AstroSiteProfileV1 | null;
+		try {
+			liveProfile = await this.deps.siteProfileService.getActiveProfile();
+		} catch (error: unknown) {
+			return this.emit({
+				...this.state,
+				actionError: sanitizeErrorSummary(error),
+			});
+		}
+		if (
+			liveProfile === null
+			|| liveProfile.profileId !== profile.profileId
+			|| liveProfile.targetRepo !== pendingPublish.targetRepo
+			|| liveProfile.targetBranch !== pendingPublish.targetBranch
+		) {
+			return this.emit({
+				...this.state,
+				actionError: 'Active site profile is unavailable or no longer matches the pending publish profile, repository, or branch; restore the original profile before binding a commit SHA.',
+			});
+		}
+		if (
+			profile.targetRepo !== pendingPublish.targetRepo
+			|| profile.targetBranch !== pendingPublish.targetBranch
+		) {
+			return this.emit({
+				...this.state,
+				actionError: 'Loaded site profile destination does not match the pending publish target repository or branch.',
+			});
+		}
+
+		if (context.existingRecord !== null) {
+			if (
+				context.existingRecord.profileId !== profile.profileId
+				|| context.existingRecord.targetRepo !== pendingPublish.targetRepo
+				|| context.existingRecord.targetBranch !== pendingPublish.targetBranch
+				|| (
+					context.existingRecord.pendingPublish !== undefined
+					&& context.existingRecord.pendingPublish.intentId !== pendingPublish.intentId
+				)
+			) {
+				return this.emit({
+					...this.state,
+					actionError: 'Existing publication index record does not match the active profile or pending publish intent.',
+				});
+			}
+		}
+
 		const normalizedSha = rawCommitSha.trim().toLowerCase();
 		if (!isGitCommitSha1(normalizedSha)) {
 			return this.emit({
 				...this.state,
 				actionError: 'Enter a valid 40-character lowercase hexadecimal commit SHA.',
+			});
+		}
+		if (
+			pendingPublish.baseCommitSha !== undefined
+			&& pendingPublish.baseCommitSha !== null
+			&& normalizedSha === pendingPublish.baseCommitSha
+		) {
+			return this.emit({
+				...this.state,
+				actionError: 'Commit SHA matches the pre-publish base commit; enter the commit produced by this publish.',
 			});
 		}
 
@@ -1539,6 +1598,18 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
+		const pendingContext: PendingCommitVerificationContext = {
+			intentId: pendingPublish.intentId,
+			publishMode: pendingPublish.publishMode,
+			targetRepo: pendingPublish.targetRepo,
+			targetBranch: pendingPublish.targetBranch,
+			prBranch: pendingPublish.prBranch,
+			expectedPrNumber: pendingPublish.publishMode === 'pr'
+				? (context.existingRecord?.lastPrNumber ?? null)
+				: null,
+			baseCommitSha: pendingPublish.baseCommitSha ?? null,
+		};
+
 		let verification: Awaited<ReturnType<typeof this.deps.gitProvider.verifyCommitBySha>>;
 		try {
 			verification = await this.deps.gitProvider.verifyCommitBySha(
@@ -1546,6 +1617,7 @@ export class PublishWorkflowCoordinator {
 				token,
 				normalizedSha,
 				pendingPublish.remotePath,
+				pendingContext,
 			);
 		} catch (error: unknown) {
 			return this.emit({
@@ -1582,25 +1654,72 @@ export class PublishWorkflowCoordinator {
 			updatedAt: this.deps.clock.nowIso(),
 		};
 
-		const nextRecord = pendingPublish.publishMode === 'direct'
-			? buildRecordWithoutPending(existingBase, {
-				remotePath: pendingPublish.remotePath,
-				lastMergedBlobSha: verifiedBlobSha,
-				lastSubmittedBlobSha: verifiedBlobSha,
-				lastCommitSha: verification.commitSha,
-				lastPrNumber: null,
-				prBranch: null,
-				prHeadSha: null,
-				updatedAt: this.deps.clock.nowIso(),
-			})
-			: buildRecordWithoutPending(existingBase, {
-				remotePath: pendingPublish.remotePath,
-				lastSubmittedBlobSha: verifiedBlobSha,
-				lastCommitSha: verification.commitSha,
-				prBranch: pendingPublish.prBranch ?? existingBase.prBranch,
-				prHeadSha: verification.commitSha,
-				updatedAt: this.deps.clock.nowIso(),
-			});
+		let nextRecord: PublicationIndexRecordV1;
+		if (pendingPublish.publishMode === 'direct') {
+			nextRecord = {
+				...buildRecordWithoutPending(existingBase, {
+					remotePath: pendingPublish.remotePath,
+					lastMergedBlobSha: verifiedBlobSha,
+					lastSubmittedBlobSha: verifiedBlobSha,
+					lastCommitSha: verification.commitSha,
+					lastPrNumber: null,
+					prBranch: null,
+					prHeadSha: null,
+					updatedAt: this.deps.clock.nowIso(),
+				}),
+				targetRepo: pendingPublish.targetRepo,
+				targetBranch: pendingPublish.targetBranch,
+			};
+		} else {
+			const associatedPr = verification.associatedPr;
+			if (!associatedPr) {
+				return this.emit({
+					...this.state,
+					actionError: 'Pull request verification metadata is missing; cannot bind commit SHA without verifying the associated PR.',
+				});
+			}
+			if (associatedPr.merged) {
+				if (associatedPr.mergeCommitSha === null || associatedPr.mergedBlobSha === null) {
+					return this.emit({
+						...this.state,
+						actionError: `Merged pull request #${associatedPr.prNumber} did not provide a verifiable merge commit and blob SHA.`,
+					});
+				}
+				nextRecord = {
+					...buildRecordWithoutPending(existingBase, {
+						remotePath: pendingPublish.remotePath,
+						lastMergedBlobSha: associatedPr.mergedBlobSha,
+						lastSubmittedBlobSha: associatedPr.mergedBlobSha,
+						lastCommitSha: associatedPr.mergeCommitSha,
+						lastPrNumber: null,
+						prBranch: null,
+						prHeadSha: null,
+						updatedAt: this.deps.clock.nowIso(),
+					}),
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+				};
+			} else if (associatedPr.state === 'open') {
+				nextRecord = {
+					...buildRecordWithoutPending(existingBase, {
+						remotePath: pendingPublish.remotePath,
+						lastSubmittedBlobSha: verifiedBlobSha,
+						lastCommitSha: verification.commitSha,
+						lastPrNumber: associatedPr.prNumber,
+						prBranch: associatedPr.headRef,
+						prHeadSha: verification.commitSha,
+						updatedAt: this.deps.clock.nowIso(),
+					}),
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+				};
+			} else {
+				return this.emit({
+					...this.state,
+					actionError: `Associated pull request #${associatedPr.prNumber} is neither open nor merged; pending publish state was preserved.`,
+				});
+			}
+		}
 
 		const persisted = await this.persistReconciledRecord(
 			nextRecord,

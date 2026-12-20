@@ -341,22 +341,26 @@ class FakeGitHubRemote implements HttpTransportPort {
 			if (!pr) {
 				return makeJson(404, { message: 'Not Found' });
 			}
+			const headSha = this.branches.get(pr.headBranch) ?? pr.baseSha;
 			return makeJson(200, {
 				number: pr.number,
 				state: pr.state,
 				merged: pr.merged,
 				merge_commit_sha: pr.mergeCommitSha,
-				head: { ref: pr.headBranch },
-				base: { sha: pr.baseSha },
+				head: { ref: pr.headBranch, sha: headSha, repo: { full_name: 'horace/astro-blog' } },
+				base: { ref: 'main', sha: pr.baseSha },
 			});
 		}
 
 		if (options.method === 'GET' && apiPath === '/repos/horace/astro-blog/pulls') {
 			const headParam = parsedUrl.searchParams.get('head') ?? '';
+			const baseFilter = parsedUrl.searchParams.get('base');
 			const stateFilter = parsedUrl.searchParams.get('state') ?? 'open';
 			const headBranch = headParam.includes(':') ? headParam.split(':')[1] : headParam;
 			const matching = Array.from(this.pulls.values()).filter(
-				(pr) => (stateFilter === 'all' || pr.state === stateFilter) && pr.headBranch === headBranch,
+				(pr) => (stateFilter === 'all' || pr.state === stateFilter)
+					&& pr.headBranch === headBranch
+					&& (baseFilter === null || baseFilter === 'main'),
 			);
 			return makeJson(
 				200,
@@ -365,8 +369,12 @@ class FakeGitHubRemote implements HttpTransportPort {
 					state: pr.state,
 					merged: pr.merged,
 					merge_commit_sha: pr.mergeCommitSha,
-					head: { ref: pr.headBranch },
-					base: { sha: pr.baseSha },
+					head: {
+						ref: pr.headBranch,
+						sha: this.branches.get(pr.headBranch) ?? pr.baseSha,
+						repo: { full_name: 'horace/astro-blog' },
+					},
+					base: { ref: 'main', sha: pr.baseSha },
 				})),
 			);
 		}
@@ -1280,4 +1288,244 @@ test('Wave 5C: prepareCurrentNote keeps pin-only asset references, detects asset
 	const lfEditorDirty = '---\ntitle: Windows Note\n---\n\nLine 1\nLine 2 edited\n';
 	assert.equal(normalizeLfText(lfEditorClean), normalizeLfText(crlfDisk));
 	assert.notEqual(normalizeLfText(lfEditorDirty), normalizeLfText(crlfDisk));
+});
+
+test('G1.3: manualBindCommitSha enforces profile/record/base guards and uses pendingPublish.publishMode for open and merged PR binds', async () => {
+	const notePath = asPosixRelativePath('Notes/PrBind.md');
+	const remotePath = asPosixRelativePath('src/content/blog/prbind.md');
+	const prProfile = makeProfile({ publishMode: 'pr' });
+	const priorMergedSha = await gitBlobSha1Text('---\ntitle: Prior\n---\n\nOld.\n');
+	const v2Content = '---\ntitle: PrBind\n---\n\nOpen PR version.\n';
+	const v2Blob = await gitBlobSha1Text(v2Content);
+
+	// 1. Seed a note with an existing merged baseline, then simulate an unresolved PR publish whose pending intent is 'pr'.
+	const harness = createHarness({ profile: prProfile });
+	harness.vault.notes.set(notePath, v2Content);
+	const baseMainSha = harness.remote.branches.get('main');
+	assert.ok(baseMainSha);
+	const prBranch = 'baukasten/prbind';
+	const openPrHeadSha = harness.remote.pushExternalCommit(prBranch, remotePath, v2Content, 'PR commit without trailer');
+	harness.remote.pulls.set(7, {
+		number: 7,
+		state: 'open',
+		merged: false,
+		mergeCommitSha: null,
+		headBranch: prBranch,
+		baseSha: baseMainSha,
+	});
+	const pendingPrIntent = {
+		intentId: 'intent-pr-bind-1',
+		publishMode: 'pr' as const,
+		targetRepo: prProfile.targetRepo,
+		targetBranch: prProfile.targetBranch,
+		remotePath,
+		expectedBlobSha: v2Blob,
+		snapshotHash: await sha256Bytes(new TextEncoder().encode(v2Content)),
+		prBranch,
+		startedAt: asIsoUtcTimestamp(T0_ISO),
+		baseCommitSha: baseMainSha,
+	};
+	await harness.indexService.upsertRecord({
+		localPath: notePath,
+		profileId: prProfile.profileId,
+		targetRepo: prProfile.targetRepo,
+		targetBranch: prProfile.targetBranch,
+		remotePath,
+		lastMergedBlobSha: priorMergedSha,
+		lastSubmittedBlobSha: priorMergedSha,
+		lastCommitSha: baseMainSha,
+		lastPrNumber: 7,
+		prBranch,
+		prHeadSha: baseMainSha,
+		updatedAt: asIsoUtcTimestamp(T0_ISO),
+		pendingPublish: pendingPrIntent,
+	});
+
+	const reconState = await harness.coordinator.selectNote(notePath, { forceRefresh: true });
+	assert.equal(reconState.kind, 'reconciliation-required');
+
+	// Reject binding baseCommitSha before any network call.
+	const reqsBeforeBase = harness.remote.requests.length;
+	const baseRejected = await harness.coordinator.manualBindCommitSha(baseMainSha);
+	assert.equal(baseRejected.kind, 'reconciliation-required');
+	assert.equal(harness.remote.requests.length, reqsBeforeBase);
+
+	// Reject live profile targetRepo drift and targetBranch drift before any network call or index write.
+	await harness.siteProfileService.saveProfile(makeProfile({ publishMode: 'pr', targetRepo: 'other/blog' }));
+	const repoDriftRejected = await harness.coordinator.manualBindCommitSha(openPrHeadSha);
+	assert.equal(repoDriftRejected.kind, 'reconciliation-required');
+	assert.equal(harness.remote.requests.length, reqsBeforeBase);
+
+	await harness.siteProfileService.saveProfile(makeProfile({ publishMode: 'pr', targetBranch: 'develop' }));
+	const branchDriftRejected = await harness.coordinator.manualBindCommitSha(openPrHeadSha);
+	assert.equal(branchDriftRejected.kind, 'reconciliation-required');
+	assert.equal(harness.remote.requests.length, reqsBeforeBase);
+
+	// Toggle live profile publishMode to 'direct' (same targetRepo/targetBranch); binding must STILL follow pendingPublish.publishMode ('pr') and keep lastMergedBlobSha unchanged.
+	await harness.siteProfileService.saveProfile(makeProfile({ publishMode: 'direct' }));
+	const toggledRecon = await harness.coordinator.selectNote(notePath, { forceRefresh: true });
+	assert.equal(toggledRecon.kind, 'reconciliation-required');
+	assert.equal(toggledRecon.context.profile?.publishMode, 'direct');
+	const openBound = await harness.coordinator.manualBindCommitSha(openPrHeadSha);
+	assert.equal(openBound.kind, 'completed');
+	if (openBound.kind === 'completed') {
+		assert.equal(openBound.result.updatedRecord?.pendingPublish, undefined);
+		assert.equal(openBound.result.updatedRecord?.lastPrNumber, 7);
+		assert.equal(openBound.result.updatedRecord?.prBranch, prBranch);
+		assert.equal(openBound.result.updatedRecord?.prHeadSha, openPrHeadSha);
+		assert.equal(openBound.result.updatedRecord?.lastSubmittedBlobSha, v2Blob);
+		assert.equal(openBound.result.updatedRecord?.lastMergedBlobSha, priorMergedSha);
+	}
+
+	// 2. Existing record targetRepo / profileId mismatch is rejected before API call.
+	const mismatchHarness = createHarness({ profile: prProfile });
+	mismatchHarness.vault.notes.set(notePath, v2Content);
+	const mismatchInitHead = mismatchHarness.remote.branches.get('main');
+	assert.ok(mismatchInitHead);
+	const mismatchRecord = {
+		localPath: notePath,
+		profileId: prProfile.profileId,
+		targetRepo: 'horace/other-repo',
+		targetBranch: prProfile.targetBranch,
+		remotePath,
+		lastMergedBlobSha: priorMergedSha,
+		lastSubmittedBlobSha: priorMergedSha,
+		lastCommitSha: mismatchInitHead,
+		lastPrNumber: null,
+		prBranch: null,
+		prHeadSha: null,
+		updatedAt: asIsoUtcTimestamp(T0_ISO),
+		pendingPublish: {
+			intentId: 'intent-mismatch-1',
+			publishMode: 'direct' as const,
+			targetRepo: prProfile.targetRepo,
+			targetBranch: prProfile.targetBranch,
+			remotePath,
+			expectedBlobSha: v2Blob,
+			snapshotHash: await sha256Bytes(new TextEncoder().encode(v2Content)),
+			prBranch: null,
+			startedAt: asIsoUtcTimestamp(T0_ISO),
+			baseCommitSha: mismatchInitHead,
+		},
+	};
+	await mismatchHarness.indexService.upsertRecord(mismatchRecord);
+	const mismatchRecon = await mismatchHarness.coordinator.selectNote(notePath, { forceRefresh: true });
+	assert.equal(mismatchRecon.kind, 'reconciliation-required');
+	const mismatchReqsBefore = mismatchHarness.remote.requests.length;
+	const newCommitSha = mismatchHarness.remote.pushExternalCommit('main', remotePath, v2Content, 'Commit');
+	const mismatchRejected = await mismatchHarness.coordinator.manualBindCommitSha(newCommitSha);
+	assert.equal(mismatchRejected.kind, 'reconciliation-required');
+	assert.equal(mismatchHarness.remote.requests.length, mismatchReqsBefore);
+
+	// 3. PR-mode already-merged PR bind promotes lastMergedBlobSha strictly from mergeCommitSha and clears PR tracking fields.
+	const mergeHarness = createHarness({ profile: prProfile });
+	const mergeBaseSha = mergeHarness.remote.branches.get('main');
+	assert.ok(mergeBaseSha);
+	const mergedText = '---\ntitle: PrBind\n---\n\nSquash-merged version.\n';
+	const mergedBlob = await gitBlobSha1Text(mergedText);
+	const prHeadForMerge = mergeHarness.remote.pushExternalCommit(prBranch, remotePath, v2Content, 'PR head commit');
+	const mergeCommitSha = mergeHarness.remote.pushExternalCommit('main', remotePath, mergedText, 'Squash merge PR #9');
+	mergeHarness.remote.pulls.set(9, {
+		number: 9,
+		state: 'closed',
+		merged: true,
+		mergeCommitSha,
+		headBranch: prBranch,
+		baseSha: mergeBaseSha,
+	});
+	await mergeHarness.indexService.upsertRecord({
+		localPath: notePath,
+		profileId: prProfile.profileId,
+		targetRepo: prProfile.targetRepo,
+		targetBranch: prProfile.targetBranch,
+		remotePath,
+		lastMergedBlobSha: priorMergedSha,
+		lastSubmittedBlobSha: priorMergedSha,
+		lastCommitSha: mergeBaseSha,
+		lastPrNumber: 9,
+		prBranch,
+		prHeadSha: mergeBaseSha,
+		updatedAt: asIsoUtcTimestamp(T0_ISO),
+		pendingPublish: {
+			intentId: 'intent-pr-merge-9',
+			publishMode: 'pr',
+			targetRepo: prProfile.targetRepo,
+			targetBranch: prProfile.targetBranch,
+			remotePath,
+			expectedBlobSha: v2Blob,
+			snapshotHash: await sha256Bytes(new TextEncoder().encode(v2Content)),
+			prBranch,
+			startedAt: asIsoUtcTimestamp(T0_ISO),
+			baseCommitSha: mergeBaseSha,
+		},
+	});
+	const mergeRecon = await mergeHarness.coordinator.selectNote(notePath, { forceRefresh: true });
+	assert.equal(mergeRecon.kind, 'reconciliation-required');
+
+	// WARNING-3: liveProfile === null must fail closed without making network calls or clearing pendingPublish.
+	const originalGetActiveProfile = mergeHarness.siteProfileService.getActiveProfile.bind(mergeHarness.siteProfileService);
+	const mergeReqsBeforeNull = mergeHarness.remote.requests.length;
+	mergeHarness.siteProfileService.getActiveProfile = async () => null;
+	try {
+		const nullProfileRejected = await mergeHarness.coordinator.manualBindCommitSha(prHeadForMerge);
+		assert.equal(nullProfileRejected.kind, 'reconciliation-required');
+		assert.equal(mergeHarness.remote.requests.length, mergeReqsBeforeNull);
+		const preservedRec = await mergeHarness.indexService.getRecord(notePath, prProfile.profileId);
+		assert.equal(preservedRec?.pendingPublish?.intentId, 'intent-pr-merge-9');
+	} finally {
+		mergeHarness.siteProfileService.getActiveProfile = originalGetActiveProfile;
+	}
+
+	const mergedBound = await mergeHarness.coordinator.manualBindCommitSha(prHeadForMerge);
+	assert.equal(mergedBound.kind, 'completed');
+	if (mergedBound.kind === 'completed') {
+		assert.equal(mergedBound.result.updatedRecord?.pendingPublish, undefined);
+		assert.equal(mergedBound.result.updatedRecord?.lastMergedBlobSha, mergedBlob);
+		assert.equal(mergedBound.result.updatedRecord?.lastSubmittedBlobSha, mergedBlob);
+		assert.equal(mergedBound.result.updatedRecord?.lastCommitSha, mergeCommitSha);
+		assert.equal(mergedBound.result.updatedRecord?.lastPrNumber, null);
+		assert.equal(mergedBound.result.updatedRecord?.prBranch, null);
+		assert.equal(mergedBound.result.updatedRecord?.prHeadSha, null);
+	}
+});
+
+test('G2: dependency hygiene, missing CSS state classes, status contrast tokens, and disabled-action aria-describedby contracts', () => {
+	const root = process.cwd();
+	const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')) as {
+		dependencies?: Record<string, string>;
+		devDependencies?: Record<string, string>;
+	};
+	assert.equal(pkg.devDependencies?.['js-yaml'], '4.3.1');
+	assert.equal(pkg.dependencies?.['js-yaml'], undefined);
+
+	const stylesText = readFileSync(path.join(root, 'styles.css'), 'utf8');
+	assert.equal(stylesText.includes('.baukasten-press .bp-banner--neutral'), true);
+	assert.equal(stylesText.includes('.baukasten-press .bp-panel--highlight'), true);
+	assert.equal(stylesText.includes('.baukasten-press .bp-advisory-box'), true);
+	assert.equal(stylesText.includes('.baukasten-press .bp-path-label'), true);
+	assert.equal(stylesText.includes('.baukasten-press .bp-diag-code'), true);
+	assert.equal(stylesText.includes('prefers-color-scheme'), false);
+	assert.equal(/(?:^|[^a-zA-Z0-9_.-])(:root|body|\.theme-dark|\.theme-light)\b/.test(stylesText), false);
+	assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(stylesText), false);
+	for (const selector of collectStyleRuleSelectors(stylesText)) {
+		assert.equal(
+			selector.startsWith('.baukasten-press'),
+			true,
+			`Expected selector "${selector}" to start with ".baukasten-press"`,
+		);
+	}
+
+	const workspaceSource = readFileSync(path.join(root, 'src', 'ui', 'workspace-view.ts'), 'utf8');
+	assert.equal(workspaceSource.includes('bp-primary-action-disabled-reason'), true);
+	assert.equal(workspaceSource.includes("setAttribute('aria-describedby', 'bp-primary-action-disabled-reason')"), true);
+
+	const modalsSource = readFileSync(path.join(root, 'src', 'ui', 'modals.ts'), 'utf8');
+	assert.equal(modalsSource.includes('bp-private-link-disabled-reason'), true);
+	assert.equal(modalsSource.includes("setAttribute('aria-describedby', 'bp-private-link-disabled-reason')"), true);
+	assert.equal(modalsSource.includes('bp-confirm-overwrite-disabled-reason'), true);
+	assert.equal(modalsSource.includes("setAttribute('aria-describedby', 'bp-confirm-overwrite-disabled-reason')"), true);
+
+	const settingsSource = readFileSync(path.join(root, 'src', 'ui', 'settings-tab.ts'), 'utf8');
+	assert.equal(settingsSource.includes('bp-settings-corrupted-reason'), true);
+	assert.equal(settingsSource.includes("button.buttonEl.setAttribute('aria-describedby', 'bp-settings-corrupted-reason')"), true);
 });

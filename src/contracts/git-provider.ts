@@ -207,12 +207,34 @@ export type ManualReconcileOutcome =
 		readonly retryable: boolean;
 	};
 
+export interface VerifiedCommitPullRequest {
+	readonly prNumber: number;
+	readonly state: 'open' | 'closed';
+	readonly merged: boolean;
+	readonly headRef: string;
+	readonly headSha: GitCommitSha1;
+	readonly baseRef: string;
+	readonly mergeCommitSha: GitCommitSha1 | null;
+	readonly mergedBlobSha: GitBlobSha1 | null;
+}
+
+export interface PendingCommitVerificationContext {
+	readonly intentId: string;
+	readonly publishMode: 'direct' | 'pr';
+	readonly targetRepo: string;
+	readonly targetBranch: string;
+	readonly prBranch: string | null;
+	readonly expectedPrNumber: number | null;
+	readonly baseCommitSha: GitCommitSha1 | null;
+}
+
 export type CommitVerificationResult =
 	| {
 		readonly ok: true;
 		readonly commitSha: GitCommitSha1;
 		readonly blobSha: GitBlobSha1 | null;
 		readonly commitUrl: string | null;
+		readonly associatedPr?: VerifiedCommitPullRequest | null;
 	}
 	| {
 		readonly ok: false;

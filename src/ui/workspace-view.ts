@@ -155,10 +155,12 @@ export class PublishingWorkspaceView extends ItemView {
 		}
 
 		if (primary.disabled && primary.disabledReason) {
-			actionCol.createEl('p', {
+			const disabledReasonEl = actionCol.createEl('p', {
 				text: primary.disabledReason,
 				cls: 'bp-disabled-reason',
 			});
+			disabledReasonEl.id = 'bp-primary-action-disabled-reason';
+			primaryBtn.setAttribute('aria-describedby', 'bp-primary-action-disabled-reason');
 		}
 	}
 

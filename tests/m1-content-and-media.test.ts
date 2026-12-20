@@ -21,7 +21,6 @@ import {
 	detectImageFormat,
 	findJpegStartOfScanOffset,
 	hasMalformedJpegExifHeader,
-	hasStrippableJpegMetadataMarker,
 	parseJpegExifOrientationStrict,
 	parsePngExifOrientationStrict,
 	readJpegDimensions,
@@ -1125,7 +1124,9 @@ test('Wave 5C: JPEG header-only lossless strip matches transformExif byte-for-by
 	});
 	const sosOffset = findJpegStartOfScanOffset(stdJpg);
 	assert.ok(sosOffset !== null && sosOffset > 2);
-	assert.equal(hasStrippableJpegMetadataMarker(stdJpg, sosOffset), false);
+	const stdScan = scanJpegStructure(stdJpg);
+	assert.equal(stdScan.valid, true);
+	assert.equal(stdScan.strippableMarkerCount, 1);
 
 	const expectedStd = await transformExif(stdJpg);
 	const stdRes = await mediaPipeline.processAssets(
@@ -1141,8 +1142,11 @@ test('Wave 5C: JPEG header-only lossless strip matches transformExif byte-for-by
 	assert.equal(stdRes.ok, true);
 	assert.equal(stdRes.assets.length, 1);
 	assert.deepEqual(stdRes.assets[0]?.outputBytes, expectedStd);
+	const stdOut = stdRes.assets[0]?.outputBytes;
+	assert.ok(stdOut);
+	assert.equal(scanJpegStructure(stdOut).strippableMarkerCount, 0);
 
-	// 2. JPEG with a COM marker (0xFF 0xFE) injected after SOS before EOI: must detect and fall back to full transformExif.
+	// 2. JPEG with a COM marker (0xFF 0xFE) injected after SOS before EOI: must detect and strip cleanly.
 	const comPayload = new TextEncoder().encode('PostSosComment');
 	const comSegment = concatBytes([
 		new Uint8Array([0xff, 0xfe]),
@@ -1156,7 +1160,9 @@ test('Wave 5C: JPEG header-only lossless strip matches transformExif byte-for-by
 	]);
 	const postSosOffset = findJpegStartOfScanOffset(postSosJpg);
 	assert.equal(postSosOffset, sosOffset);
-	assert.equal(hasStrippableJpegMetadataMarker(postSosJpg, postSosOffset ?? 0), true);
+	const postSosScan = scanJpegStructure(postSosJpg);
+	assert.equal(postSosScan.valid, true);
+	assert.equal(postSosScan.strippableMarkerCount, 2);
 
 	const expectedPostSos = await transformExif(postSosJpg);
 	const postSosRes = await mediaPipeline.processAssets(
@@ -1172,7 +1178,10 @@ test('Wave 5C: JPEG header-only lossless strip matches transformExif byte-for-by
 	assert.equal(postSosRes.ok, true);
 	assert.equal(postSosRes.assets.length, 1);
 	assert.deepEqual(postSosRes.assets[0]?.outputBytes, expectedPostSos);
-	assert.equal(new TextDecoder('latin1').decode(postSosRes.assets[0]?.outputBytes).includes('PostSosComment'), false);
+	const postSosOut = postSosRes.assets[0]?.outputBytes;
+	assert.ok(postSosOut);
+	assert.equal(scanJpegStructure(postSosOut).strippableMarkerCount, 0);
+	assert.equal(new TextDecoder('latin1').decode(postSosOut).includes('PostSosComment'), false);
 
 	// 3. Truncated / non-JPEG inputs return null from findJpegStartOfScanOffset.
 	assert.equal(findJpegStartOfScanOffset(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), null);
@@ -1478,4 +1487,94 @@ test('R3 Defects 1-3 (C-02): strict JPEG structural validation, >256 KiB orienta
 		assert.equal(fakeCanvas.width, 0);
 		assert.equal(fakeCanvas.height, 0);
 	}
+});
+
+test('G1.1: createBrowserCanvasImageRotator closes bitmap before toBlob, resets canvas before arrayBuffer, and avoids copying full-length ArrayBuffer input', async () => {
+	const validBase = buildJpegFixture({ width: 16, height: 12 });
+	const expectedOutput = buildJpegFixture({ width: 12, height: 16 });
+	const events: string[] = [];
+	let bitmapClosed = false;
+	let canvasDimsInArrayBuffer: { width: number; height: number } | null = null;
+	let decodedInputBytes: Uint8Array | null = null;
+
+	const fakeCanvas = {
+		width: 0,
+		height: 0,
+		getContext: () => ({
+			drawImage: () => {
+				events.push('drawImage');
+				assert.equal(bitmapClosed, false);
+			},
+		}),
+		toBlob: (callback: (blob: Blob | null) => void) => {
+			events.push('toBlob:start');
+			assert.equal(bitmapClosed, true, 'bitmap must be closed before canvas.toBlob() starts');
+			const fakeBlob = {
+				arrayBuffer: async () => {
+					events.push('arrayBuffer');
+					canvasDimsInArrayBuffer = { width: fakeCanvas.width, height: fakeCanvas.height };
+					return expectedOutput.slice().buffer;
+				},
+			};
+			callback(fakeBlob as unknown as Blob);
+		},
+	};
+
+	const rotator = createBrowserCanvasImageRotator(
+		() => fakeCanvas as unknown as HTMLCanvasElement,
+		async (source) => {
+			decodedInputBytes = new Uint8Array(await source.arrayBuffer());
+			return {
+				width: 16,
+				height: 12,
+				close: () => {
+					bitmapClosed = true;
+					events.push('bitmap.close');
+				},
+			} as unknown as ImageBitmap;
+		},
+	);
+
+	// Full-length Uint8Array<ArrayBuffer>
+	const rotated = await rotator.rotateUpright(validBase, 'image/jpeg');
+	assert.deepEqual(events, ['drawImage', 'bitmap.close', 'toBlob:start', 'arrayBuffer']);
+	assert.deepEqual(canvasDimsInArrayBuffer, { width: 0, height: 0 });
+	assert.deepEqual(decodedInputBytes, validBase);
+	assert.deepEqual(rotated, expectedOutput);
+
+	// Non-zero byteOffset subarray must copy only its slice
+	events.length = 0;
+	bitmapClosed = false;
+	canvasDimsInArrayBuffer = null;
+	decodedInputBytes = null;
+	const padded = new Uint8Array(validBase.byteLength + 10);
+	padded.fill(0xaa);
+	padded.set(validBase, 4);
+	const sliceView = padded.subarray(4, 4 + validBase.byteLength);
+
+	const rotatedSlice = await rotator.rotateUpright(sliceView, 'image/jpeg');
+	assert.deepEqual(events, ['drawImage', 'bitmap.close', 'toBlob:start', 'arrayBuffer']);
+	assert.deepEqual(canvasDimsInArrayBuffer, { width: 0, height: 0 });
+	assert.deepEqual(decodedInputBytes, validBase);
+	assert.deepEqual(rotatedSlice, expectedOutput);
+
+	// WARNING-1: if createCanvas() throws, decoded bitmap must still be closed.
+	let throwBitmapClosed = false;
+	const throwingRotator = createBrowserCanvasImageRotator(
+		() => {
+			throw new Error('Canvas creation failed');
+		},
+		async () => ({
+			width: 16,
+			height: 12,
+			close: () => {
+				throwBitmapClosed = true;
+			},
+		}) as unknown as ImageBitmap,
+	);
+	await assert.rejects(
+		() => throwingRotator.rotateUpright(validBase, 'image/jpeg'),
+		/Canvas creation failed/,
+	);
+	assert.equal(throwBitmapClosed, true);
 });

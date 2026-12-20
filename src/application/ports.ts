@@ -2,6 +2,7 @@ import type {
 	CommitVerificationResult,
 	GitHubPublishPayload,
 	ManualReconcileOutcome,
+	PendingCommitVerificationContext,
 	PublishExecutionResult,
 	RemoteSyncStatus,
 	RepositoryAccessCheckResult,
@@ -99,6 +100,7 @@ export interface GitProviderPort {
 		token: string,
 		remotePath: PosixRelativePath,
 		existingRecord: PublicationIndexRecordV1 | null,
+		candidateAssetPaths?: readonly PosixRelativePath[],
 	): Promise<RemoteSyncStatus>;
 	publish(payload: GitHubPublishPayload, token: string): Promise<PublishExecutionResult>;
 	reconcilePending(
@@ -111,6 +113,7 @@ export interface GitProviderPort {
 		token: string,
 		commitSha: GitCommitSha1,
 		remotePath: PosixRelativePath,
+		pendingContext?: PendingCommitVerificationContext,
 	): Promise<CommitVerificationResult>;
 }
 
