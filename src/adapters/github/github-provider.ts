@@ -939,96 +939,124 @@ export class GitHubProvider implements GitProviderPort {
 
 		try {
 			const slug = parseRepoSlug(pending.targetRepo);
-			const historyUrl = `https://github.com/${slug.owner}/${slug.repo}/commits/${encodePathSegments(activeBranch)}`;
-			const currentHeadSha = await this.getBranchHeadSha(slug, activeBranch, validatedToken.token);
-			if (currentHeadSha === null) {
-				return {
-					status: 'not-found-cleared',
-					reason: pending.publishMode === 'pr'
-						? 'Pending pull request branch does not exist on GitHub.'
-						: 'Target branch does not exist on GitHub.',
-					updatedAt: this.clock.nowIso(),
-				};
+			const candidateBranches: string[] = [activeBranch];
+			if (pending.publishMode === 'pr' && pending.prBranch !== null) {
+				const suffix = pending.intentId.replace(/[^A-Za-z0-9_-]+/g, '').slice(0, 8) || 'publish';
+				const fallbackBranch = `${pending.prBranch}-${suffix}`;
+				if (
+					!pending.prBranch.endsWith(`-${suffix}`)
+					&& fallbackBranch !== activeBranch
+					&& isValidGitBranchName(fallbackBranch)
+				) {
+					candidateBranches.push(fallbackBranch);
+				}
 			}
 
 			const baseCommitSha = pending.baseCommitSha ?? null;
-			if (baseCommitSha !== null && currentHeadSha === baseCommitSha) {
-				return {
-					status: 'not-found-cleared',
-					reason: 'Remote branch head still matches the pre-publish base commit.',
-					updatedAt: this.clock.nowIso(),
-				};
-			}
-
 			const marker = `Baukasten-Publish-Id: ${pending.intentId}`;
+			const startedAtMs = Date.parse(pending.startedAt);
+			const cutoffMs = Number.isFinite(startedAtMs)
+				? startedAtMs - RECONCILE_LOOKBACK_GRACE_MS
+				: Number.NEGATIVE_INFINITY;
+
 			let matchedCommitSha: GitCommitSha1 | null = null;
+			let matchedBranch: string = activeBranch;
 			let pagesFetched = 0;
 			let commitsScanned = 0;
-			let definitivelyExhausted = false;
+			let sawExistingBranch = false;
+			let sawMovedBranch = false;
+			let anyBranchInconclusive = false;
 
-			if (baseCommitSha !== null) {
-				const compareResult = await this.tryCompareCommits(slug, baseCommitSha, currentHeadSha, validatedToken.token);
-				if (compareResult !== null && compareResult.aheadBy <= MAX_COMPARE_AHEAD_BY) {
-					commitsScanned += compareResult.commits.length;
-					for (const item of compareResult.commits) {
-						if (item.message.includes(marker)) {
-							matchedCommitSha = item.sha;
+			for (const candidateBranch of candidateBranches) {
+				const currentHeadSha = await this.getBranchHeadSha(slug, candidateBranch, validatedToken.token);
+				if (currentHeadSha === null) {
+					continue;
+				}
+				sawExistingBranch = true;
+
+				if (baseCommitSha !== null && currentHeadSha === baseCommitSha) {
+					continue;
+				}
+				sawMovedBranch = true;
+
+				let branchDefinitivelyExhausted = false;
+				if (baseCommitSha !== null) {
+					const compareResult = await this.tryCompareCommits(slug, baseCommitSha, currentHeadSha, validatedToken.token);
+					if (compareResult !== null && compareResult.aheadBy <= MAX_COMPARE_AHEAD_BY) {
+						commitsScanned += compareResult.commits.length;
+						for (const item of compareResult.commits) {
+							if (item.message.includes(marker)) {
+								matchedCommitSha = item.sha;
+								matchedBranch = candidateBranch;
+								break;
+							}
+						}
+						if (matchedCommitSha === null && (compareResult.status === 'ahead' || compareResult.status === 'identical')) {
+							branchDefinitivelyExhausted = true;
+						}
+					}
+				}
+
+				if (matchedCommitSha === null && !branchDefinitivelyExhausted) {
+					let stoppedEarly = false;
+					for (let page = 1; page <= MAX_RECONCILE_PAGES; page += 1) {
+						const pageCommits = await this.listBranchCommitsPage(
+							slug,
+							candidateBranch,
+							page,
+							RECONCILE_PER_PAGE,
+							validatedToken.token,
+						);
+						pagesFetched += 1;
+
+						for (const item of pageCommits) {
+							commitsScanned += 1;
+							if (baseCommitSha !== null && item.sha === baseCommitSha) {
+								stoppedEarly = true;
+								break;
+							}
+							if (item.message.includes(marker)) {
+								matchedCommitSha = item.sha;
+								matchedBranch = candidateBranch;
+								break;
+							}
+							if (item.committerDateMs !== null && item.committerDateMs < cutoffMs) {
+								stoppedEarly = true;
+								break;
+							}
+						}
+
+						if (matchedCommitSha !== null || stoppedEarly || pageCommits.length < RECONCILE_PER_PAGE) {
+							if (matchedCommitSha === null && (stoppedEarly || pageCommits.length < RECONCILE_PER_PAGE)) {
+								branchDefinitivelyExhausted = true;
+							}
 							break;
 						}
 					}
-					if (matchedCommitSha === null && (compareResult.status === 'ahead' || compareResult.status === 'identical')) {
-						definitivelyExhausted = true;
-					}
+				}
+
+				if (matchedCommitSha !== null) {
+					break;
+				}
+				if (!branchDefinitivelyExhausted) {
+					anyBranchInconclusive = true;
 				}
 			}
 
-			if (matchedCommitSha === null && !definitivelyExhausted) {
-				const startedAtMs = Date.parse(pending.startedAt);
-				const cutoffMs = Number.isFinite(startedAtMs)
-					? startedAtMs - RECONCILE_LOOKBACK_GRACE_MS
-					: Number.NEGATIVE_INFINITY;
-
-				let stoppedEarly = false;
-				for (let page = 1; page <= MAX_RECONCILE_PAGES; page += 1) {
-					const pageCommits = await this.listBranchCommitsPage(
-						slug,
-						activeBranch,
-						page,
-						RECONCILE_PER_PAGE,
-						validatedToken.token,
-					);
-					pagesFetched += 1;
-
-					for (const item of pageCommits) {
-						commitsScanned += 1;
-						if (baseCommitSha !== null && item.sha === baseCommitSha) {
-							stoppedEarly = true;
-							break;
-						}
-						if (item.message.includes(marker)) {
-							matchedCommitSha = item.sha;
-							break;
-						}
-						if (item.committerDateMs !== null && item.committerDateMs < cutoffMs) {
-							stoppedEarly = true;
-							break;
-						}
-					}
-
-					if (matchedCommitSha !== null || stoppedEarly || pageCommits.length < RECONCILE_PER_PAGE) {
-						if (matchedCommitSha === null && (stoppedEarly || pageCommits.length < RECONCILE_PER_PAGE)) {
-							definitivelyExhausted = true;
-						}
-						break;
-					}
-				}
-			}
+			const historyUrl = `https://github.com/${slug.owner}/${slug.repo}/commits/${encodePathSegments(matchedBranch)}`;
 
 			if (matchedCommitSha === null) {
-				if (definitivelyExhausted) {
+				if (!anyBranchInconclusive) {
+					const reason = !sawExistingBranch
+						? (pending.publishMode === 'pr'
+							? 'Pending pull request branch does not exist on GitHub.'
+							: 'Target branch does not exist on GitHub.')
+						: !sawMovedBranch
+							? 'Remote branch head still matches the pre-publish base commit.'
+							: 'Pending publish intent trailer was not found in remote history.';
 					return {
 						status: 'not-found-cleared',
-						reason: 'Pending publish intent trailer was not found in remote history.',
+						reason,
 						updatedAt: this.clock.nowIso(),
 					};
 				}
@@ -1042,35 +1070,80 @@ export class GitHubProvider implements GitProviderPort {
 				};
 			}
 
-			const committedFile = await this.getRemoteFileAtRef(slug, pending.remotePath, matchedCommitSha, validatedToken.token);
-			const blobSha = committedFile?.blobSha ?? pending.expectedBlobSha;
-
 			if (pending.publishMode === 'direct') {
+				const committedFile = await this.getRemoteFileAtRef(slug, pending.remotePath, matchedCommitSha, validatedToken.token);
+				if (committedFile === null) {
+					return {
+						status: 'unresolved-reconciliation-required',
+						reason: `Matched commit ${matchedCommitSha.slice(0, 8)} does not contain "${pending.remotePath}"; cannot verify remote baseline blob SHA.`,
+						historyUrl,
+						pagesFetched,
+						commitsScanned,
+						updatedAt: this.clock.nowIso(),
+					};
+				}
 				return {
 					status: 'committed-and-merged',
 					commitSha: matchedCommitSha,
-					blobSha,
+					blobSha: committedFile.blobSha,
 					updatedAt: this.clock.nowIso(),
 				};
 			}
 
-			const matchedPr = await this.findPullRequestForHead(slug, activeBranch, validatedToken.token);
+			const matchedPr = await this.findPullRequestForHead(slug, matchedBranch, validatedToken.token);
 			if (matchedPr !== null && matchedPr.state === 'open') {
+				const committedFile = await this.getRemoteFileAtRef(slug, pending.remotePath, matchedCommitSha, validatedToken.token);
+				if (committedFile === null) {
+					return {
+						status: 'unresolved-reconciliation-required',
+						reason: `Matched PR commit ${matchedCommitSha.slice(0, 8)} does not contain "${pending.remotePath}"; cannot verify remote blob SHA.`,
+						historyUrl,
+						pagesFetched,
+						commitsScanned,
+						updatedAt: this.clock.nowIso(),
+					};
+				}
 				return {
 					status: 'pr-open',
 					prNumber: matchedPr.number,
-					prBranch: activeBranch,
+					prBranch: matchedBranch,
 					prHeadSha: matchedCommitSha,
-					blobSha,
+					blobSha: committedFile.blobSha,
 					updatedAt: this.clock.nowIso(),
 				};
 			}
 			if (matchedPr !== null && matchedPr.merged) {
+				if (matchedPr.mergeCommitSha === null) {
+					return {
+						status: 'unresolved-reconciliation-required',
+						reason: `Pull request #${matchedPr.number} is marked merged, but GitHub did not return a merge commit SHA.`,
+						historyUrl,
+						pagesFetched,
+						commitsScanned,
+						updatedAt: this.clock.nowIso(),
+					};
+				}
+				const mergedFile = await this.tryGetRemoteFileAtRefStrict(
+					slug,
+					pending.remotePath,
+					matchedPr.mergeCommitSha,
+					validatedToken.token,
+				);
+				if (mergedFile === null) {
+					return {
+						status: 'unresolved-reconciliation-required',
+						reason: `Merged pull request #${matchedPr.number} commit ${matchedPr.mergeCommitSha.slice(0, 8)} is unreachable or does not contain "${pending.remotePath}".`,
+						historyUrl,
+						pagesFetched,
+						commitsScanned,
+						updatedAt: this.clock.nowIso(),
+					};
+				}
 				return {
 					status: 'pr-merged',
 					prNumber: matchedPr.number,
-					commitSha: matchedPr.mergeCommitSha ?? matchedCommitSha,
-					blobSha,
+					commitSha: matchedPr.mergeCommitSha,
+					blobSha: mergedFile.blobSha,
 					updatedAt: this.clock.nowIso(),
 				};
 			}

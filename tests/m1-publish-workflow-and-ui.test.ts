@@ -1143,7 +1143,7 @@ test('Post-commit and manual SHA-bind index write errors recover cleanly without
 
 	const landedSha = harness3.remote.pushExternalCommit(
 		'main',
-		'src/content/blog/persist-fail.md',
+		'src/content/blog/persistfail.md',
 		'---\ntitle: Bind Fail\n---\n\nBody.\n',
 	);
 	harness3.failPrimaryWriteAfterCalls(0, () => new Error('Bind index lock timeout'));
@@ -1158,6 +1158,60 @@ test('Post-commit and manual SHA-bind index write errors recover cleanly without
 	assert.equal(bindCorruptErr.kind, 'index-corrupted');
 	if (bindCorruptErr.kind === 'index-corrupted') {
 		assert.ok(bindCorruptErr.actionError);
+	}
+});
+
+test('R3 Defect 5 & Hygiene: manualBindCommitSha rejects commits missing remotePath and setPendingPublish failure consumes confirmation session', async () => {
+	// 1. manualBindCommitSha must fail closed when the commit exists on GitHub but does not contain pendingPublish.remotePath.
+	const harness = createHarness();
+	const notePath = asPosixRelativePath('Notes/MissingPath.md');
+	harness.vault.notes.set(notePath, '---\ntitle: Missing Path\n---\n\nBody.\n');
+	await harness.coordinator.prepareCurrentNote(notePath);
+	const c1 = harness.coordinator.requestConfirmation();
+	harness.remote.failNextPatchRefAsTimeout = true;
+	for (let idx = 0; idx < 260; idx += 1) {
+		harness.remote.pushExternalCommit('main', 'README.md', `noise-miss-${idx}`, `Noise ${idx}`);
+	}
+	const unresolved = await harness.coordinator.executeConfirmedPublish(c1.session.sessionId);
+	assert.equal(unresolved.kind, 'reconciliation-required');
+
+	const unrelatedCommitSha = harness.remote.pushExternalCommit('main', 'README.md', 'Unrelated commit without note');
+	const rejectedBind = await harness.coordinator.manualBindCommitSha(unrelatedCommitSha);
+	assert.equal(rejectedBind.kind, 'reconciliation-required');
+	if (rejectedBind.kind === 'reconciliation-required') {
+		assert.match(rejectedBind.actionError ?? '', /does not contain "src\/content\/blog\/missingpath\.md"/i);
+	}
+
+	// 2. setPendingPublish failure consumes the single-use confirmation session so it cannot be replayed.
+	const harness2 = createHarness();
+	harness2.vault.notes.set(notePath, '---\ntitle: Wal Fail\n---\n\nBody.\n');
+	await harness2.coordinator.prepareCurrentNote(notePath);
+	const c2 = harness2.coordinator.requestConfirmation();
+	harness2.failPrimaryWriteAfterCalls(0, () => new Error('WAL write denied'));
+	const walFailState = await harness2.coordinator.executeConfirmedPublish(c2.session.sessionId);
+	assert.equal(walFailState.kind, 'error');
+	const replayCheck = harness2.confirmationRegistry.consume(c2.session.sessionId, {
+		profileId: 'default-astro',
+		destination: {
+			owner: 'horace',
+			repo: 'astro-blog',
+			targetBranch: 'main',
+			publishMode: 'direct',
+			contentDir: asPosixRelativePath('src/content/blog'),
+			assetsDir: asPosixRelativePath('src/assets/blog'),
+		},
+		snapshotHash: c2.snapshotHash,
+		artifactPins: [
+			{
+				repoPath: c2.remoteNotePath,
+				contentSha256: c2.snapshotHash,
+				gitBlobSha1: c2.noteBlobSha1,
+			},
+		],
+	});
+	assert.equal(replayCheck.ok, false);
+	if (!replayCheck.ok) {
+		assert.equal(replayCheck.code, 'already_consumed');
 	}
 });
 

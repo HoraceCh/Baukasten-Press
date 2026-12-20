@@ -288,50 +288,11 @@ function isJpegStandaloneMarker(marker: number): boolean {
 }
 
 export function readJpegDimensions(bytes: Uint8Array): { readonly width: number; readonly height: number } | null {
-	if (bytes.byteLength < 4 || u8(bytes, 0) !== 0xff || u8(bytes, 1) !== 0xd8) {
+	const scan = scanJpegStructure(bytes);
+	if (!scan.valid || scan.width === null || scan.height === null) {
 		return null;
 	}
-	let offset = 2;
-	while (offset < bytes.byteLength) {
-		if (u8(bytes, offset) !== 0xff) {
-			return null;
-		}
-		while (offset < bytes.byteLength && u8(bytes, offset) === 0xff) {
-			offset += 1;
-		}
-		if (offset >= bytes.byteLength) {
-			return null;
-		}
-		const marker = u8(bytes, offset);
-		offset += 1;
-
-		if (marker === 0xd9 || marker === 0xda) {
-			return null;
-		}
-		if (isJpegStandaloneMarker(marker)) {
-			continue;
-		}
-		if (offset + 2 > bytes.byteLength) {
-			return null;
-		}
-		const segmentLength = u16BE(bytes, offset);
-		if (segmentLength < 2 || offset + segmentLength > bytes.byteLength) {
-			return null;
-		}
-		if (isJpegSofMarker(marker)) {
-			if (segmentLength < 7) {
-				return null;
-			}
-			const height = u16BE(bytes, offset + 3);
-			const width = u16BE(bytes, offset + 5);
-			if (width === 0 || height === 0) {
-				return null;
-			}
-			return { width, height };
-		}
-		offset += segmentLength;
-	}
-	return null;
+	return { width: scan.width, height: scan.height };
 }
 
 type TiffOrientationParseResult =
@@ -395,44 +356,335 @@ function parseTiffExifOrientationStrict(tiffBytes: Uint8Array): TiffOrientationP
 	return { ok: true, orientation: orientation ?? 1 };
 }
 
-export function findJpegStartOfScanOffset(bytes: Uint8Array): number | null {
-	if (bytes.byteLength < 4 || u8(bytes, 0) !== 0xff || u8(bytes, 1) !== 0xd8) {
-		return null;
+const JPEG_ICC_PROFILE_PREFIX: readonly number[] = [
+	0x49, 0x43, 0x43, 0x5f, 0x50, 0x52, 0x4f, 0x46, 0x49, 0x4c, 0x45, 0x00,
+];
+
+function isJpegIccProfileApp2(bytes: Uint8Array, payloadStart: number, payloadLength: number): boolean {
+	if (payloadLength < JPEG_ICC_PROFILE_PREFIX.length + 3) {
+		return false;
 	}
+	for (let index = 0; index < JPEG_ICC_PROFILE_PREFIX.length; index += 1) {
+		if (u8(bytes, payloadStart + index) !== JPEG_ICC_PROFILE_PREFIX[index]) {
+			return false;
+		}
+	}
+	const chunkNumber = u8(bytes, payloadStart + JPEG_ICC_PROFILE_PREFIX.length);
+	const chunkCount = u8(bytes, payloadStart + JPEG_ICC_PROFILE_PREFIX.length + 1);
+	return chunkNumber >= 1 && chunkCount >= 1 && chunkNumber <= chunkCount;
+}
+
+function isStrippableJpegSegmentMarker(
+	marker: number,
+	bytes: Uint8Array,
+	payloadStart: number,
+	payloadLength: number,
+): boolean {
+	if (marker === 0xe1) {
+		return true;
+	}
+	if (marker === 0xe2) {
+		return !isJpegIccProfileApp2(bytes, payloadStart, payloadLength);
+	}
+	return (marker >= 0xe3 && marker <= 0xed) || marker === 0xef || marker === 0xfe;
+}
+
+function isPreservedJpegSegmentMarker(
+	marker: number,
+	bytes: Uint8Array,
+	payloadStart: number,
+	payloadLength: number,
+): boolean {
+	if (marker === 0xe2) {
+		return isJpegIccProfileApp2(bytes, payloadStart, payloadLength);
+	}
+	return (
+		marker === 0xe0
+		|| marker === 0xee
+		|| marker === 0xdb
+		|| marker === 0xc4
+		|| marker === 0xdd
+		|| marker === 0xcc
+		|| marker === 0xdc
+		|| marker === 0xde
+		|| marker === 0xdf
+	);
+}
+
+export interface JpegByteRange {
+	readonly start: number;
+	readonly end: number;
+}
+
+export interface JpegScanResult {
+	readonly valid: boolean;
+	readonly width: number | null;
+	readonly height: number | null;
+	readonly orientation: number;
+	readonly firstSosOffset: number | null;
+	readonly eoiEndOffset: number | null;
+	readonly hasTrailingBytesAfterEoi: boolean;
+	readonly strippableMarkerCount: number;
+	readonly keptRanges: readonly JpegByteRange[];
+	readonly error?: string;
+}
+
+function failJpegScan(error: string): JpegScanResult {
+	return {
+		valid: false,
+		width: null,
+		height: null,
+		orientation: 1,
+		firstSosOffset: null,
+		eoiEndOffset: null,
+		hasTrailingBytesAfterEoi: false,
+		strippableMarkerCount: 0,
+		keptRanges: [],
+		error,
+	};
+}
+
+function appendKeptRange(ranges: JpegByteRange[], start: number, end: number): void {
+	if (end <= start) {
+		return;
+	}
+	const prev = ranges[ranges.length - 1];
+	if (prev !== undefined && prev.end === start) {
+		ranges[ranges.length - 1] = { start: prev.start, end };
+		return;
+	}
+	ranges.push({ start, end });
+}
+
+export function scanJpegStructure(bytes: Uint8Array): JpegScanResult {
+	if (bytes.byteLength < 4 || u8(bytes, 0) !== 0xff || u8(bytes, 1) !== 0xd8) {
+		return failJpegScan('Missing or invalid JPEG SOI signature.');
+	}
+
+	const keptRanges: JpegByteRange[] = [];
+	appendKeptRange(keptRanges, 0, 2);
+
 	let offset = 2;
+	let sawSof = false;
+	let sawSos = false;
+	let width: number | null = null;
+	let height: number | null = null;
+	let firstSosOffset: number | null = null;
+	let exifApp1Count = 0;
+	let orientation = 1;
+	let strippableMarkerCount = 0;
+
 	while (offset < bytes.byteLength) {
 		if (u8(bytes, offset) !== 0xff) {
-			return null;
+			return failJpegScan('Expected JPEG marker prefix 0xFF.');
 		}
 		const markerStart = offset;
 		while (offset < bytes.byteLength && u8(bytes, offset) === 0xff) {
 			offset += 1;
 		}
 		if (offset >= bytes.byteLength) {
-			return null;
+			return failJpegScan('Unexpected EOF after JPEG marker prefix.');
 		}
 		const marker = u8(bytes, offset);
 		offset += 1;
 
-		if (marker === 0xda) {
-			return markerStart;
+		if (marker === 0x00) {
+			return failJpegScan('Unexpected stuffed 0xFF 0x00 byte outside JPEG entropy scan.');
 		}
+		if (marker === 0xd8) {
+			return failJpegScan('Unexpected nested JPEG SOI marker.');
+		}
+
 		if (marker === 0xd9) {
-			return null;
+			if (!sawSof || !sawSos) {
+				return failJpegScan('JPEG reached EOI before required SOF and SOS markers.');
+			}
+			appendKeptRange(keptRanges, markerStart, offset);
+			return {
+				valid: true,
+				width,
+				height,
+				orientation,
+				firstSosOffset,
+				eoiEndOffset: offset,
+				hasTrailingBytesAfterEoi: offset < bytes.byteLength,
+				strippableMarkerCount,
+				keptRanges,
+			};
 		}
+
 		if (isJpegStandaloneMarker(marker)) {
+			appendKeptRange(keptRanges, markerStart, offset);
 			continue;
 		}
+
 		if (offset + 2 > bytes.byteLength) {
-			return null;
+			return failJpegScan('Truncated JPEG segment length.');
 		}
 		const segmentLength = u16BE(bytes, offset);
 		if (segmentLength < 2 || offset + segmentLength > bytes.byteLength) {
-			return null;
+			return failJpegScan('JPEG segment length is invalid or exceeds available bytes.');
 		}
-		offset += segmentLength;
+
+		const payloadStart = offset + 2;
+		const payloadLength = segmentLength - 2;
+		const segmentEnd = offset + segmentLength;
+
+		if (isJpegSofMarker(marker)) {
+			if (segmentLength < 8) {
+				return failJpegScan('JPEG SOF segment is truncated.');
+			}
+			const sofHeight = u16BE(bytes, offset + 3);
+			const sofWidth = u16BE(bytes, offset + 5);
+			if (sofWidth === 0 || sofHeight === 0) {
+				return failJpegScan('JPEG SOF dimensions are invalid.');
+			}
+			width = width === null ? sofWidth : Math.max(width, sofWidth);
+			height = height === null ? sofHeight : Math.max(height, sofHeight);
+			sawSof = true;
+			appendKeptRange(keptRanges, markerStart, segmentEnd);
+			offset = segmentEnd;
+			continue;
+		}
+
+		if (marker === 0xda) {
+			if (!sawSof) {
+				return failJpegScan('JPEG SOS marker appeared before SOF marker.');
+			}
+			if (segmentLength < 6) {
+				return failJpegScan('JPEG SOS header is truncated.');
+			}
+			if (firstSosOffset === null) {
+				firstSosOffset = markerStart;
+			}
+			sawSos = true;
+
+			let scanPos = segmentEnd;
+			let nextMarkerOffset = -1;
+			while (scanPos < bytes.byteLength) {
+				if (u8(bytes, scanPos) !== 0xff) {
+					scanPos += 1;
+					continue;
+				}
+				const ffStart = scanPos;
+				scanPos += 1;
+				if (scanPos >= bytes.byteLength) {
+					return failJpegScan('Unexpected EOF inside JPEG entropy scan.');
+				}
+				const next = u8(bytes, scanPos);
+				if (next === 0x00) {
+					scanPos += 1;
+					continue;
+				}
+				if (next >= 0xd0 && next <= 0xd7) {
+					scanPos += 1;
+					continue;
+				}
+				if (next === 0xff) {
+					while (scanPos < bytes.byteLength && u8(bytes, scanPos) === 0xff) {
+						scanPos += 1;
+					}
+					if (scanPos >= bytes.byteLength) {
+						return failJpegScan('Unexpected EOF after fill bytes in JPEG entropy scan.');
+					}
+					const code = u8(bytes, scanPos);
+					if (code === 0x00) {
+						return failJpegScan('Invalid 0xFF fill sequence followed by 0x00 in JPEG entropy scan.');
+					}
+					if (code >= 0xd0 && code <= 0xd7) {
+						scanPos += 1;
+						continue;
+					}
+					nextMarkerOffset = ffStart;
+					break;
+				}
+				nextMarkerOffset = ffStart;
+				break;
+			}
+
+			if (nextMarkerOffset < 0) {
+				return failJpegScan('JPEG entropy scan reached EOF without terminating marker.');
+			}
+			appendKeptRange(keptRanges, markerStart, nextMarkerOffset);
+			offset = nextMarkerOffset;
+			continue;
+		}
+
+		if (marker === 0xe1) {
+			if (
+				payloadLength >= 4
+				&& u8(bytes, payloadStart) === 0x45
+				&& u8(bytes, payloadStart + 1) === 0x78
+				&& u8(bytes, payloadStart + 2) === 0x69
+				&& u8(bytes, payloadStart + 3) === 0x66
+			) {
+				if (
+					payloadLength < 6
+					|| u8(bytes, payloadStart + 4) !== 0x00
+					|| u8(bytes, payloadStart + 5) !== 0x00
+				) {
+					return failJpegScan('Malformed JPEG APP1 Exif header.');
+				}
+				exifApp1Count += 1;
+				if (exifApp1Count > 1) {
+					return failJpegScan('Duplicate JPEG APP1 Exif segments are not permitted.');
+				}
+				const tiffBytes = bytes.subarray(payloadStart + 6, segmentEnd);
+				const parsed = parseTiffExifOrientationStrict(tiffBytes);
+				if (!parsed.ok) {
+					return failJpegScan(parsed.error);
+				}
+				orientation = parsed.orientation;
+			}
+			strippableMarkerCount += 1;
+			offset = segmentEnd;
+			continue;
+		}
+
+		if (isStrippableJpegSegmentMarker(marker, bytes, payloadStart, payloadLength)) {
+			strippableMarkerCount += 1;
+		} else if (isPreservedJpegSegmentMarker(marker, bytes, payloadStart, payloadLength)) {
+			appendKeptRange(keptRanges, markerStart, segmentEnd);
+		} else {
+			return failJpegScan(`Unsupported or reserved JPEG marker 0x${marker.toString(16).toUpperCase().padStart(2, '0')}.`);
+		}
+		offset = segmentEnd;
 	}
-	return null;
+
+	return failJpegScan('JPEG stream reached unexpected EOF without EOI marker.');
+}
+
+export function parseJpegExifOrientationStrict(bytes: Uint8Array): TiffOrientationParseResult {
+	const scan = scanJpegStructure(bytes);
+	if (!scan.valid) {
+		return { ok: false, error: scan.error ?? 'Invalid JPEG structure.' };
+	}
+	return { ok: true, orientation: scan.orientation };
+}
+
+export function stripJpegMetadataLossless(bytes: Uint8Array): Uint8Array | null {
+	const scan = scanJpegStructure(bytes);
+	if (!scan.valid) {
+		return null;
+	}
+
+	let totalLength = 0;
+	for (const range of scan.keptRanges) {
+		totalLength += range.end - range.start;
+	}
+
+	const output = new Uint8Array(totalLength);
+	let writeOffset = 0;
+	for (const range of scan.keptRanges) {
+		output.set(bytes.subarray(range.start, range.end), writeOffset);
+		writeOffset += range.end - range.start;
+	}
+	return output;
+}
+
+export function findJpegStartOfScanOffset(bytes: Uint8Array): number | null {
+	const scan = scanJpegStructure(bytes);
+	return scan.valid ? scan.firstSosOffset : null;
 }
 
 export function hasStrippableJpegMetadataMarker(bytes: Uint8Array, startOffset: number): boolean {
@@ -448,65 +700,7 @@ export function hasStrippableJpegMetadataMarker(bytes: Uint8Array, startOffset: 
 }
 
 export function hasMalformedJpegExifHeader(bytes: Uint8Array): boolean {
-	if (bytes.byteLength < 4 || u8(bytes, 0) !== 0xff || u8(bytes, 1) !== 0xd8) {
-		return true;
-	}
-	let offset = 2;
-	while (offset < bytes.byteLength) {
-		if (u8(bytes, offset) !== 0xff) {
-			return true;
-		}
-		while (offset < bytes.byteLength && u8(bytes, offset) === 0xff) {
-			offset += 1;
-		}
-		if (offset >= bytes.byteLength) {
-			return true;
-		}
-		const marker = u8(bytes, offset);
-		offset += 1;
-
-		if (marker === 0xd9 || marker === 0xda) {
-			return false;
-		}
-		if (isJpegStandaloneMarker(marker)) {
-			continue;
-		}
-		if (offset + 2 > bytes.byteLength) {
-			return true;
-		}
-		const segmentLength = u16BE(bytes, offset);
-		if (segmentLength < 2 || offset + segmentLength > bytes.byteLength) {
-			return true;
-		}
-
-		if (marker === 0xe1) {
-			const payloadStart = offset + 2;
-			const payloadLength = segmentLength - 2;
-			if (
-				payloadLength >= 4
-				&& u8(bytes, payloadStart) === 0x45
-				&& u8(bytes, payloadStart + 1) === 0x78
-				&& u8(bytes, payloadStart + 2) === 0x69
-				&& u8(bytes, payloadStart + 3) === 0x66
-			) {
-				if (
-					payloadLength < 6
-					|| u8(bytes, payloadStart + 4) !== 0x00
-					|| u8(bytes, payloadStart + 5) !== 0x00
-				) {
-					return true;
-				}
-				const tiffBytes = bytes.subarray(payloadStart + 6, offset + segmentLength);
-				const parsed = parseTiffExifOrientationStrict(tiffBytes);
-				if (!parsed.ok) {
-					return true;
-				}
-			}
-		}
-
-		offset += segmentLength;
-	}
-	return false;
+	return !parseJpegExifOrientationStrict(bytes).ok;
 }
 
 export function parsePngExifOrientationStrict(bytes: Uint8Array): TiffOrientationParseResult {

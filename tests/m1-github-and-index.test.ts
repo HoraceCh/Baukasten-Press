@@ -1036,3 +1036,225 @@ test('SiteProfileService fails closed on corrupted data, preserves legacyQueueAr
 	assert.equal(await service.getActiveProfile(), null);
 	await assert.rejects(() => service.saveProfile(profile), /corrupted/i);
 });
+
+test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallback PR branch, refuses expectedBlobSha fabrication, and reads pr-merged strictly from merge_commit_sha', async () => {
+	const registry = new ConfirmationSessionRegistry(() => T0);
+	const remotePath = asPosixRelativePath('src/content/blog/hello.md');
+	const prProfile = makeProfile({ publishMode: 'pr' });
+	const directProfile = makeProfile({ publishMode: 'direct' });
+	const intentId = '12345678-aaaa-4bbb-8ccc-dddddddddddd';
+
+	// Defect 4a: Primary PR branch collides with unrelated history, while deterministic fallback branch baukasten/hello-12345678 has our commit but no PR yet -> must NOT return not-found-cleared.
+	const fallbackUnresolvedTransport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/baukasten/hello')) {
+			return makeResponse(200, { object: { sha: COMMIT_TARGET_ADV } });
+		}
+		if (req.url.endsWith(`/compare/${COMMIT_BASE}...${COMMIT_TARGET_ADV}`)) {
+			return makeResponse(200, {
+				status: 'ahead',
+				ahead_by: 1,
+				commits: [{ sha: COMMIT_TARGET_ADV, commit: { message: 'Unrelated colliding branch commit' } }],
+			});
+		}
+		if (req.url.endsWith('/git/ref/heads/baukasten/hello-12345678')) {
+			return makeResponse(200, { object: { sha: COMMIT_PR_HEAD } });
+		}
+		if (req.url.endsWith(`/compare/${COMMIT_BASE}...${COMMIT_PR_HEAD}`)) {
+			return makeResponse(200, {
+				status: 'ahead',
+				ahead_by: 1,
+				commits: [{ sha: COMMIT_PR_HEAD, commit: { message: `Publish\n\nBaukasten-Publish-Id: ${intentId}` } }],
+			});
+		}
+		if (req.url.includes('/pulls?head=horace%3Abaukasten%2Fhello-12345678')) {
+			return makeResponse(200, []);
+		}
+		throw new Error(`Unexpected: ${req.method} ${req.url}`);
+	});
+	const fallbackPendingRecord = makeFakeRecord({
+		pendingPublish: {
+			intentId,
+			publishMode: 'pr',
+			targetRepo: prProfile.targetRepo,
+			targetBranch: prProfile.targetBranch,
+			remotePath,
+			expectedBlobSha: BLOB_DRIFT,
+			snapshotHash: SHA_SNAP,
+			prBranch: 'baukasten/hello',
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	});
+	const fallbackProvider = new GitHubProvider(fallbackUnresolvedTransport, makeFixedClock(), registry);
+	const fallbackUnresolved = await fallbackProvider.reconcilePending(prProfile, VALID_PAT, fallbackPendingRecord);
+	assert.equal(fallbackUnresolved.status, 'unresolved-reconciliation-required');
+	if (fallbackUnresolved.status === 'unresolved-reconciliation-required') {
+		assert.equal(fallbackUnresolved.historyUrl.endsWith('/commits/baukasten/hello-12345678'), true);
+	}
+
+	// Defect 4b: Open PR on deterministic fallback branch reconciles to pr-open with fallback prBranch and verified remote blobSha.
+	const fallbackOpenPrTransport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/baukasten/hello')) {
+			return makeResponse(404, { message: 'Not Found' });
+		}
+		if (req.url.endsWith('/git/ref/heads/baukasten/hello-12345678')) {
+			return makeResponse(200, { object: { sha: COMMIT_PR_HEAD } });
+		}
+		if (req.url.endsWith(`/compare/${COMMIT_BASE}...${COMMIT_PR_HEAD}`)) {
+			return makeResponse(200, {
+				status: 'ahead',
+				ahead_by: 1,
+				commits: [{ sha: COMMIT_PR_HEAD, commit: { message: `Publish\n\nBaukasten-Publish-Id: ${intentId}` } }],
+			});
+		}
+		if (req.url.includes('/pulls?head=horace%3Abaukasten%2Fhello-12345678')) {
+			return makeResponse(200, [{ number: 77, state: 'open', merged: false, merge_commit_sha: null }]);
+		}
+		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_PR_HEAD}`)) {
+			return makeResponse(200, { sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# Hello')) });
+		}
+		throw new Error(`Unexpected: ${req.method} ${req.url}`);
+	});
+	const fallbackOpenPr = await new GitHubProvider(fallbackOpenPrTransport, makeFixedClock(), registry)
+		.reconcilePending(prProfile, VALID_PAT, fallbackPendingRecord);
+	assert.equal(fallbackOpenPr.status, 'pr-open');
+	if (fallbackOpenPr.status === 'pr-open') {
+		assert.equal(fallbackOpenPr.prNumber, 77);
+		assert.equal(fallbackOpenPr.prBranch, 'baukasten/hello-12345678');
+		assert.equal(fallbackOpenPr.blobSha, BLOB_DRIFT);
+	}
+
+	// Defect 5a: Direct reconcile where matched commit does NOT contain remotePath must fail closed (never fabricate expectedBlobSha).
+	const missingFileDirectTransport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/main')) {
+			return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+		}
+		if (req.url.endsWith(`/compare/${COMMIT_BASE}...${COMMIT_NEXT}`)) {
+			return makeResponse(200, {
+				status: 'ahead',
+				ahead_by: 1,
+				commits: [{ sha: COMMIT_NEXT, commit: { message: `Publish\n\nBaukasten-Publish-Id: ${intentId}` } }],
+			});
+		}
+		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
+			return makeResponse(404, { message: 'Not Found' });
+		}
+		throw new Error(`Unexpected: ${req.method} ${req.url}`);
+	});
+	const directPendingRecord = makeFakeRecord({
+		pendingPublish: {
+			intentId,
+			publishMode: 'direct',
+			targetRepo: directProfile.targetRepo,
+			targetBranch: directProfile.targetBranch,
+			remotePath,
+			expectedBlobSha: BLOB_DRIFT,
+			snapshotHash: SHA_SNAP,
+			prBranch: null,
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	});
+	const directMissingFile = await new GitHubProvider(missingFileDirectTransport, makeFixedClock(), registry)
+		.reconcilePending(directProfile, VALID_PAT, directPendingRecord);
+	assert.equal(directMissingFile.status, 'unresolved-reconciliation-required');
+
+	// Defect 5b: pr-merged must read remotePath blob SHA strictly from merge_commit_sha (never PR head) and fail closed when merge_commit_sha is null or unreachable.
+	let mergeCommitShaValue: string | null = COMMIT_MERGED;
+	let mergeCommitFileStatus = 200;
+	const prMergedTransport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/baukasten/hello')) {
+			return makeResponse(200, { object: { sha: COMMIT_PR_HEAD } });
+		}
+		if (req.url.endsWith(`/compare/${COMMIT_BASE}...${COMMIT_PR_HEAD}`)) {
+			return makeResponse(200, {
+				status: 'ahead',
+				ahead_by: 1,
+				commits: [{ sha: COMMIT_PR_HEAD, commit: { message: `Publish\n\nBaukasten-Publish-Id: ${intentId}` } }],
+			});
+		}
+		if (req.url.includes('/pulls?head=horace%3Abaukasten%2Fhello')) {
+			return makeResponse(200, [{
+				number: 88,
+				state: 'closed',
+				merged: true,
+				merge_commit_sha: mergeCommitShaValue,
+			}]);
+		}
+		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_PR_HEAD}`)) {
+			throw new Error('pr-merged must not read blob SHA from PR head commit');
+		}
+		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_MERGED}`)) {
+			return mergeCommitFileStatus === 200
+				? makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
+				: makeResponse(mergeCommitFileStatus, { message: 'Not Found' });
+		}
+		throw new Error(`Unexpected: ${req.method} ${req.url}`);
+	});
+	const prMergedProvider = new GitHubProvider(prMergedTransport, makeFixedClock(), registry);
+
+	const mergedOk = await prMergedProvider.reconcilePending(prProfile, VALID_PAT, fallbackPendingRecord);
+	assert.equal(mergedOk.status, 'pr-merged');
+	if (mergedOk.status === 'pr-merged') {
+		assert.equal(mergedOk.commitSha, COMMIT_MERGED);
+		assert.equal(mergedOk.blobSha, BLOB_MERGED);
+	}
+
+	mergeCommitFileStatus = 404;
+	const mergedUnreachable = await prMergedProvider.reconcilePending(prProfile, VALID_PAT, fallbackPendingRecord);
+	assert.equal(mergedUnreachable.status, 'unresolved-reconciliation-required');
+
+	mergeCommitShaValue = null;
+	const mergedNullSha = await prMergedProvider.reconcilePending(prProfile, VALID_PAT, fallbackPendingRecord);
+	assert.equal(mergedNullSha.status, 'unresolved-reconciliation-required');
+
+	// Defect 4c: Already-suffixed prBranch must not double-append suffix, and non-alphanumeric intentId sanitizes identically to chooseNonCollidingPrBranch.
+	const queriedBranches: string[] = [];
+	const suffixedTransport = new FakeHttpTransport((req) => {
+		const prefix = '/git/ref/heads/';
+		const idx = req.url.indexOf(prefix);
+		if (idx >= 0) {
+			queriedBranches.push(req.url.slice(idx + prefix.length));
+			return makeResponse(404, { message: 'Not Found' });
+		}
+		throw new Error(`Unexpected: ${req.method} ${req.url}`);
+	});
+	const alreadySuffixedRecord = makeFakeRecord({
+		pendingPublish: {
+			intentId,
+			publishMode: 'pr',
+			targetRepo: prProfile.targetRepo,
+			targetBranch: prProfile.targetBranch,
+			remotePath,
+			expectedBlobSha: BLOB_DRIFT,
+			snapshotHash: SHA_SNAP,
+			prBranch: 'baukasten/hello-12345678',
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	});
+	const suffixedRes = await new GitHubProvider(suffixedTransport, makeFixedClock(), registry)
+		.reconcilePending(prProfile, VALID_PAT, alreadySuffixedRecord);
+	assert.equal(suffixedRes.status, 'not-found-cleared');
+	assert.deepEqual(queriedBranches, ['baukasten/hello-12345678']);
+
+	queriedBranches.length = 0;
+	const specialIntentRecord = makeFakeRecord({
+		pendingPublish: {
+			intentId: 'ab:cd/ef!12-99',
+			publishMode: 'pr',
+			targetRepo: prProfile.targetRepo,
+			targetBranch: prProfile.targetBranch,
+			remotePath,
+			expectedBlobSha: BLOB_DRIFT,
+			snapshotHash: SHA_SNAP,
+			prBranch: 'baukasten/hello',
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	});
+	const specialRes = await new GitHubProvider(suffixedTransport, makeFixedClock(), registry)
+		.reconcilePending(prProfile, VALID_PAT, specialIntentRecord);
+	assert.equal(specialRes.status, 'not-found-cleared');
+	assert.deepEqual(queriedBranches, ['baukasten/hello', 'baukasten/hello-abcdef12']);
+});

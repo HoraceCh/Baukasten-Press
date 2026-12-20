@@ -1,18 +1,17 @@
 import exifr from 'exifr';
-import { transformExif } from '@uwx/exif-be-gone-web';
 
 import type { ImageRotatorPort } from './ports';
 import {
 	MAX_ASSET_BYTES,
 	MAX_ROTATION_DIMENSION,
 	detectImageFormat,
-	findJpegStartOfScanOffset,
-	hasMalformedJpegExifHeader,
-	hasStrippableJpegMetadataMarker,
+	parseJpegExifOrientationStrict,
 	parsePngExifOrientationStrict,
 	readJpegDimensions,
 	readPngDimensions,
+	scanJpegStructure,
 	scanPngChunks,
+	stripJpegMetadataLossless,
 	stripPngPrivacyChunks,
 } from '../domain/png-chunks';
 import {
@@ -35,8 +34,6 @@ import type {
 	AssetTransformKind,
 	GitPublishAssetEntry,
 } from '../contracts/git-provider';
-
-const EXIFR_META_WINDOW_BYTES = 262_144;
 
 export interface SnapshotAssetPin {
 	readonly vaultPath: PosixRelativePath;
@@ -79,39 +76,42 @@ export interface MediaProcessOptions {
 	readonly formatAssetFileName?: (vaultPath: PosixRelativePath, outputSha256: ContentSha256) => string;
 }
 
-async function stripLosslessMetadata(
+function stripLosslessMetadata(
 	rawBytes: Uint8Array,
 	format: 'jpeg' | 'png',
-): Promise<Uint8Array> {
+): Uint8Array {
 	if (format === 'png') {
 		const stripped = stripPngPrivacyChunks(rawBytes);
-		if (stripped !== null) {
-			return stripped;
+		if (stripped === null) {
+			throw new Error('Strict PNG privacy chunk stripping failed on invalid PNG structure.');
 		}
-	} else if (format === 'jpeg') {
-		const sosOffset = findJpegStartOfScanOffset(rawBytes);
-		if (sosOffset !== null && !hasStrippableJpegMetadataMarker(rawBytes, sosOffset)) {
-			const strippedHeader = await transformExif(rawBytes.subarray(0, sosOffset));
-			const scanBytes = rawBytes.subarray(sosOffset);
-			const combined = new Uint8Array(strippedHeader.byteLength + scanBytes.byteLength);
-			combined.set(strippedHeader, 0);
-			combined.set(scanBytes, strippedHeader.byteLength);
-			return combined;
-		}
+		return stripped;
 	}
-	return transformExif(rawBytes);
+	const stripped = stripJpegMetadataLossless(rawBytes);
+	if (stripped === null) {
+		throw new Error('Strict JPEG lossless metadata stripping failed on invalid JPEG structure.');
+	}
+	return stripped;
 }
 
-export function createBrowserCanvasImageRotator(createCanvas: () => HTMLCanvasElement): ImageRotatorPort {
+export function createBrowserCanvasImageRotator(
+	createCanvas: () => HTMLCanvasElement,
+	decodeImageBitmap: (source: Blob, options?: ImageBitmapOptions) => Promise<ImageBitmap> = createImageBitmap,
+): ImageRotatorPort {
 	return {
 		async rotateUpright(bytes: Uint8Array, mimeType: 'image/jpeg' | 'image/png'): Promise<Uint8Array> {
 			const bytesCopy = new Uint8Array(bytes.byteLength);
 			bytesCopy.set(bytes);
 			const inputBlob = new Blob([bytesCopy], { type: mimeType });
-			const bitmap = await createImageBitmap(inputBlob, { imageOrientation: 'from-image' });
+			const bitmap = await decodeImageBitmap(inputBlob, { imageOrientation: 'from-image' });
 			const canvas = createCanvas();
 
 			try {
+				if (bitmap.width > MAX_ROTATION_DIMENSION || bitmap.height > MAX_ROTATION_DIMENSION) {
+					throw new Error(
+						`Decoded image dimensions (${bitmap.width}x${bitmap.height}) exceed ${MAX_ROTATION_DIMENSION}x${MAX_ROTATION_DIMENSION} rotation limit.`,
+					);
+				}
 				canvas.width = bitmap.width;
 				canvas.height = bitmap.height;
 				const context = canvas.getContext('2d', { willReadFrequently: true });
@@ -280,66 +280,17 @@ export class MediaPipeline {
 			}
 			orientation = pngOrientation.orientation;
 		} else {
-			if (hasMalformedJpegExifHeader(rawBytes)) {
+			const jpegOrientation = parseJpegExifOrientationStrict(rawBytes);
+			if (!jpegOrientation.ok) {
 				diagnostics.push({
 					code: 'MALFORMED_EXIF',
 					severity: 'blocking',
 					vaultPath,
-					message: 'JPEG EXIF header or IFD0 structure is malformed.',
+					message: jpegOrientation.error,
 				});
 				return;
 			}
-
-			const metaWindow = rawBytes.subarray(0, EXIFR_META_WINDOW_BYTES);
-			let rawMeta: unknown;
-			try {
-				rawMeta = await exifr.parse(metaWindow, {
-					exif: true,
-					tiff: true,
-					gps: true,
-					xmp: true,
-					iptc: true,
-					translateValues: false,
-				});
-			} catch (error: unknown) {
-				diagnostics.push({
-					code: 'MALFORMED_EXIF',
-					severity: 'blocking',
-					vaultPath,
-					message: `Failed to parse JPEG metadata: ${sanitizeErrorSummary(error)}`,
-				});
-				return;
-			}
-
-			if (rawMeta !== undefined && rawMeta !== null) {
-				if (!isPlainRecord(rawMeta)) {
-					diagnostics.push({
-						code: 'MALFORMED_EXIF',
-						severity: 'blocking',
-						vaultPath,
-						message: 'Parsed JPEG metadata was not a plain record.',
-					});
-					return;
-				}
-				if (Object.prototype.hasOwnProperty.call(rawMeta, 'Orientation') && rawMeta.Orientation !== undefined) {
-					const rawOrientation = rawMeta.Orientation;
-					if (
-						typeof rawOrientation !== 'number'
-						|| !Number.isInteger(rawOrientation)
-						|| rawOrientation < 1
-						|| rawOrientation > 8
-					) {
-						diagnostics.push({
-							code: 'MALFORMED_EXIF',
-							severity: 'blocking',
-							vaultPath,
-							message: 'JPEG EXIF Orientation value is invalid.',
-						});
-						return;
-					}
-					orientation = rawOrientation;
-				}
-			}
+			orientation = jpegOrientation.orientation;
 		}
 
 		let outputBytes: Uint8Array;
@@ -348,7 +299,7 @@ export class MediaPipeline {
 
 		if (orientation === 1) {
 			try {
-				outputBytes = await stripLosslessMetadata(rawBytes, format);
+				outputBytes = stripLosslessMetadata(rawBytes, format);
 			} catch (error: unknown) {
 				diagnostics.push({
 					code: 'MALFORMED_EXIF',
@@ -422,18 +373,28 @@ export class MediaPipeline {
 				return;
 			}
 		} else {
-			if (detectImageFormat(outputBytes) !== 'jpeg') {
+			const postScan = scanJpegStructure(outputBytes);
+			if (
+				!postScan.valid
+				|| postScan.firstSosOffset === null
+				|| postScan.strippableMarkerCount > 0
+				|| postScan.hasTrailingBytesAfterEoi
+			) {
 				diagnostics.push({
 					code: 'RESIDUAL_PRIVACY_TAGS',
 					severity: 'blocking',
 					vaultPath,
-					message: 'Post-strip output is not a valid JPEG.',
+					message: !postScan.valid
+						? `Post-strip JPEG verification failed: ${postScan.error ?? 'invalid JPEG structure'}`
+						: postScan.strippableMarkerCount > 0
+							? `Residual strippable JPEG metadata markers (${postScan.strippableMarkerCount}) remained after stripping.`
+							: 'Residual trailing bytes remained after JPEG EOI marker.',
 				});
 				return;
 			}
 			let postMeta: unknown;
 			try {
-				postMeta = await exifr.parse(outputBytes.subarray(0, EXIFR_META_WINDOW_BYTES), {
+				postMeta = await exifr.parse(outputBytes.subarray(0, postScan.firstSosOffset), {
 					exif: true,
 					tiff: true,
 					gps: true,

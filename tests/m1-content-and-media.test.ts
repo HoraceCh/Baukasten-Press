@@ -22,10 +22,13 @@ import {
 	findJpegStartOfScanOffset,
 	hasMalformedJpegExifHeader,
 	hasStrippableJpegMetadataMarker,
+	parseJpegExifOrientationStrict,
 	parsePngExifOrientationStrict,
 	readJpegDimensions,
 	readPngDimensions,
+	scanJpegStructure,
 	scanPngChunks,
+	stripJpegMetadataLossless,
 	stripPngPrivacyChunks,
 } from '../src/domain/png-chunks';
 import {
@@ -46,6 +49,7 @@ import type { PublicationIndexRecordV1 } from '../src/contracts/publication-inde
 import type { ClockPort, ImageRotatorPort, VaultSourcePort, YamlCodecPort } from '../src/application/ports';
 import {
 	MediaPipeline,
+	createBrowserCanvasImageRotator,
 	type CapturedAssetBytes,
 } from '../src/application/media-pipeline';
 import { ContentPipeline } from '../src/application/content-pipeline';
@@ -1173,4 +1177,305 @@ test('Wave 5C: JPEG header-only lossless strip matches transformExif byte-for-by
 	// 3. Truncated / non-JPEG inputs return null from findJpegStartOfScanOffset.
 	assert.equal(findJpegStartOfScanOffset(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), null);
 	assert.equal(findJpegStartOfScanOffset(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])), null);
+});
+
+test('R3 Defects 1-3 (C-02): strict JPEG structural validation, >256 KiB orientation/verification, and marker-length-aware lossless stripping', async () => {
+	const dir = asPosixRelativePath('src/assets/blog/r3-jpeg');
+	const idlePipeline = new MediaPipeline({
+		rotateUpright: async () => { throw new Error('unexpected rotate'); },
+	});
+
+	// Defect 1: Truncated and header-only JPEGs lacking SOF/SOS/EOI must fail closed as MALFORMED_EXIF.
+	const truncatedJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02]);
+	const headerOnlyEoiJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9]);
+	const validBase = buildJpegFixture({ width: 16, height: 12 });
+	const missingEoiJpeg = validBase.subarray(0, validBase.byteLength - 2);
+
+	for (const badJpeg of [truncatedJpeg, headerOnlyEoiJpeg, missingEoiJpeg]) {
+		assert.equal(hasMalformedJpegExifHeader(badJpeg), true);
+		assert.equal(parseJpegExifOrientationStrict(badJpeg).ok, false);
+		assert.equal(stripJpegMetadataLossless(badJpeg), null);
+		const res = await idlePipeline.processAssets(
+			[{ vaultPath: asPosixRelativePath('Assets/truncated.jpg'), bytes: badJpeg, assetSha256: await sha256Bytes(badJpeg) }],
+			dir,
+		);
+		assert.equal(res.ok, false);
+		assert.equal(res.diagnostics[0]?.code, 'MALFORMED_EXIF');
+	}
+
+	// Defect 2: >256 KiB of ICC_PROFILE APP2 segments before APP1 Exif must not blind orientation detection or post-strip checks.
+	const iccChunks: Uint8Array[] = [];
+	const totalIccChunks = 5;
+	for (let chunkIdx = 1; chunkIdx <= totalIccChunks; chunkIdx += 1) {
+		const chunkBody = new Uint8Array(60_000);
+		chunkBody.fill(chunkIdx);
+		const iccPayload = concatBytes([
+			new TextEncoder().encode('ICC_PROFILE\0'),
+			new Uint8Array([chunkIdx, totalIccChunks]),
+			chunkBody,
+		]);
+		iccChunks.push(concatBytes([new Uint8Array([0xff, 0xe2]), u16BE(iccPayload.byteLength + 2), iccPayload]));
+	}
+	const sof0Payload = concatBytes([
+		new Uint8Array([8]),
+		u16BE(12),
+		u16BE(16),
+		new Uint8Array([3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]),
+	]);
+	const sof0Seg = concatBytes([new Uint8Array([0xff, 0xc0]), u16BE(sof0Payload.byteLength + 2), sof0Payload]);
+	const sosAndEoi = new Uint8Array([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x12, 0x34, 0xff, 0xd9]);
+
+	const lateApp1Orient6 = concatBytes([
+		new TextEncoder().encode('Exif\0\0'),
+		buildTiffPayload({ orientation: 6, includeMake: true }),
+	]);
+	const bigIccOrientedJpeg = concatBytes([
+		new Uint8Array([0xff, 0xd8]),
+		...iccChunks,
+		new Uint8Array([0xff, 0xe1]),
+		u16BE(lateApp1Orient6.byteLength + 2),
+		lateApp1Orient6,
+		sof0Seg,
+		sosAndEoi,
+	]);
+	assert.ok(bigIccOrientedJpeg.byteLength > 300_000);
+	assert.deepEqual(parseJpegExifOrientationStrict(bigIccOrientedJpeg), { ok: true, orientation: 6 });
+
+	let rotatedCalled = false;
+	const rotPipeline = new MediaPipeline({
+		rotateUpright: async () => {
+			rotatedCalled = true;
+			return buildJpegFixture({ width: 12, height: 16 });
+		},
+	});
+	const bigIccRotRes = await rotPipeline.processAssets(
+		[{ vaultPath: asPosixRelativePath('Assets/late-orient6.jpg'), bytes: bigIccOrientedJpeg, assetSha256: await sha256Bytes(bigIccOrientedJpeg) }],
+		dir,
+	);
+	assert.equal(rotatedCalled, true);
+	assert.equal(bigIccRotRes.ok, true);
+	assert.equal(bigIccRotRes.assets[0]?.transformKind, 'oriented-srgb-reencode');
+
+	// Duplicate APP1 Exif\0\0 segments (conflicting or identical) must fail closed as MALFORMED_EXIF.
+	const dupApp1Seg1 = concatBytes([
+		new Uint8Array([0xff, 0xe1]),
+		u16BE(6 + buildTiffPayload({ orientation: 1 }).byteLength + 2),
+		new TextEncoder().encode('Exif\0\0'),
+		buildTiffPayload({ orientation: 1 }),
+	]);
+	const dupApp1Seg2 = concatBytes([
+		new Uint8Array([0xff, 0xe1]),
+		u16BE(6 + buildTiffPayload({ orientation: 6 }).byteLength + 2),
+		new TextEncoder().encode('Exif\0\0'),
+		buildTiffPayload({ orientation: 6 }),
+	]);
+	const dupApp1Jpeg = concatBytes([new Uint8Array([0xff, 0xd8]), dupApp1Seg1, dupApp1Seg2, sof0Seg, sosAndEoi]);
+	assert.equal(parseJpegExifOrientationStrict(dupApp1Jpeg).ok, false);
+	const dupRes = await idlePipeline.processAssets(
+		[{ vaultPath: asPosixRelativePath('Assets/dup-exif.jpg'), bytes: dupApp1Jpeg, assetSha256: await sha256Bytes(dupApp1Jpeg) }],
+		dir,
+	);
+	assert.equal(dupRes.ok, false);
+	assert.equal(dupRes.diagnostics[0]?.code, 'MALFORMED_EXIF');
+
+	// Defect 3: <15-byte non-ICC APP2, COM, APP13, post-EOI trailing bytes, 0xFF 0xE1 inside DQT & APP0, stuffed 0xFF 0x00 & RST0, and multi-scan progressive SOS.
+	const app0WithFfE1 = concatBytes([
+		new TextEncoder().encode('JFIF\0'),
+		new Uint8Array([1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xe1, 0x00, 0x08]),
+	]);
+	const dqtWithFfE1 = new Uint8Array([0x00, 0xff, 0xe1, 0x00, 0x10, 0x01, 0x02, 0x03]);
+	const shortNonIccApp2 = new Uint8Array([0x46, 0x50, 0x58, 0x52]); // 4-byte payload (<15 bytes)
+	const iccPayload = concatBytes([new TextEncoder().encode('ICC_PROFILE\0'), new Uint8Array([1, 1, 0xaa, 0xbb])]);
+	const comPayload = new TextEncoder().encode('PrivateComment');
+	const app13Payload = new TextEncoder().encode('Photoshop 3.0\0SecretIPTC');
+	const scan1 = new Uint8Array([
+		0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+		0x11, 0xff, 0x00, 0x22, 0xff, 0xd0, 0x33,
+	]);
+	const scan2 = new Uint8Array([
+		0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x00,
+		0x44, 0xff, 0x00, 0x55,
+	]);
+	const complexJpeg = concatBytes([
+		new Uint8Array([0xff, 0xd8]),
+		new Uint8Array([0xff, 0xe0]), u16BE(app0WithFfE1.byteLength + 2), app0WithFfE1,
+		new Uint8Array([0xff, 0xdb]), u16BE(dqtWithFfE1.byteLength + 2), dqtWithFfE1,
+		new Uint8Array([0xff, 0xe2]), u16BE(shortNonIccApp2.byteLength + 2), shortNonIccApp2,
+		new Uint8Array([0xff, 0xe2]), u16BE(iccPayload.byteLength + 2), iccPayload,
+		new Uint8Array([0xff, 0xfe]), u16BE(comPayload.byteLength + 2), comPayload,
+		new Uint8Array([0xff, 0xed]), u16BE(app13Payload.byteLength + 2), app13Payload,
+		sof0Seg,
+		scan1,
+		scan2,
+		new Uint8Array([0xff, 0xd9]),
+		new Uint8Array([0xde, 0xad, 0xbe, 0xef]), // trailing post-EOI bytes
+	]);
+
+	const complexRes = await idlePipeline.processAssets(
+		[{ vaultPath: asPosixRelativePath('Assets/complex.jpg'), bytes: complexJpeg, assetSha256: await sha256Bytes(complexJpeg) }],
+		dir,
+	);
+	assert.equal(complexRes.ok, true);
+	const strippedComplex = complexRes.assets[0]?.outputBytes;
+	assert.ok(strippedComplex);
+	const postScan = scanJpegStructure(strippedComplex);
+	assert.equal(postScan.valid, true);
+	assert.equal(postScan.strippableMarkerCount, 0);
+	assert.equal(postScan.hasTrailingBytesAfterEoi, false);
+	const strippedLatin1 = new TextDecoder('latin1').decode(strippedComplex);
+	assert.equal(strippedLatin1.includes('ICC_PROFILE'), true);
+	assert.equal(strippedLatin1.includes('FPXR'), false);
+	assert.equal(strippedLatin1.includes('PrivateComment'), false);
+	assert.equal(strippedLatin1.includes('SecretIPTC'), false);
+	// Verify DQT and APP0 payloads containing 0xFF 0xE1 were preserved intact without blind-scanner corruption.
+	assert.equal(strippedComplex.byteLength, 2 + (4 + app0WithFfE1.byteLength) + (4 + dqtWithFfE1.byteLength) + (4 + iccPayload.byteLength) + sof0Seg.byteLength + scan1.byteLength + scan2.byteLength + 2);
+
+	// Post-strip verification must fail closed if a rotator returns a JPEG containing COM or non-ICC APP2.
+	const leakyRotatorPipeline = new MediaPipeline({
+		rotateUpright: async () => concatBytes([
+			new Uint8Array([0xff, 0xd8]),
+			new Uint8Array([0xff, 0xfe]), u16BE(comPayload.byteLength + 2), comPayload,
+			sof0Seg,
+			sosAndEoi,
+		]),
+	});
+	const orient6Jpeg = buildJpegFixture({
+		width: 16,
+		height: 12,
+		app1ExifTiff: buildTiffPayload({ orientation: 6 }),
+	});
+	const leakyRes = await leakyRotatorPipeline.processAssets(
+		[{ vaultPath: asPosixRelativePath('Assets/leaky-rot.jpg'), bytes: orient6Jpeg, assetSha256: await sha256Bytes(orient6Jpeg) }],
+		dir,
+	);
+	assert.equal(leakyRes.ok, false);
+	assert.ok(leakyRes.diagnostics.some((d) => d.code === 'RESIDUAL_PRIVACY_TAGS' && d.severity === 'blocking'));
+
+	// Lossless stripping of >256 KiB ICC_PROFILE JPEG (orientation = 1) with late APP1 >300 KiB must retain ICC_PROFILE, strip APP1, and pass full-header exifr verification.
+	const lateApp1Orient1 = concatBytes([
+		new TextEncoder().encode('Exif\0\0'),
+		buildTiffPayload({ orientation: 1, includeMake: true }),
+	]);
+	const bigIccLosslessJpeg = concatBytes([
+		new Uint8Array([0xff, 0xd8]),
+		...iccChunks,
+		new Uint8Array([0xff, 0xe1]),
+		u16BE(lateApp1Orient1.byteLength + 2),
+		lateApp1Orient1,
+		sof0Seg,
+		sosAndEoi,
+	]);
+	const bigIccLosslessRes = await idlePipeline.processAssets(
+		[{ vaultPath: asPosixRelativePath('Assets/late-orient1.jpg'), bytes: bigIccLosslessJpeg, assetSha256: await sha256Bytes(bigIccLosslessJpeg) }],
+		dir,
+	);
+	assert.equal(bigIccLosslessRes.ok, true);
+	assert.equal(bigIccLosslessRes.assets[0]?.transformKind, 'lossless-strip');
+	const bigIccOut = bigIccLosslessRes.assets[0]?.outputBytes;
+	assert.ok(bigIccOut && bigIccOut.byteLength > 300_000);
+	assert.equal(scanJpegStructure(bigIccOut).strippableMarkerCount, 0);
+
+	// Post-strip verification must also fail closed if a rotator leaks <15-byte non-ICC APP2 or trailing bytes after EOI.
+	for (const leakyBytes of [
+		concatBytes([
+			new Uint8Array([0xff, 0xd8]),
+			new Uint8Array([0xff, 0xe2]), u16BE(shortNonIccApp2.byteLength + 2), shortNonIccApp2,
+			sof0Seg,
+			sosAndEoi,
+		]),
+		concatBytes([
+			new Uint8Array([0xff, 0xd8]),
+			sof0Seg,
+			sosAndEoi,
+			new Uint8Array([0x01, 0x02]),
+		]),
+	]) {
+		const leakPipe = new MediaPipeline({ rotateUpright: async () => leakyBytes });
+		const leakRes = await leakPipe.processAssets(
+			[{ vaultPath: asPosixRelativePath('Assets/leaky-rot2.jpg'), bytes: orient6Jpeg, assetSha256: await sha256Bytes(orient6Jpeg) }],
+			dir,
+		);
+		assert.equal(leakRes.ok, false);
+		assert.ok(leakRes.diagnostics.some((d) => d.code === 'RESIDUAL_PRIVACY_TAGS' && d.severity === 'blocking'));
+	}
+
+	// Malformed/short ICC_PROFILE APP2 (12, 13, 14 bytes or invalid chunk numbers 0/1, 2/1) must be stripped.
+	const badIccPayloads = [
+		new TextEncoder().encode('ICC_PROFILE\0'), // 12 bytes
+		concatBytes([new TextEncoder().encode('ICC_PROFILE\0'), new Uint8Array([1])]), // 13 bytes
+		concatBytes([new TextEncoder().encode('ICC_PROFILE\0'), new Uint8Array([1, 1])]), // 14 bytes (0 ICC data bytes)
+		concatBytes([new TextEncoder().encode('ICC_PROFILE\0'), new Uint8Array([0, 1, 0xaa])]), // chunk 0/1
+		concatBytes([new TextEncoder().encode('ICC_PROFILE\0'), new Uint8Array([2, 1, 0xaa])]), // chunk 2/1
+	];
+	const badIccJpeg = concatBytes([
+		new Uint8Array([0xff, 0xd8]),
+		...badIccPayloads.map((p) => concatBytes([new Uint8Array([0xff, 0xe2]), u16BE(p.byteLength + 2), p])),
+		sof0Seg,
+		sosAndEoi,
+	]);
+	const badIccStripped = stripJpegMetadataLossless(badIccJpeg);
+	assert.ok(badIccStripped);
+	assert.equal(badIccStripped.byteLength, 2 + sof0Seg.byteLength + sosAndEoi.byteLength);
+	assert.equal(scanJpegStructure(badIccStripped).strippableMarkerCount, 0);
+
+	// Non-allowlisted / reserved JPEG markers (e.g. 0xF0 JPG0, 0x05 reserved) must fail closed so metadata cannot be smuggled.
+	for (const disallowedMarker of [0xf0, 0x05]) {
+		const smuggledPayload = new TextEncoder().encode('SmuggledSecret');
+		const smuggledJpeg = concatBytes([
+			new Uint8Array([0xff, 0xd8]),
+			new Uint8Array([0xff, disallowedMarker]), u16BE(smuggledPayload.byteLength + 2), smuggledPayload,
+			sof0Seg,
+			sosAndEoi,
+		]);
+		assert.equal(scanJpegStructure(smuggledJpeg).valid, false);
+		assert.equal(stripJpegMetadataLossless(smuggledJpeg), null);
+	}
+
+	// Multiple consecutive 0xFF fill bytes before RST0 and EOI in entropy scan are valid per ISO/IEC 10918-1; 0xFF 0xFF 0x00 is rejected.
+	const fillValidJpeg = concatBytes([
+		new Uint8Array([0xff, 0xd8]),
+		sof0Seg,
+		new Uint8Array([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x11, 0xff, 0xff, 0xd0, 0x22, 0xff, 0xff, 0xd9]),
+	]);
+	assert.equal(scanJpegStructure(fillValidJpeg).valid, true);
+	assert.deepEqual(stripJpegMetadataLossless(fillValidJpeg), fillValidJpeg);
+
+	const fillInvalidStuffedJpeg = concatBytes([
+		new Uint8Array([0xff, 0xd8]),
+		sof0Seg,
+		new Uint8Array([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x11, 0xff, 0xff, 0x00, 0x22, 0xff, 0xd9]),
+	]);
+	assert.equal(scanJpegStructure(fillInvalidStuffedJpeg).valid, false);
+
+	// Post-decode MAX_ROTATION_DIMENSION (4096) check in createBrowserCanvasImageRotator must reject oversized decoded bitmaps and always close bitmap/reset canvas.
+	for (const dims of [{ width: 4097, height: 100 }, { width: 100, height: 4097 }]) {
+		let bitmapClosed = false;
+		let getContextCalled = false;
+		const fakeCanvas = {
+			width: 123,
+			height: 456,
+			getContext: () => {
+				getContextCalled = true;
+				return null;
+			},
+		};
+		const rotator = createBrowserCanvasImageRotator(
+			() => fakeCanvas as unknown as HTMLCanvasElement,
+			async () => ({
+				width: dims.width,
+				height: dims.height,
+				close: () => {
+					bitmapClosed = true;
+				},
+			}) as unknown as ImageBitmap,
+		);
+		await assert.rejects(
+			() => rotator.rotateUpright(validBase, 'image/jpeg'),
+			/exceed 4096x4096 rotation limit/i,
+		);
+		assert.equal(bitmapClosed, true);
+		assert.equal(getContextCalled, false);
+		assert.equal(fakeCanvas.width, 0);
+		assert.equal(fakeCanvas.height, 0);
+	}
 });

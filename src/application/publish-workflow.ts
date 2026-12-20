@@ -1201,6 +1201,7 @@ export class PublishWorkflowCoordinator {
 				pendingIntent,
 			);
 		} catch (error: unknown) {
+			this.consumeSessionQuietly(sessionId, profile, review);
 			if (error instanceof IndexCorruptedError) {
 				return this.emit({
 					kind: 'index-corrupted',
@@ -1558,8 +1559,14 @@ export class PublishWorkflowCoordinator {
 				actionError: verification.summary,
 			});
 		}
+		if (verification.blobSha === null) {
+			return this.emit({
+				...this.state,
+				actionError: `Commit ${verification.commitSha.slice(0, 8)} does not contain "${pendingPublish.remotePath}" on GitHub; cannot bind an unverified baseline.`,
+			});
+		}
 
-		const verifiedBlobSha = verification.blobSha ?? pendingPublish.expectedBlobSha;
+		const verifiedBlobSha = verification.blobSha;
 		const existingBase: PublicationIndexRecordV1 = context.existingRecord ?? {
 			localPath: sourcePath,
 			profileId: profile.profileId,

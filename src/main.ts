@@ -19,7 +19,7 @@ import type { ClockPort } from './application/ports';
 import { PublicationIndexService } from './application/publication-index-service';
 import { PublishWorkflowCoordinator } from './application/publish-workflow';
 import { SiteProfileService } from './application/site-profile-service';
-import { ConfirmationSessionRegistry, safeVaultContentPath } from './contracts/v422-security';
+import { ConfirmationSessionRegistry, safeVaultContentPath, sanitizeErrorSummary } from './contracts/v422-security';
 import {
 	asIsoUtcTimestamp,
 	asPosixRelativePath,
@@ -187,7 +187,7 @@ export default class BaukastenPressPlugin extends Plugin {
 						}
 					},
 					(error: unknown) => {
-						console.warn('Failed to update publication index on note rename.', error);
+						console.warn('Failed to update publication index on note rename.', sanitizeErrorSummary(error));
 					},
 				);
 			}),
