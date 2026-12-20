@@ -246,6 +246,34 @@ export function readPngDimensions(bytes: Uint8Array): { readonly width: number; 
 	return { width: scan.width, height: scan.height };
 }
 
+export function stripPngPrivacyChunks(bytes: Uint8Array): Uint8Array | null {
+	const scan = scanPngChunks(bytes);
+	if (!scan.valid) {
+		return null;
+	}
+
+	let totalLength = PNG_SIGNATURE.length;
+	for (const chunk of scan.chunks) {
+		if (!PRIVACY_PNG_CHUNKS.has(chunk.type)) {
+			totalLength += 12 + chunk.length;
+		}
+	}
+
+	const output = new Uint8Array(totalLength);
+	output.set(bytes.subarray(0, PNG_SIGNATURE.length), 0);
+	let writeOffset = PNG_SIGNATURE.length;
+	for (const chunk of scan.chunks) {
+		if (PRIVACY_PNG_CHUNKS.has(chunk.type)) {
+			continue;
+		}
+		const chunkStart = chunk.dataOffset - 8;
+		const chunkEnd = chunk.dataOffset + chunk.length + 4;
+		output.set(bytes.subarray(chunkStart, chunkEnd), writeOffset);
+		writeOffset += chunkEnd - chunkStart;
+	}
+	return output;
+}
+
 function isJpegSofMarker(marker: number): boolean {
 	return (
 		(marker >= 0xc0 && marker <= 0xc3)
@@ -365,6 +393,58 @@ function parseTiffExifOrientationStrict(tiffBytes: Uint8Array): TiffOrientationP
 	}
 
 	return { ok: true, orientation: orientation ?? 1 };
+}
+
+export function findJpegStartOfScanOffset(bytes: Uint8Array): number | null {
+	if (bytes.byteLength < 4 || u8(bytes, 0) !== 0xff || u8(bytes, 1) !== 0xd8) {
+		return null;
+	}
+	let offset = 2;
+	while (offset < bytes.byteLength) {
+		if (u8(bytes, offset) !== 0xff) {
+			return null;
+		}
+		const markerStart = offset;
+		while (offset < bytes.byteLength && u8(bytes, offset) === 0xff) {
+			offset += 1;
+		}
+		if (offset >= bytes.byteLength) {
+			return null;
+		}
+		const marker = u8(bytes, offset);
+		offset += 1;
+
+		if (marker === 0xda) {
+			return markerStart;
+		}
+		if (marker === 0xd9) {
+			return null;
+		}
+		if (isJpegStandaloneMarker(marker)) {
+			continue;
+		}
+		if (offset + 2 > bytes.byteLength) {
+			return null;
+		}
+		const segmentLength = u16BE(bytes, offset);
+		if (segmentLength < 2 || offset + segmentLength > bytes.byteLength) {
+			return null;
+		}
+		offset += segmentLength;
+	}
+	return null;
+}
+
+export function hasStrippableJpegMetadataMarker(bytes: Uint8Array, startOffset: number): boolean {
+	for (let index = startOffset; index < bytes.byteLength - 1; index += 1) {
+		if (u8(bytes, index) === 0xff) {
+			const next = u8(bytes, index + 1);
+			if ((next >= 0xe1 && next <= 0xed) || next === 0xef || next === 0xfe) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 export function hasMalformedJpegExifHeader(bytes: Uint8Array): boolean {

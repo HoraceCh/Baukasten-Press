@@ -25,7 +25,7 @@ import type {
 } from 'mdast';
 
 import type { ClockPort, VaultSourcePort, YamlCodecPort } from './ports';
-import type { CapturedAssetBytes } from './media-pipeline';
+import type { CapturedAssetBytes, SnapshotAssetPin } from './media-pipeline';
 import {
 	computeAstroRelativeAssetPath,
 	computePublicAssetUrl,
@@ -64,7 +64,15 @@ export interface PublishSnapshot {
 	readonly rawMarkdown: string;
 	readonly sourceSha256: ContentSha256;
 	readonly capturedAt: IsoUtcTimestamp;
-	readonly assets: readonly CapturedAssetBytes[];
+	readonly assets: readonly SnapshotAssetPin[];
+}
+
+export interface NoteSnapshotManifest {
+	readonly sourcePath: PosixRelativePath;
+	readonly rawMarkdown: string;
+	readonly sourceSha256: ContentSha256;
+	readonly capturedAt: IsoUtcTimestamp;
+	readonly assetPaths: readonly PosixRelativePath[];
 }
 
 export type UnresolvedRefAction = 'redact' | 'plain-text-confirmed';
@@ -625,10 +633,10 @@ export class ContentPipeline {
 		return discovered;
 	}
 
-	public async captureSnapshot(
+	public async captureNoteSnapshotManifest(
 		sourcePath: PosixRelativePath,
 		profile: AstroSiteProfileV1,
-	): Promise<PublishSnapshot> {
+	): Promise<NoteSnapshotManifest> {
 		const configDir = this.vault.getConfigDir();
 		if (!safeVaultContentPath(sourcePath, configDir)) {
 			throw new TypeError('Source note path points to an invalid or protected vault location.');
@@ -652,12 +660,42 @@ export class ContentPipeline {
 			(linkTarget, fromSourcePath) => this.vault.resolveLinkTarget(linkTarget, fromSourcePath),
 		);
 
-		const capturedAssets: CapturedAssetBytes[] = [];
 		for (const assetPath of assetPaths) {
 			const assetPathText: string = assetPath;
 			if (!safeVaultContentPath(assetPath, configDir)) {
 				throw new TypeError(`Referenced asset "${assetPathText}" points to an invalid or protected vault location.`);
 			}
+		}
+
+		return Object.freeze({
+			sourcePath,
+			rawMarkdown,
+			sourceSha256,
+			capturedAt: this.clock.nowIso(),
+			assetPaths: Object.freeze([...assetPaths]),
+		});
+	}
+
+	public finalizeSnapshotWithAssetPins(
+		manifest: NoteSnapshotManifest,
+		assetPins: readonly SnapshotAssetPin[],
+	): PublishSnapshot {
+		return Object.freeze({
+			sourcePath: manifest.sourcePath,
+			rawMarkdown: manifest.rawMarkdown,
+			sourceSha256: manifest.sourceSha256,
+			capturedAt: manifest.capturedAt,
+			assets: Object.freeze([...assetPins]),
+		});
+	}
+
+	public async captureSnapshot(
+		sourcePath: PosixRelativePath,
+		profile: AstroSiteProfileV1,
+	): Promise<PublishSnapshot & { readonly assets: readonly CapturedAssetBytes[] }> {
+		const manifest = await this.captureNoteSnapshotManifest(sourcePath, profile);
+		const capturedAssets: CapturedAssetBytes[] = [];
+		for (const assetPath of manifest.assetPaths) {
 			const rawBytes = await this.vault.readAssetBytes(assetPath);
 			if (rawBytes === null) {
 				continue;
@@ -673,10 +711,10 @@ export class ContentPipeline {
 		}
 
 		return Object.freeze({
-			sourcePath,
-			rawMarkdown,
-			sourceSha256,
-			capturedAt: this.clock.nowIso(),
+			sourcePath: manifest.sourcePath,
+			rawMarkdown: manifest.rawMarkdown,
+			sourceSha256: manifest.sourceSha256,
+			capturedAt: manifest.capturedAt,
 			assets: Object.freeze(capturedAssets),
 		});
 	}
@@ -708,7 +746,7 @@ export class ContentPipeline {
 	}
 
 	public resolveTargetNotePath(
-		snapshot: PublishSnapshot,
+		snapshot: { readonly sourcePath: PosixRelativePath; readonly rawMarkdown: string },
 		profile: AstroSiteProfileV1,
 		existingRecord: PublicationIndexRecordV1 | null,
 	): { readonly ok: true; readonly slug: string; readonly targetPath: PosixRelativePath } | { readonly ok: false } {

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import test from 'node:test';
 import { deflateSync } from 'node:zlib';
 import yaml from 'js-yaml';
 import exifr from 'exifr';
+import { transformExif } from '@uwx/exif-be-gone-web';
 
 import {
 	computeAstroRelativeAssetPath,
@@ -17,11 +19,14 @@ import {
 	MAX_ASSET_BYTES,
 	computeCrc32,
 	detectImageFormat,
+	findJpegStartOfScanOffset,
 	hasMalformedJpegExifHeader,
+	hasStrippableJpegMetadataMarker,
 	parsePngExifOrientationStrict,
 	readJpegDimensions,
 	readPngDimensions,
 	scanPngChunks,
+	stripPngPrivacyChunks,
 } from '../src/domain/png-chunks';
 import {
 	asContentSha256,
@@ -29,6 +34,7 @@ import {
 	asGitCommitSha1,
 	asIsoUtcTimestamp,
 	asPosixRelativePath,
+	gitBlobSha1Bytes,
 	sha256Bytes,
 } from '../src/domain/v422-types';
 import {
@@ -936,4 +942,235 @@ test('P2-10, png-chunks, and MediaPipeline enforce size, magic bytes, CRC, EXIF 
 	assert.equal(rotationRes.ok, false);
 	assert.ok(rotationRes.diagnostics.some((d) => d.code === 'SRGB_ICC_NOT_RETAINED' && d.severity === 'advisory'));
 	assert.ok(rotationRes.diagnostics.some((d) => d.code === 'DIMENSION_EXCEEDS_ROTATION_LIMIT' && d.severity === 'blocking'));
+});
+
+test('Wave 5C: captureNoteSnapshotManifest + processAssetsSeriallyFromVault reads assets serially, produces pin-only snapshots, and preserves freshness checks', async () => {
+	const heroPath = asPosixRelativePath('Assets/my image.png');
+	const dupPath = asPosixRelativePath('Assets/my-image.png');
+	const photoPath = asPosixRelativePath('Assets/photo.jpg');
+	const heroBytes = buildPngFixture({ width: 4, height: 4, includeText: true });
+	const photoBytes = buildJpegFixture({ width: 8, height: 8, app1ExifTiff: buildTiffPayload({ orientation: 1, includeMake: true }) });
+	const notePath = asPosixRelativePath('Notes/Serial Post.md');
+
+	const fake = createFakeVault({
+		notes: {
+			[notePath]: '---\ntitle: Serial Post\n---\n\n![[Assets/my image.png]]\n\n![[Assets/my-image.png]]\n\n![[Assets/photo.jpg]]\n',
+		},
+		assets: {
+			[heroPath]: heroBytes,
+			[dupPath]: new Uint8Array(heroBytes),
+			[photoPath]: photoBytes,
+		},
+	});
+
+	let activeReads = 0;
+	let maxConcurrentReads = 0;
+	let totalAssetReads = 0;
+	const trackedVault: VaultSourcePort = {
+		...fake.vault,
+		readAssetBytes: async (vaultPath) => {
+			totalAssetReads += 1;
+			activeReads += 1;
+			maxConcurrentReads = Math.max(maxConcurrentReads, activeReads);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			try {
+				return await fake.vault.readAssetBytes(vaultPath);
+			} finally {
+				activeReads -= 1;
+			}
+		},
+	};
+
+	const profile = makeProfile();
+	const contentPipeline = new ContentPipeline(trackedVault, yamlCodec, fixedClock);
+	const mediaPipeline = new MediaPipeline({ rotateUpright: async (bytes) => bytes });
+
+	const manifest = await contentPipeline.captureNoteSnapshotManifest(notePath, profile);
+	assert.equal(totalAssetReads, 0);
+	assert.deepEqual(manifest.assetPaths, [heroPath, dupPath, photoPath]);
+
+	const targetRes = contentPipeline.resolveTargetNotePath(manifest, profile, null);
+	assert.equal(targetRes.ok, true);
+	if (!targetRes.ok) {
+		throw new Error('Expected targetRes to be ok');
+	}
+
+	const targetAssetDir = posixJoin(profile.assetsDir, targetRes.slug);
+	const serialRes = await mediaPipeline.processAssetsSeriallyFromVault(
+		manifest.assetPaths,
+		(assetPath) => trackedVault.readAssetBytes(assetPath),
+		targetAssetDir,
+	);
+	assert.equal(maxConcurrentReads, 1);
+	assert.equal(totalAssetReads, 3);
+	assert.equal(serialRes.ok, true);
+	assert.equal(serialRes.assets.length, 2);
+	assert.equal(serialRes.assetPins.length, 3);
+	assert.equal(serialRes.targetPathBySourceVaultPath[heroPath], serialRes.targetPathBySourceVaultPath[dupPath]);
+
+	for (const pin of serialRes.assetPins) {
+		assert.equal('bytes' in pin, false);
+		assert.equal(pin.bytes, undefined);
+	}
+	assert.equal(serialRes.assetPins[0]?.assetSha256, await sha256Bytes(heroBytes));
+	assert.equal(serialRes.assetPins[2]?.assetSha256, await sha256Bytes(photoBytes));
+
+	const snapshot = contentPipeline.finalizeSnapshotWithAssetPins(manifest, serialRes.assetPins);
+	assert.equal(snapshot.assets.length, 3);
+	assert.equal(snapshot.assets[0]?.bytes, undefined);
+	assert.deepEqual(await contentPipeline.verifySnapshotFreshness(snapshot), {
+		fresh: true,
+		driftedPaths: [],
+	});
+
+	// Mutating an asset post-pin must fail C-03 freshness verification.
+	fake.assets.set(photoPath, buildJpegFixture({ width: 10, height: 10 }));
+	assert.deepEqual(await contentPipeline.verifySnapshotFreshness(snapshot), {
+		fresh: false,
+		driftedPaths: [photoPath],
+	});
+});
+
+test('Wave 5C: zero-copy sha256Bytes and gitBlobSha1Bytes match Node crypto across block boundaries, 1 MiB payload, and non-zero byteOffset subarrays', async () => {
+	const sizes = [0, 1, 54, 55, 56, 57, 63, 64, 65, 127, 128, 129, 4096, 1024 * 1024];
+	for (const size of sizes) {
+		const bytes = new Uint8Array(size);
+		for (let i = 0; i < size; i += 1) {
+			bytes[i] = (i * 31 + 17) & 0xff;
+		}
+		const expectedSha1 = crypto
+			.createHash('sha1')
+			.update(`blob ${size}\0`)
+			.update(bytes)
+			.digest('hex');
+		const actualSha1 = await gitBlobSha1Bytes(bytes);
+		assert.equal(actualSha1, expectedSha1, `gitBlobSha1Bytes mismatch for size=${size}`);
+
+		const expectedSha256 = crypto
+			.createHash('sha256')
+			.update(bytes)
+			.digest('hex');
+		const actualSha256 = await sha256Bytes(bytes);
+		assert.equal(actualSha256, expectedSha256, `sha256Bytes mismatch for size=${size}`);
+	}
+
+	// Non-zero byteOffset subarray views must hash only their slice, not the backing buffer.
+	const backing = new Uint8Array(256);
+	for (let i = 0; i < backing.byteLength; i += 1) {
+		backing[i] = (i * 19 + 5) & 0xff;
+	}
+	const slice = backing.subarray(13, 13 + 129);
+	assert.equal(
+		await sha256Bytes(slice),
+		crypto.createHash('sha256').update(slice).digest('hex'),
+	);
+	assert.equal(
+		await gitBlobSha1Bytes(slice),
+		crypto.createHash('sha1').update(`blob ${slice.byteLength}\0`).update(slice).digest('hex'),
+	);
+});
+
+test('Wave 5C: linear-memory stripPngPrivacyChunks matches transformExif byte-for-byte across all privacy chunk types and multi-IDAT PNGs', async () => {
+	const makeRawPngChunk = (type: string, data: Uint8Array): Uint8Array => {
+		const typeBytes = new TextEncoder().encode(type);
+		const body = concatBytes([typeBytes, data]);
+		const crc = computeCrc32(body);
+		return concatBytes([u32BE(data.byteLength), body, u32BE(crc)]);
+	};
+	const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	const ihdr = makeRawPngChunk('IHDR', concatBytes([u32BE(2), u32BE(2), new Uint8Array([8, 2, 0, 0, 0])]));
+	const iccp = makeRawPngChunk('iCCP', new Uint8Array([0x73, 0x52, 0x47, 0x42, 0x00, 0x00, 0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]));
+	const tEXt = makeRawPngChunk('tEXt', new TextEncoder().encode('Author\0PrivateAuthor'));
+	const iTXt = makeRawPngChunk('iTXt', new TextEncoder().encode('Comment\0\0\0\0\0SecretNote'));
+	const zTXt = makeRawPngChunk('zTXt', concatBytes([new TextEncoder().encode('Desc\0\0'), new Uint8Array(deflateSync(new Uint8Array([1, 2, 3])))]));
+	const tIME = makeRawPngChunk('tIME', new Uint8Array([7, 234, 12, 20, 1, 2, 3]));
+	const eXIf = makeRawPngChunk('eXIf', buildTiffPayload({ orientation: 1, includeMake: true }));
+	const dSIG = makeRawPngChunk('dSIG', new Uint8Array([1, 2, 3, 4]));
+	const rawScanline = new Uint8Array(deflateSync(new Uint8Array([0, 10, 20, 30, 40, 50, 60, 0, 70, 80, 90, 100, 110, 120])));
+	const idat1 = makeRawPngChunk('IDAT', rawScanline.subarray(0, 6));
+	const idat2 = makeRawPngChunk('IDAT', rawScanline.subarray(6));
+	const iend = makeRawPngChunk('IEND', new Uint8Array(0));
+
+	const multiChunkPng = concatBytes([sig, ihdr, iccp, tEXt, iTXt, zTXt, tIME, eXIf, dSIG, idat1, idat2, iend]);
+	const strippedFast = stripPngPrivacyChunks(multiChunkPng);
+	assert.ok(strippedFast !== null);
+	const strippedRef = await transformExif(multiChunkPng);
+	assert.deepEqual(strippedFast, strippedRef);
+
+	const scan = scanPngChunks(strippedFast);
+	assert.equal(scan.valid, true);
+	assert.equal(scan.privacyChunks.length, 0);
+	assert.equal(scan.hasIccpChunk, true);
+	assert.equal(scan.chunks.filter((c) => c.type === 'IDAT').length, 2);
+
+	// Invalid / truncated PNG returns null so callers can fall back or fail closed.
+	assert.equal(stripPngPrivacyChunks(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), null);
+	assert.equal(stripPngPrivacyChunks(multiChunkPng.subarray(0, 20)), null);
+});
+
+test('Wave 5C: JPEG header-only lossless strip matches transformExif byte-for-byte and falls back when a strippable marker appears after SOS', async () => {
+	const dir = asPosixRelativePath('src/assets/blog/jpeg-fastpath');
+	const mediaPipeline = new MediaPipeline({ rotateUpright: async (bytes) => bytes });
+
+	// 1. Standard JPEG with EXIF + ICC_PROFILE: SOS offset found, no post-SOS strippable markers.
+	const stdJpg = buildJpegFixture({
+		width: 32,
+		height: 24,
+		app1ExifTiff: buildTiffPayload({ orientation: 1, includeMake: true }),
+		includeIcc: true,
+	});
+	const sosOffset = findJpegStartOfScanOffset(stdJpg);
+	assert.ok(sosOffset !== null && sosOffset > 2);
+	assert.equal(hasStrippableJpegMetadataMarker(stdJpg, sosOffset), false);
+
+	const expectedStd = await transformExif(stdJpg);
+	const stdRes = await mediaPipeline.processAssets(
+		[
+			{
+				vaultPath: asPosixRelativePath('Assets/std.jpg'),
+				bytes: stdJpg,
+				assetSha256: await sha256Bytes(stdJpg),
+			},
+		],
+		dir,
+	);
+	assert.equal(stdRes.ok, true);
+	assert.equal(stdRes.assets.length, 1);
+	assert.deepEqual(stdRes.assets[0]?.outputBytes, expectedStd);
+
+	// 2. JPEG with a COM marker (0xFF 0xFE) injected after SOS before EOI: must detect and fall back to full transformExif.
+	const comPayload = new TextEncoder().encode('PostSosComment');
+	const comSegment = concatBytes([
+		new Uint8Array([0xff, 0xfe]),
+		u16BE(comPayload.byteLength + 2),
+		comPayload,
+	]);
+	const postSosJpg = concatBytes([
+		stdJpg.subarray(0, stdJpg.byteLength - 2),
+		comSegment,
+		new Uint8Array([0xff, 0xd9]),
+	]);
+	const postSosOffset = findJpegStartOfScanOffset(postSosJpg);
+	assert.equal(postSosOffset, sosOffset);
+	assert.equal(hasStrippableJpegMetadataMarker(postSosJpg, postSosOffset ?? 0), true);
+
+	const expectedPostSos = await transformExif(postSosJpg);
+	const postSosRes = await mediaPipeline.processAssets(
+		[
+			{
+				vaultPath: asPosixRelativePath('Assets/post-sos.jpg'),
+				bytes: postSosJpg,
+				assetSha256: await sha256Bytes(postSosJpg),
+			},
+		],
+		dir,
+	);
+	assert.equal(postSosRes.ok, true);
+	assert.equal(postSosRes.assets.length, 1);
+	assert.deepEqual(postSosRes.assets[0]?.outputBytes, expectedPostSos);
+	assert.equal(new TextDecoder('latin1').decode(postSosRes.assets[0]?.outputBytes).includes('PostSosComment'), false);
+
+	// 3. Truncated / non-JPEG inputs return null from findJpegStartOfScanOffset.
+	assert.equal(findJpegStartOfScanOffset(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), null);
+	assert.equal(findJpegStartOfScanOffset(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])), null);
 });

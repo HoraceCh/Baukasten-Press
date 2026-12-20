@@ -2,7 +2,12 @@ import { MarkdownView, TFile, normalizePath, type App } from 'obsidian';
 
 import type { VaultSourcePort } from '../../application/ports';
 import { safeVaultContentPath } from '../../contracts/v422-security';
-import { asPosixRelativePath, isPosixRelativePath, type PosixRelativePath } from '../../domain/v422-types';
+import {
+	asPosixRelativePath,
+	isPosixRelativePath,
+	normalizeLfText,
+	type PosixRelativePath,
+} from '../../domain/v422-types';
 
 export class ObsidianVaultSourceAdapter implements VaultSourcePort {
 	public constructor(private readonly app: App) {}
@@ -20,6 +25,7 @@ export class ObsidianVaultSourceAdapter implements VaultSourcePort {
 			return [];
 		}
 		const diskContent = await this.app.vault.read(abstractFile);
+		const normalizedDiskContent = normalizeLfText(diskContent);
 		const dirtyLeaves: string[] = [];
 
 		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
@@ -30,7 +36,7 @@ export class ObsidianVaultSourceAdapter implements VaultSourcePort {
 			if (view.file?.path !== sourcePath) {
 				continue;
 			}
-			if (view.editor.getValue() !== diskContent) {
+			if (normalizeLfText(view.editor.getValue()) !== normalizedDiskContent) {
 				dirtyLeaves.push(view.getDisplayText() || sourcePath);
 			}
 		}

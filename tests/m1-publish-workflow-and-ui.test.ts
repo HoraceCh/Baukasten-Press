@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { deflateSync } from 'node:zlib';
 import yaml from 'js-yaml';
 
 import { GitHubProvider } from '../src/adapters/github/github-provider';
@@ -49,10 +50,13 @@ import {
 	asIsoUtcTimestamp,
 	asPosixRelativePath,
 	gitBlobSha1Text,
+	normalizeLfText,
+	sha256Bytes,
 	type GitBlobSha1,
 	type GitCommitSha1,
 	type PosixRelativePath,
 } from '../src/domain/v422-types';
+import { computeCrc32 } from '../src/domain/png-chunks';
 
 const VALID_PAT = 'github_pat_testtoken0123456789ABCDEFGH';
 const T0_ISO = '2026-12-15T12:00:00.000Z';
@@ -1015,6 +1019,8 @@ test('styles.css and UI source files satisfy strict Obsidian CSS scoping, theme 
 	const stylesText = readFileSync(path.join(root, 'styles.css'), 'utf8');
 
 	assert.equal(stylesText.includes('prefers-color-scheme'), false);
+	assert.equal(stylesText.includes('container-type: inline-size;'), true);
+	assert.equal(stylesText.includes('@container (max-width: 560px)'), true);
 	assert.equal(/(?:^|[^a-zA-Z0-9_.-])(:root|body|\.theme-dark|\.theme-light)\b/.test(stylesText), false);
 	assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(stylesText), false);
 
@@ -1153,4 +1159,71 @@ test('Post-commit and manual SHA-bind index write errors recover cleanly without
 	if (bindCorruptErr.kind === 'index-corrupted') {
 		assert.ok(bindCorruptErr.actionError);
 	}
+});
+
+function buildMinimalValidPng(rgb: readonly [number, number, number]): Uint8Array {
+	const u32BE = (value: number): Uint8Array => new Uint8Array([
+		(value >>> 24) & 0xff,
+		(value >>> 16) & 0xff,
+		(value >>> 8) & 0xff,
+		value & 0xff,
+	]);
+	const concat = (chunks: readonly Uint8Array[]): Uint8Array => {
+		const total = chunks.reduce((sum, item) => sum + item.byteLength, 0);
+		const out = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			out.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return out;
+	};
+	const makeChunk = (type: string, data: Uint8Array): Uint8Array => {
+		const typeBytes = new TextEncoder().encode(type);
+		const crc = computeCrc32(concat([typeBytes, data]));
+		return concat([u32BE(data.byteLength), typeBytes, data, u32BE(crc)]);
+	};
+	const signature = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	const ihdr = makeChunk('IHDR', concat([u32BE(1), u32BE(1), new Uint8Array([8, 2, 0, 0, 0])]));
+	const idat = makeChunk('IDAT', new Uint8Array(deflateSync(new Uint8Array([0, rgb[0], rgb[1], rgb[2]]))));
+	const iend = makeChunk('IEND', new Uint8Array(0));
+	return concat([signature, ihdr, idat, iend]);
+}
+
+test('Wave 5C: prepareCurrentNote keeps pin-only asset references, detects asset drift, and CRLF line endings normalize cleanly', async () => {
+	const harness = createHarness();
+	const notePath = asPosixRelativePath('Notes/WithAsset.md');
+	const assetPath = asPosixRelativePath('Assets/cover.png');
+	const coverBytes = buildMinimalValidPng([12, 34, 56]);
+	harness.vault.notes.set(notePath, '---\ntitle: With Asset\n---\n\n![[Assets/cover.png]]\n');
+	harness.vault.assets.set(assetPath, coverBytes);
+
+	const ready = await harness.coordinator.prepareCurrentNote(notePath);
+	assert.equal(ready.kind, 'review-ready');
+	if (ready.kind === 'review-ready') {
+		assert.equal(ready.review.processedAssets.length, 1);
+		assert.equal(ready.review.snapshot.assets.length, 1);
+		const pin = ready.review.snapshot.assets[0];
+		assert.ok(pin);
+		assert.equal(pin.vaultPath, assetPath);
+		assert.equal(pin.assetSha256, await sha256Bytes(coverBytes));
+		assert.equal('bytes' in pin, false);
+		assert.equal(pin.bytes, undefined);
+	}
+
+	// Mutating asset bytes between preparation and publish confirmation triggers C-03 stale abort.
+	const confirmation = harness.coordinator.requestConfirmation();
+	harness.vault.assets.set(assetPath, buildMinimalValidPng([99, 100, 101]));
+	const stale = await harness.coordinator.executeConfirmedPublish(confirmation.session.sessionId);
+	assert.equal(stale.kind, 'stale');
+	if (stale.kind === 'stale') {
+		assert.deepEqual(stale.driftedPaths, [assetPath]);
+	}
+
+	// CRLF on disk vs LF in editor normalizes cleanly; actual text edit diverges cleanly.
+	const crlfDisk = '---\r\ntitle: Windows Note\r\n---\r\n\r\nLine 1\r\nLine 2\r\n';
+	const lfEditorClean = '---\ntitle: Windows Note\n---\n\nLine 1\nLine 2\n';
+	const lfEditorDirty = '---\ntitle: Windows Note\n---\n\nLine 1\nLine 2 edited\n';
+	assert.equal(normalizeLfText(lfEditorClean), normalizeLfText(crlfDisk));
+	assert.notEqual(normalizeLfText(lfEditorDirty), normalizeLfText(crlfDisk));
 });

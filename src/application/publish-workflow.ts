@@ -45,6 +45,7 @@ import {
 import {
 	type MediaDiagnostic,
 	type MediaPipeline,
+	type SnapshotAssetPin,
 } from './media-pipeline';
 import {
 	type ClockPort,
@@ -659,9 +660,9 @@ export class PublishWorkflowCoordinator {
 				});
 			}
 
-			const snapshot = await this.deps.contentPipeline.captureSnapshot(sourcePath, profile);
+			const manifest = await this.deps.contentPipeline.captureNoteSnapshotManifest(sourcePath, profile);
 			const targetPathRes = this.deps.contentPipeline.resolveTargetNotePath(
-				snapshot,
+				manifest,
 				profile,
 				context.existingRecord,
 			);
@@ -669,6 +670,7 @@ export class PublishWorkflowCoordinator {
 			let processedAssets: readonly GitPublishAssetEntry[] = [];
 			let mediaDiagnostics: readonly MediaDiagnostic[] = [];
 			let assetPathsBySource: Readonly<Record<string, PosixRelativePath>> = {};
+			let assetPins: readonly SnapshotAssetPin[] = [];
 			const extraDiagnostics: PreflightDiagnosticItem[] = [];
 
 			if (targetPathRes.ok) {
@@ -681,13 +683,19 @@ export class PublishWorkflowCoordinator {
 						message: `Derived asset target directory "${targetAssetDir}" is outside allowed repository paths.`,
 					});
 				} else {
-					const mediaResult = await this.deps.mediaPipeline.processAssets(snapshot.assets, targetAssetDir);
+					const mediaResult = await this.deps.mediaPipeline.processAssetsSeriallyFromVault(
+						manifest.assetPaths,
+						(assetPath) => this.deps.vault.readAssetBytes(assetPath),
+						targetAssetDir,
+					);
 					processedAssets = mediaResult.assets;
 					mediaDiagnostics = mediaResult.diagnostics;
 					assetPathsBySource = mediaResult.targetPathBySourceVaultPath;
+					assetPins = mediaResult.assetPins;
 				}
 			}
 
+			const snapshot = this.deps.contentPipeline.finalizeSnapshotWithAssetPins(manifest, assetPins);
 			const publishedSlugMap = await this.deps.indexService.buildPublishedSlugMap(profile);
 			const processedContent = await this.deps.contentPipeline.process(snapshot, profile, {
 				publishedSlugMap,
