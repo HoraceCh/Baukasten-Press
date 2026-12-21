@@ -1,4 +1,4 @@
-import { requireApiVersion, type App, type Plugin } from 'obsidian';
+import { normalizePath, requireApiVersion, type App, type Plugin } from 'obsidian';
 
 import type { SecretCredentialPort, SiteProfileStorePort } from '../../application/ports';
 import {
@@ -6,13 +6,88 @@ import {
 	type PluginDataLoadResult,
 	type PluginSettingsEnvelopeV3,
 } from '../../contracts/site-profile';
-import { GITHUB_PAT_SECRET_ID, validateGitHubPatInput } from '../../contracts/v422-security';
+import {
+	GITHUB_PAT_SECRET_ID,
+	hasControlCharacter,
+	sanitizeErrorSummary,
+	validateGitHubPatInput,
+} from '../../contracts/v422-security';
+import { isPosixRelativePath } from '../../domain/v422-types';
+
+type SiteProfilePluginLike = Pick<Plugin, 'loadData' | 'saveData'> & {
+	readonly app?: Pick<App, 'vault'>;
+	readonly manifest?: { readonly id: string };
+};
+
+function isSafeManifestId(value: string): boolean {
+	return (
+		value.length > 0
+		&& value !== '.'
+		&& value !== '..'
+		&& !value.includes('/')
+		&& !value.includes('\\')
+		&& !value.includes('..')
+		&& !hasControlCharacter(value)
+	);
+}
 
 export class ObsidianSiteProfileStore implements SiteProfileStorePort {
-	public constructor(private readonly plugin: Pick<Plugin, 'loadData' | 'saveData'>) {}
+	public constructor(private readonly plugin: SiteProfilePluginLike) {}
 
 	public async loadEnvelope(): Promise<PluginDataLoadResult> {
 		const rawData: unknown = await this.plugin.loadData();
+		const app = this.plugin.app;
+		const manifestId = this.plugin.manifest?.id;
+		if ((rawData === null || rawData === undefined) && app?.vault?.adapter && typeof manifestId === 'string') {
+			const configDir = normalizePath(app.vault.configDir).replace(/^\/+|\/+$/g, '');
+			if (isPosixRelativePath(configDir) && isSafeManifestId(manifestId)) {
+				const adapter = app.vault.adapter;
+				const dataPath = normalizePath(`${configDir}/plugins/${manifestId}/data.json`);
+				let exists = false;
+				try {
+					exists = await adapter.exists(dataPath);
+				} catch (error: unknown) {
+					return {
+						kind: 'corrupted',
+						error: `Failed to inspect plugin data.json: ${sanitizeErrorSummary(error)}`,
+						rawData: null,
+					};
+				}
+				if (exists) {
+					let rawText: string;
+					try {
+						rawText = await adapter.read(dataPath);
+					} catch (error: unknown) {
+						return {
+							kind: 'corrupted',
+							error: `Failed to read plugin data.json: ${sanitizeErrorSummary(error)}`,
+							rawData: null,
+						};
+					}
+					if (rawText.trim().length === 0) {
+						return {
+							kind: 'corrupted',
+							error: 'Plugin data.json exists on disk but is empty.',
+							rawData: rawText,
+						};
+					}
+					let parsed: unknown;
+					try {
+						parsed = JSON.parse(rawText);
+					} catch (error: unknown) {
+						return {
+							kind: 'corrupted',
+							error: `Plugin data.json contains malformed JSON: ${sanitizeErrorSummary(error)}`,
+							rawData: null,
+						};
+					}
+					if (parsed === null) {
+						return parsePluginDataEnvelope(null);
+					}
+					return parsePluginDataEnvelope(parsed);
+				}
+			}
+		}
 		return parsePluginDataEnvelope(rawData);
 	}
 

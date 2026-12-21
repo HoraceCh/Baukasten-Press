@@ -76,6 +76,119 @@ export interface MediaProcessOptions {
 	readonly formatAssetFileName?: (vaultPath: PosixRelativePath, outputSha256: ContentSha256) => string;
 }
 
+export const LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB = 150;
+export const SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB = 180;
+export const FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB = 180;
+
+export type MediaMemoryBudgetViolationCode =
+	| 'INVALID_MEASUREMENT'
+	| 'SINGLE_LOSSLESS_BUDGET_EXCEEDED'
+	| 'FIVE_LOSSLESS_BUDGET_EXCEEDED'
+	| 'SINGLE_ROTATION_BUDGET_EXCEEDED'
+	| 'FIVE_ROTATION_BUDGET_EXCEEDED'
+	| 'POST_ROTATION_RECOVERY_EXCEEDED';
+
+export interface MediaMemoryBudgetInput {
+	readonly baselineMiB: number;
+	readonly singleRotationPeakDeltaMiB: number;
+	readonly singleRotationSettledMiB: number;
+	readonly fiveRotationPeakDeltaMiB: number;
+	readonly fiveRotationSettledMiB: number;
+	readonly singleLosslessPeakDeltaMiB?: number;
+	readonly fiveLosslessPeakDeltaMiB?: number;
+	readonly repeatedSingleRotationPeakDeltaMiB?: number;
+	readonly repeatedSingleRotationSettledMiB?: number;
+}
+
+export interface MediaMemoryBudgetResult {
+	readonly ok: boolean;
+	readonly budgetsMiB: {
+		readonly losslessDeltaMiB: number;
+		readonly singleRotationDeltaMiB: number;
+		readonly fiveRotationDeltaMiB: number;
+	};
+	readonly violations: readonly MediaMemoryBudgetViolationCode[];
+}
+
+function isFinitePositive(value: unknown): value is number {
+	return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function isFiniteNonNegative(value: unknown): value is number {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function evaluateMediaMemoryBudgets(input: MediaMemoryBudgetInput): MediaMemoryBudgetResult {
+	const budgetsMiB = {
+		losslessDeltaMiB: LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB,
+		singleRotationDeltaMiB: SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
+		fiveRotationDeltaMiB: FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
+	};
+
+	const candidate: unknown = input;
+	if (
+		!isPlainRecord(candidate)
+		|| !isFinitePositive(input.baselineMiB)
+		|| !isFiniteNonNegative(input.singleRotationPeakDeltaMiB)
+		|| !isFinitePositive(input.singleRotationSettledMiB)
+		|| !isFiniteNonNegative(input.fiveRotationPeakDeltaMiB)
+		|| !isFinitePositive(input.fiveRotationSettledMiB)
+		|| (input.singleLosslessPeakDeltaMiB !== undefined && !isFiniteNonNegative(input.singleLosslessPeakDeltaMiB))
+		|| (input.fiveLosslessPeakDeltaMiB !== undefined && !isFiniteNonNegative(input.fiveLosslessPeakDeltaMiB))
+		|| (input.repeatedSingleRotationPeakDeltaMiB !== undefined && !isFiniteNonNegative(input.repeatedSingleRotationPeakDeltaMiB))
+		|| (input.repeatedSingleRotationSettledMiB !== undefined && !isFinitePositive(input.repeatedSingleRotationSettledMiB))
+	) {
+		return {
+			ok: false,
+			budgetsMiB,
+			violations: ['INVALID_MEASUREMENT'],
+		};
+	}
+
+	const violations: MediaMemoryBudgetViolationCode[] = [];
+
+	if (
+		input.singleLosslessPeakDeltaMiB !== undefined
+		&& input.singleLosslessPeakDeltaMiB > LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB
+	) {
+		violations.push('SINGLE_LOSSLESS_BUDGET_EXCEEDED');
+	}
+	if (
+		input.fiveLosslessPeakDeltaMiB !== undefined
+		&& input.fiveLosslessPeakDeltaMiB > LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB
+	) {
+		violations.push('FIVE_LOSSLESS_BUDGET_EXCEEDED');
+	}
+	if (
+		input.singleRotationPeakDeltaMiB > SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| (
+			input.repeatedSingleRotationPeakDeltaMiB !== undefined
+			&& input.repeatedSingleRotationPeakDeltaMiB > SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		)
+	) {
+		violations.push('SINGLE_ROTATION_BUDGET_EXCEEDED');
+	}
+	if (input.fiveRotationPeakDeltaMiB > FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB) {
+		violations.push('FIVE_ROTATION_BUDGET_EXCEEDED');
+	}
+	if (
+		input.singleRotationSettledMiB > input.baselineMiB + SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| input.fiveRotationSettledMiB > input.baselineMiB + FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| (
+			input.repeatedSingleRotationSettledMiB !== undefined
+			&& input.repeatedSingleRotationSettledMiB > input.baselineMiB + SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		)
+	) {
+		violations.push('POST_ROTATION_RECOVERY_EXCEEDED');
+	}
+
+	return {
+		ok: violations.length === 0,
+		budgetsMiB,
+		violations,
+	};
+}
+
 function stripLosslessMetadata(
 	rawBytes: Uint8Array,
 	format: 'jpeg' | 'png',
@@ -100,15 +213,17 @@ export function createBrowserCanvasImageRotator(
 ): ImageRotatorPort {
 	return {
 		async rotateUpright(bytes: Uint8Array, mimeType: 'image/jpeg' | 'image/png'): Promise<Uint8Array> {
-			const blobBytes: Uint8Array<ArrayBuffer> = (
+			let blobBytes: Uint8Array<ArrayBuffer> | null = (
 				bytes.buffer instanceof ArrayBuffer
 				&& bytes.byteOffset === 0
 				&& bytes.byteLength === bytes.buffer.byteLength
 			)
 				? new Uint8Array(bytes.buffer)
 				: bytes.slice();
-			const inputBlob = new Blob([blobBytes], { type: mimeType });
+			let inputBlob: Blob | null = new Blob([blobBytes], { type: mimeType });
 			const bitmap = await decodeImageBitmap(inputBlob, { imageOrientation: 'from-image' });
+			inputBlob = null;
+			blobBytes = null;
 			let canvas: HTMLCanvasElement | null = null;
 			let bitmapClosed = false;
 			let canvasReleased = false;
@@ -229,8 +344,12 @@ export class MediaPipeline {
 				computeDeterministicAssetName(posixBasename(vaultPath), outputSha256, 8));
 
 		// Read, pin, and process one vault asset at a time so multi-MB source buffers are not kept simultaneously.
-		for (const vaultPath of assetPaths) {
-			const rawBytes = await readAssetBytes(vaultPath);
+		for (let index = 0; index < assetPaths.length; index += 1) {
+			const vaultPath = assetPaths[index];
+			if (vaultPath === undefined) {
+				continue;
+			}
+			let rawBytes = await readAssetBytes(vaultPath);
 			if (rawBytes === null) {
 				continue;
 			}
@@ -246,6 +365,12 @@ export class MediaPipeline {
 				emittedByTargetPath,
 				targetPathBySourceVaultPath,
 			);
+			rawBytes = null;
+			if (index < assetPaths.length - 1 && typeof window !== 'undefined') {
+				await new Promise<void>((resolve) => {
+					window.setTimeout(resolve, 0);
+				});
+			}
 		}
 
 		return {

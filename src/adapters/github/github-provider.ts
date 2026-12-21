@@ -144,7 +144,43 @@ function buildCandidatePrBranches(prBranch: string, intentId: string): string[] 
 	return candidates;
 }
 
+function isStandardGitHubNotFound(body: unknown): boolean {
+	return isPlainRecord(body) && typeof body.message === 'string' && /^not found$/i.test(body.message.trim());
+}
+
+function isMissingCommitRefNotFound(body: unknown): boolean {
+	return isPlainRecord(body)
+		&& typeof body.message === 'string'
+		&& /^no commit found(?: for the ref\b.*)?$/i.test(body.message.trim());
+}
+
+function assertRegularTreeCandidatePath(
+	assetPath: PosixRelativePath,
+	nonRegularPaths: ReadonlySet<string>,
+	nonDirectoryPrefixPaths: ReadonlySet<string>,
+): void {
+	if (nonRegularPaths.has(assetPath)) {
+		throw new GitHubProviderError(
+			'api-error',
+			`Remote path "${assetPath}" is not a regular file in the repository tree.`,
+		);
+	}
+	const segments = assetPath.split('/');
+	for (let index = 1; index < segments.length; index += 1) {
+		const prefix = segments.slice(0, index).join('/');
+		if (nonDirectoryPrefixPaths.has(prefix)) {
+			throw new GitHubProviderError(
+				'api-error',
+				`Remote ancestor path "${prefix}" for "${assetPath}" is not a directory in the repository tree.`,
+			);
+		}
+	}
+}
+
 function hasExactPublishIntentTrailer(message: string, intentId: string): boolean {
+	if (intentId.trim().length === 0 || /[\r\n]/.test(intentId)) {
+		return false;
+	}
 	const expectedLine = `Baukasten-Publish-Id: ${intentId}`;
 	for (const line of message.split('\n')) {
 		const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
@@ -362,10 +398,15 @@ export class GitHubProvider implements GitProviderPort {
 			let targetBranchExists = false;
 			if (refResponse.status === 200) {
 				targetBranchExists = true;
-			} else if (refResponse.status === 404 || refResponse.status === 409) {
+			} else if (refResponse.status === 409 || (refResponse.status === 404 && isStandardGitHubNotFound(refResponse.body))) {
 				targetBranchExists = false;
 			} else {
-				const message = extractApiMessage(refResponse.body, `GitHub branch check failed with HTTP ${refResponse.status}.`);
+				const message = extractApiMessage(
+					refResponse.body,
+					refResponse.status === 404
+						? 'GitHub returned an ambiguous HTTP 404 response.'
+						: `GitHub branch check failed with HTTP ${refResponse.status}.`,
+				);
 				return {
 					ok: false,
 					code: mapHttpErrorCode(refResponse.status, refResponse.headers, message),
@@ -427,13 +468,21 @@ export class GitHubProvider implements GitProviderPort {
 
 		try {
 			const slug = parseRepoSlug(validProfile.targetRepo);
-			const targetRef = await this.getBranchHeadSha(slug, validProfile.targetBranch, validatedToken);
-			if (targetRef === null) {
+			const targetLookup = await this.getBranchHeadLookup(slug, validProfile.targetBranch, validatedToken);
+			if (targetLookup.kind === 'empty-repo-409') {
 				return {
 					kind: 'empty-repository',
 					targetBranch: validProfile.targetBranch,
 				};
 			}
+			if (targetLookup.kind === 'missing-branch-404') {
+				await this.assertRepositoryReadable(slug, validatedToken);
+				return {
+					kind: 'empty-repository',
+					targetBranch: validProfile.targetBranch,
+				};
+			}
+			const targetRef = targetLookup.sha;
 
 			const targetTreeSha = await this.getCommitTreeSha(slug, targetRef, validatedToken);
 			const targetRemoteFile = await this.getRemoteFileAtRef(slug, remotePath, targetRef, validatedToken);
@@ -1032,6 +1081,17 @@ export class GitHubProvider implements GitProviderPort {
 				retryable: false,
 			};
 		}
+		if (
+			parsedProfile.value.targetRepo !== pending.targetRepo
+			|| parsedProfile.value.targetBranch === undefined
+			|| parsedProfile.value.targetBranch !== pending.targetBranch
+		) {
+			return {
+				status: 'failed',
+				summary: 'Active site profile destination does not match pending publish target repository or branch.',
+				retryable: false,
+			};
+		}
 
 		const activeBranch = pending.publishMode === 'pr' && pending.prBranch
 			? pending.prBranch
@@ -1151,6 +1211,13 @@ export class GitHubProvider implements GitProviderPort {
 
 			if (matchedCommitSha === null) {
 				if (!anyBranchInconclusive) {
+					if (!sawExistingBranch) {
+						if (baseCommitSha !== null) {
+							await this.getCommitTreeSha(slug, baseCommitSha, validatedToken.token);
+						} else {
+							await this.assertRepositoryReadable(slug, validatedToken.token);
+						}
+					}
 					const reason = !sawExistingBranch
 						? (pending.publishMode === 'pr'
 							? 'Pending pull request branch does not exist on GitHub.'
@@ -1194,7 +1261,56 @@ export class GitHubProvider implements GitProviderPort {
 				};
 			}
 
-			const matchedPr = await this.findPullRequestForHead(slug, matchedBranch, validatedToken.token);
+			const prCandidates = await this.listPullRequestsForHeadStrict(
+				slug,
+				matchedBranch,
+				pending.targetBranch,
+				validatedToken.token,
+			);
+			const expectedRepoLower = pending.targetRepo.toLowerCase();
+			const matchingOpenPrs: PullRequestSummary[] = [];
+			const matchingMergedPrs: PullRequestSummary[] = [];
+
+			for (const pr of prCandidates) {
+				if (
+					pr.headRepoFullName === null
+					|| pr.headRepoFullName.toLowerCase() !== expectedRepoLower
+					|| pr.baseRef !== pending.targetBranch
+					|| pr.headRef !== matchedBranch
+				) {
+					continue;
+				}
+				if (pr.state === 'open' && !pr.merged) {
+					if (pr.headSha === null || pr.headSha === matchedCommitSha) {
+						matchingOpenPrs.push(pr);
+					}
+					continue;
+				}
+				if (pr.merged) {
+					const matchesCommit = pr.headSha === matchedCommitSha || pr.mergeCommitSha === matchedCommitSha;
+					const matchesBase = baseCommitSha !== null && pr.mergeCommitSha === baseCommitSha;
+					if (matchesCommit && !matchesBase) {
+						matchingMergedPrs.push(pr);
+					}
+				}
+			}
+
+			if (matchingOpenPrs.length > 1 || (matchingOpenPrs.length === 0 && matchingMergedPrs.length > 1)) {
+				return {
+					status: 'unresolved-reconciliation-required',
+					reason: 'Multiple pull requests matched the pending publish commit; reconcile manually.',
+					historyUrl,
+					pagesFetched,
+					commitsScanned,
+					updatedAt: this.clock.nowIso(),
+				};
+			}
+
+			const matchedPr = matchingOpenPrs.length === 1
+				? (matchingOpenPrs[0] ?? null)
+				: matchingMergedPrs.length === 1
+					? (matchingMergedPrs[0] ?? null)
+					: null;
 			if (matchedPr !== null && matchedPr.state === 'open') {
 				const committedFile = await this.getRemoteFileAtRef(slug, pending.remotePath, matchedCommitSha, validatedToken.token);
 				if (committedFile === null) {
@@ -1694,18 +1810,45 @@ export class GitHubProvider implements GitProviderPort {
 		return lastResponse;
 	}
 
-	private async getBranchHeadSha(
+	private async assertRepositoryReadable(slug: ParsedRepoSlug, token: string): Promise<void> {
+		const res = await this.requestJson(
+			'GET',
+			`/repos/${slug.encodedOwner}/${slug.encodedRepo}`,
+			token,
+		);
+		if (res.status >= 400) {
+			const message = extractApiMessage(res.body, `Failed to verify repository access (HTTP ${res.status}).`);
+			throw new GitHubProviderError(mapHttpErrorCode(res.status, res.headers, message), message, {
+				httpStatus: res.status,
+			});
+		}
+		if (!isPlainRecord(res.body) || typeof res.body.default_branch !== 'string') {
+			throw new GitHubProviderError('api-error', 'GitHub repository response did not include expected metadata.');
+		}
+	}
+
+	private async getBranchHeadLookup(
 		slug: ParsedRepoSlug,
 		branch: string,
 		token: string,
-	): Promise<GitCommitSha1 | null> {
+	): Promise<{ readonly kind: 'found'; readonly sha: GitCommitSha1 } | { readonly kind: 'empty-repo-409' } | { readonly kind: 'missing-branch-404' }> {
 		const res = await this.requestJson(
 			'GET',
 			`/repos/${slug.encodedOwner}/${slug.encodedRepo}/git/ref/heads/${encodePathSegments(branch)}`,
 			token,
 		);
-		if (res.status === 404 || res.status === 409) {
-			return null;
+		if (res.status === 409) {
+			return { kind: 'empty-repo-409' };
+		}
+		if (res.status === 404) {
+			if (!isStandardGitHubNotFound(res.body)) {
+				throw new GitHubProviderError(
+					'not-found',
+					extractApiMessage(res.body, 'GitHub returned an ambiguous HTTP 404 response.'),
+					{ httpStatus: 404 },
+				);
+			}
+			return { kind: 'missing-branch-404' };
 		}
 		if (res.status >= 400) {
 			const message = extractApiMessage(res.body, `Failed to read branch "${branch}" (HTTP ${res.status}).`);
@@ -1716,7 +1859,16 @@ export class GitHubProvider implements GitProviderPort {
 		if (!isPlainRecord(res.body) || !isPlainRecord(res.body.object) || !isGitCommitSha1(res.body.object.sha)) {
 			throw new GitHubProviderError('api-error', 'GitHub branch ref response did not contain a valid commit SHA.');
 		}
-		return asGitCommitSha1(res.body.object.sha);
+		return { kind: 'found', sha: asGitCommitSha1(res.body.object.sha) };
+	}
+
+	private async getBranchHeadSha(
+		slug: ParsedRepoSlug,
+		branch: string,
+		token: string,
+	): Promise<GitCommitSha1 | null> {
+		const lookup = await this.getBranchHeadLookup(slug, branch, token);
+		return lookup.kind === 'found' ? lookup.sha : null;
 	}
 
 	private async getCommitTreeSha(slug: ParsedRepoSlug, commitSha: GitCommitSha1, token: string): Promise<string> {
@@ -1749,6 +1901,13 @@ export class GitHubProvider implements GitProviderPort {
 			token,
 		);
 		if (res.status === 404) {
+			if (!isStandardGitHubNotFound(res.body)) {
+				throw new GitHubProviderError(
+					'not-found',
+					extractApiMessage(res.body, 'GitHub returned an ambiguous HTTP 404 response.'),
+					{ httpStatus: 404 },
+				);
+			}
 			return null;
 		}
 		if (res.status >= 400) {
@@ -1757,7 +1916,7 @@ export class GitHubProvider implements GitProviderPort {
 				httpStatus: res.status,
 			});
 		}
-		return this.decodeRemoteFileBody(slug, res.body, token);
+		return this.decodeRemoteFileBody(slug, res.body, token, remotePath);
 	}
 
 	private async tryGetRemoteFileAtRefStrict(
@@ -1771,7 +1930,17 @@ export class GitHubProvider implements GitProviderPort {
 			`/repos/${slug.encodedOwner}/${slug.encodedRepo}/contents/${encodePathSegments(remotePath)}?ref=${encodeURIComponent(refSha)}`,
 			token,
 		);
-		if (res.status === 404 || res.status === 422) {
+		if (res.status === 404) {
+			if (!isStandardGitHubNotFound(res.body) && !isMissingCommitRefNotFound(res.body)) {
+				throw new GitHubProviderError(
+					'not-found',
+					extractApiMessage(res.body, 'GitHub returned an ambiguous HTTP 404 response.'),
+					{ httpStatus: 404 },
+				);
+			}
+			return null;
+		}
+		if (res.status === 422) {
 			return null;
 		}
 		if (res.status >= 400) {
@@ -1780,19 +1949,29 @@ export class GitHubProvider implements GitProviderPort {
 				httpStatus: res.status,
 			});
 		}
-		return this.decodeRemoteFileBody(slug, res.body, token);
+		return this.decodeRemoteFileBody(slug, res.body, token, remotePath);
 	}
 
 	private async decodeRemoteFileBody(
 		slug: ParsedRepoSlug,
 		body: unknown,
 		token: string,
+		expectedPath: PosixRelativePath,
 	): Promise<RemoteFileSnapshot> {
 		if (!isPlainRecord(body) || !isGitBlobSha1(body.sha)) {
 			throw new GitHubProviderError('api-error', 'GitHub contents response did not contain a valid blob SHA.');
 		}
+		if (body.target !== undefined || body.submodule_git_url !== undefined) {
+			throw new GitHubProviderError('api-error', 'GitHub contents response did not describe a regular file.');
+		}
 		if (body.type !== undefined && body.type !== 'file') {
 			throw new GitHubProviderError('api-error', 'GitHub contents response did not describe a regular file.');
+		}
+		if (typeof body.path === 'string' && body.path !== expectedPath) {
+			throw new GitHubProviderError(
+				'api-error',
+				`GitHub contents response path did not match requested path "${expectedPath}".`,
+			);
 		}
 		const blobSha = asGitBlobSha1(body.sha);
 		if (typeof body.content === 'string') {
@@ -1843,15 +2022,17 @@ export class GitHubProvider implements GitProviderPort {
 
 		const blobs = Object.create(null) as Record<string, GitBlobSha1>;
 		const nonRegularPaths = new Set<string>();
+		const nonDirectoryPrefixPaths = new Set<string>();
 		for (const item of res.body.tree) {
 			if (!isPlainRecord(item) || typeof item.path !== 'string' || UNSAFE_OBJECT_KEYS.has(item.path)) {
 				continue;
 			}
-			if (item.type !== 'blob' || item.mode === '120000') {
-				nonRegularPaths.add(item.path);
-				continue;
+			if (item.type !== 'tree') {
+				nonDirectoryPrefixPaths.add(item.path);
 			}
-			if (!isGitBlobSha1(item.sha)) {
+			const isRegularBlobMode = item.mode === undefined || item.mode === '100644' || item.mode === '100755';
+			if (item.type !== 'blob' || !isRegularBlobMode || !isGitBlobSha1(item.sha)) {
+				nonRegularPaths.add(item.path);
 				continue;
 			}
 			blobs[item.path] = asGitBlobSha1(item.sha);
@@ -1865,12 +2046,7 @@ export class GitHubProvider implements GitProviderPort {
 						continue;
 					}
 					seenPaths.add(assetPath);
-					if (nonRegularPaths.has(assetPath)) {
-						throw new GitHubProviderError(
-							'api-error',
-							`Remote path "${assetPath}" is not a regular file in the repository tree.`,
-						);
-					}
+					assertRegularTreeCandidatePath(assetPath, nonRegularPaths, nonDirectoryPrefixPaths);
 				}
 			}
 		} else {
@@ -1894,6 +2070,8 @@ export class GitHubProvider implements GitProviderPort {
 				}
 				seenPaths.add(assetPath);
 
+				assertRegularTreeCandidatePath(assetPath, nonRegularPaths, nonDirectoryPrefixPaths);
+
 				if (Object.prototype.hasOwnProperty.call(blobs, assetPath)) {
 					continue;
 				}
@@ -1910,9 +2088,12 @@ export class GitHubProvider implements GitProviderPort {
 					token,
 				);
 				if (itemRes.status === 404) {
-					const message = extractApiMessage(itemRes.body, '');
-					if (/no commit found|ref does not exist/i.test(message)) {
-						throw new GitHubProviderError('not-found', message, { httpStatus: 404 });
+					if (!isStandardGitHubNotFound(itemRes.body)) {
+						throw new GitHubProviderError(
+							'not-found',
+							extractApiMessage(itemRes.body, 'GitHub returned an ambiguous HTTP 404 response.'),
+							{ httpStatus: 404 },
+						);
 					}
 					continue;
 				}
@@ -1933,7 +2114,11 @@ export class GitHubProvider implements GitProviderPort {
 						`GitHub contents response for asset "${assetPath}" was not a file object.`,
 					);
 				}
-				if (itemRes.body.type !== 'file') {
+				if (
+					itemRes.body.type !== 'file'
+					|| itemRes.body.target !== undefined
+					|| itemRes.body.submodule_git_url !== undefined
+				) {
 					throw new GitHubProviderError(
 						'api-error',
 						`GitHub contents response for asset "${assetPath}" was not a regular file.`,
@@ -1945,7 +2130,7 @@ export class GitHubProvider implements GitProviderPort {
 						`GitHub contents response for asset "${assetPath}" did not contain a valid blob SHA.`,
 					);
 				}
-				if (typeof itemRes.body.path === 'string' && itemRes.body.path !== assetPath) {
+				if (typeof itemRes.body.path !== 'string' || itemRes.body.path !== assetPath) {
 					throw new GitHubProviderError(
 						'api-error',
 						`GitHub contents response path did not match requested asset "${assetPath}".`,
@@ -2130,55 +2315,6 @@ export class GitHubProvider implements GitProviderPort {
 			});
 		}
 		return out;
-	}
-
-	private async findPullRequestForHead(
-		slug: ParsedRepoSlug,
-		branch: string,
-		token: string,
-	): Promise<{ readonly number: number; readonly state: 'open' | 'closed'; readonly merged: boolean; readonly mergeCommitSha: GitCommitSha1 | null } | null> {
-		const headQuery = `${slug.owner}:${branch}`;
-		const res = await this.requestJson(
-			'GET',
-			`/repos/${slug.encodedOwner}/${slug.encodedRepo}/pulls?head=${encodeURIComponent(headQuery)}&state=all&per_page=10`,
-			token,
-		);
-		if (res.status >= 400 || !isUnknownArray(res.body)) {
-			return null;
-		}
-
-		let closedMergedCandidate: {
-			readonly number: number;
-			readonly state: 'open' | 'closed';
-			readonly merged: boolean;
-			readonly mergeCommitSha: GitCommitSha1 | null;
-		} | null = null;
-
-		for (const item of res.body) {
-			if (!isPlainRecord(item) || typeof item.number !== 'number' || (item.state !== 'open' && item.state !== 'closed')) {
-				continue;
-			}
-			const merged = item.merged === true || (typeof item.merged_at === 'string' && item.merged_at.length > 0);
-			const mergeCommitSha = isGitCommitSha1(item.merge_commit_sha) ? asGitCommitSha1(item.merge_commit_sha) : null;
-			if (item.state === 'open') {
-				return {
-					number: item.number,
-					state: 'open',
-					merged: false,
-					mergeCommitSha: null,
-				};
-			}
-			if (merged && closedMergedCandidate === null) {
-				closedMergedCandidate = {
-					number: item.number,
-					state: 'closed',
-					merged: true,
-					mergeCommitSha,
-				};
-			}
-		}
-
-		return closedMergedCandidate;
 	}
 
 	private async chooseNonCollidingPrBranch(

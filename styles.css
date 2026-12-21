@@ -163,8 +163,15 @@
 	font: inherit;
 }
 
+.baukasten-press button:focus-visible,
+.baukasten-press input:focus-visible,
+.baukasten-press select:focus-visible,
+.baukasten-press textarea:focus-visible,
+.baukasten-press a:focus-visible,
 .baukasten-press .bp-button:focus-visible,
 .baukasten-press .bp-field:focus-visible,
+.baukasten-press .bp-input:focus-visible,
+.baukasten-press .bp-select:focus-visible,
 .baukasten-press .bp-link:focus-visible,
 .baukasten-press [tabindex]:focus-visible {
 	outline: 2px solid var(--bp-border-focus);
@@ -265,6 +272,10 @@
 	margin: 0;
 	padding: 0;
 	list-style: none;
+}
+
+.baukasten-press .bp-panel > .bp-publication-trail {
+	padding: var(--bp-space-4) var(--bp-space-5);
 }
 
 .baukasten-press .bp-publication-trail > li {
@@ -870,14 +881,31 @@
 		border-left-color: CanvasText;
 	}
 
-	.baukasten-press .bp-button--primary {
+	.baukasten-press .bp-button--primary,
+	.baukasten-press .bp-button.mod-cta {
+		border-width: 2px;
 		border-color: Highlight;
-		background: Highlight;
-		color: HighlightText;
+		background: ButtonFace;
+		color: ButtonText;
 	}
 
+	.baukasten-press .bp-button:disabled,
+	.baukasten-press .bp-button[aria-disabled="true"] {
+		border-color: GrayText;
+		background: ButtonFace;
+		color: GrayText;
+		opacity: 1;
+	}
+
+	.baukasten-press button:focus-visible,
+	.baukasten-press input:focus-visible,
+	.baukasten-press select:focus-visible,
+	.baukasten-press textarea:focus-visible,
+	.baukasten-press a:focus-visible,
 	.baukasten-press .bp-button:focus-visible,
 	.baukasten-press .bp-field:focus-visible,
+	.baukasten-press .bp-input:focus-visible,
+	.baukasten-press .bp-select:focus-visible,
 	.baukasten-press .bp-link:focus-visible,
 	.baukasten-press [tabindex]:focus-visible {
 		outline-color: Highlight;

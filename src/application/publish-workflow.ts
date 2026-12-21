@@ -1294,6 +1294,26 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
+		const preMismatch = await this.verifyLiveProfileMatchesPending(
+			profile,
+			pendingPublish,
+			context.existingRecord,
+			'reconciling',
+		);
+		if (preMismatch !== null) {
+			return this.emit({
+				kind: 'reconciliation-required',
+				context,
+				sourcePath,
+				pendingPublish,
+				reason: preMismatch,
+				historyUrl: buildHistoryUrl(pendingPublish),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: preMismatch,
+			});
+		}
+
 		const token = await this.deps.secretStore.getGitHubPat();
 		if (token === null) {
 			return this.emit({
@@ -1352,6 +1372,33 @@ export class PublishWorkflowCoordinator {
 				commitsScanned: 0,
 				actionError: sanitizeErrorSummary(error),
 			});
+		}
+
+		if (
+			outcome.status === 'committed-and-merged'
+			|| outcome.status === 'pr-open'
+			|| outcome.status === 'pr-merged'
+			|| outcome.status === 'not-found-cleared'
+		) {
+			const postMismatch = await this.verifyLiveProfileMatchesPending(
+				profile,
+				pendingPublish,
+				context.existingRecord,
+				'saving reconciliation results',
+			);
+			if (postMismatch !== null) {
+				return this.emit({
+					kind: 'reconciliation-required',
+					context,
+					sourcePath,
+					pendingPublish,
+					reason: postMismatch,
+					historyUrl: buildHistoryUrl(pendingPublish),
+					pagesFetched: 0,
+					commitsScanned: 0,
+					actionError: postMismatch,
+				});
+			}
 		}
 
 		switch (outcome.status) {
@@ -1525,51 +1572,17 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
-		let liveProfile: AstroSiteProfileV1 | null;
-		try {
-			liveProfile = await this.deps.siteProfileService.getActiveProfile();
-		} catch (error: unknown) {
+		const preMismatch = await this.verifyLiveProfileMatchesPending(
+			profile,
+			pendingPublish,
+			context.existingRecord,
+			'binding a commit SHA',
+		);
+		if (preMismatch !== null) {
 			return this.emit({
 				...this.state,
-				actionError: sanitizeErrorSummary(error),
+				actionError: preMismatch,
 			});
-		}
-		if (
-			liveProfile === null
-			|| liveProfile.profileId !== profile.profileId
-			|| liveProfile.targetRepo !== pendingPublish.targetRepo
-			|| liveProfile.targetBranch !== pendingPublish.targetBranch
-		) {
-			return this.emit({
-				...this.state,
-				actionError: 'Active site profile is unavailable or no longer matches the pending publish profile, repository, or branch; restore the original profile before binding a commit SHA.',
-			});
-		}
-		if (
-			profile.targetRepo !== pendingPublish.targetRepo
-			|| profile.targetBranch !== pendingPublish.targetBranch
-		) {
-			return this.emit({
-				...this.state,
-				actionError: 'Loaded site profile destination does not match the pending publish target repository or branch.',
-			});
-		}
-
-		if (context.existingRecord !== null) {
-			if (
-				context.existingRecord.profileId !== profile.profileId
-				|| context.existingRecord.targetRepo !== pendingPublish.targetRepo
-				|| context.existingRecord.targetBranch !== pendingPublish.targetBranch
-				|| (
-					context.existingRecord.pendingPublish !== undefined
-					&& context.existingRecord.pendingPublish.intentId !== pendingPublish.intentId
-				)
-			) {
-				return this.emit({
-					...this.state,
-					actionError: 'Existing publication index record does not match the active profile or pending publish intent.',
-				});
-			}
 		}
 
 		const normalizedSha = rawCommitSha.trim().toLowerCase();
@@ -1721,6 +1734,19 @@ export class PublishWorkflowCoordinator {
 			}
 		}
 
+		const postMismatch = await this.verifyLiveProfileMatchesPending(
+			profile,
+			pendingPublish,
+			context.existingRecord,
+			'binding a commit SHA',
+		);
+		if (postMismatch !== null) {
+			return this.emit({
+				...this.state,
+				actionError: postMismatch,
+			});
+		}
+
 		const persisted = await this.persistReconciledRecord(
 			nextRecord,
 			context,
@@ -1753,12 +1779,25 @@ export class PublishWorkflowCoordinator {
 		if (this.state.kind !== 'reconciliation-required') {
 			return this.state;
 		}
-		const { context, sourcePath } = this.state;
+		const { context, sourcePath, pendingPublish } = this.state;
 		const profile = context.profile;
 		if (profile === null) {
 			return this.emit({
 				...this.state,
 				actionError: 'Configure the site profile before clearing pending state.',
+			});
+		}
+
+		const mismatch = await this.verifyLiveProfileMatchesPending(
+			profile,
+			pendingPublish,
+			context.existingRecord,
+			'clearing pending state',
+		);
+		if (mismatch !== null) {
+			return this.emit({
+				...this.state,
+				actionError: mismatch,
 			});
 		}
 
@@ -2037,6 +2076,48 @@ export class PublishWorkflowCoordinator {
 		const run = this.workflowQueue.then(operation, operation);
 		this.workflowQueue = run.then(() => undefined, () => undefined);
 		return run;
+	}
+
+	private async verifyLiveProfileMatchesPending(
+		loadedProfile: AstroSiteProfileV1,
+		pendingPublish: PendingPublishIntentV1,
+		existingRecord: PublicationIndexRecordV1 | null,
+		actionLabel: string,
+	): Promise<string | null> {
+		let liveProfile: AstroSiteProfileV1 | null;
+		try {
+			liveProfile = await this.deps.siteProfileService.getActiveProfile();
+		} catch (error: unknown) {
+			return sanitizeErrorSummary(error);
+		}
+		if (
+			liveProfile === null
+			|| liveProfile.profileId !== loadedProfile.profileId
+			|| liveProfile.targetRepo !== pendingPublish.targetRepo
+			|| liveProfile.targetBranch !== pendingPublish.targetBranch
+		) {
+			return `Active site profile is unavailable or no longer matches the pending publish profile, repository, or branch; restore the original profile before ${actionLabel}.`;
+		}
+		if (
+			loadedProfile.targetRepo !== pendingPublish.targetRepo
+			|| loadedProfile.targetBranch !== pendingPublish.targetBranch
+		) {
+			return 'Loaded site profile destination does not match the pending publish target repository or branch.';
+		}
+		if (existingRecord !== null) {
+			if (
+				existingRecord.profileId !== loadedProfile.profileId
+				|| existingRecord.targetRepo !== pendingPublish.targetRepo
+				|| existingRecord.targetBranch !== pendingPublish.targetBranch
+				|| (
+					existingRecord.pendingPublish !== undefined
+					&& existingRecord.pendingPublish.intentId !== pendingPublish.intentId
+				)
+			) {
+				return 'Existing publication index record does not match the active profile or pending publish intent.';
+			}
+		}
+		return null;
 	}
 
 	private async persistReconciledRecord(

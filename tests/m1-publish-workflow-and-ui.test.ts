@@ -1529,3 +1529,109 @@ test('G2: dependency hygiene, missing CSS state classes, status contrast tokens,
 	assert.equal(settingsSource.includes('bp-settings-corrupted-reason'), true);
 	assert.equal(settingsSource.includes("button.buttonEl.setAttribute('aria-describedby', 'bp-settings-corrupted-reason')"), true);
 });
+
+test('Section 9: reconcilePending, manualConfirmNotLanded, and post-await TOCTOU profile drift preserve pendingPublish', async () => {
+	const notePath = asPosixRelativePath('Notes/DriftGuard.md');
+	const remotePath = asPosixRelativePath('src/content/blog/driftguard.md');
+	const profile = makeProfile({ publishMode: 'direct' });
+	const noteText = '---\ntitle: Drift Guard\n---\n\nBody.\n';
+	const noteBlob = await gitBlobSha1Text(noteText);
+	const harness = createHarness({ profile });
+	harness.vault.notes.set(notePath, noteText);
+	const baseSha = harness.remote.branches.get('main');
+	assert.ok(baseSha);
+	const landedSha = harness.remote.pushExternalCommit(
+		'main',
+		remotePath,
+		noteText,
+		'Publish\n\nBaukasten-Publish-Id: intent-drift-guard',
+	);
+	await harness.indexService.upsertRecord({
+		localPath: notePath,
+		profileId: profile.profileId,
+		targetRepo: profile.targetRepo,
+		targetBranch: profile.targetBranch,
+		remotePath,
+		lastMergedBlobSha: null,
+		lastSubmittedBlobSha: null,
+		lastCommitSha: baseSha,
+		lastPrNumber: null,
+		prBranch: null,
+		prHeadSha: null,
+		updatedAt: asIsoUtcTimestamp(T0_ISO),
+		pendingPublish: {
+			intentId: 'intent-drift-guard',
+			publishMode: 'direct',
+			targetRepo: profile.targetRepo,
+			targetBranch: profile.targetBranch,
+			remotePath,
+			expectedBlobSha: noteBlob,
+			snapshotHash: await sha256Bytes(new TextEncoder().encode(noteText)),
+			prBranch: null,
+			startedAt: asIsoUtcTimestamp(T0_ISO),
+			baseCommitSha: baseSha,
+		},
+	});
+
+	const recon = await harness.coordinator.selectNote(notePath, { forceRefresh: true });
+	assert.equal(recon.kind, 'reconciliation-required');
+
+	// 1. Pre-flight profile drift blocks reconcilePending and manualConfirmNotLanded with zero network calls.
+	const reqsBeforeDrift = harness.remote.requests.length;
+	await harness.siteProfileService.saveProfile(makeProfile({ publishMode: 'direct', targetRepo: 'other/repo' }));
+
+	const driftedRecon = await harness.coordinator.reconcilePending();
+	assert.equal(driftedRecon.kind, 'reconciliation-required');
+	if (driftedRecon.kind === 'reconciliation-required') {
+		assert.ok(driftedRecon.actionError);
+	}
+	assert.equal(harness.remote.requests.length, reqsBeforeDrift);
+	assert.equal((await harness.indexService.getRecord(notePath, profile.profileId))?.pendingPublish?.intentId, 'intent-drift-guard');
+
+	const driftedClear = await harness.coordinator.manualConfirmNotLanded();
+	assert.equal(driftedClear.kind, 'reconciliation-required');
+	if (driftedClear.kind === 'reconciliation-required') {
+		assert.ok(driftedClear.actionError);
+	}
+	assert.equal((await harness.indexService.getRecord(notePath, profile.profileId))?.pendingPublish?.intentId, 'intent-drift-guard');
+
+	// 2. Post-await TOCTOU profile drift inside manualBindCommitSha preserves pendingPublish.
+	await harness.siteProfileService.saveProfile(profile);
+	const originalGetActiveProfile = harness.siteProfileService.getActiveProfile.bind(harness.siteProfileService);
+	let activeProfileCalls = 0;
+	harness.siteProfileService.getActiveProfile = async () => {
+		activeProfileCalls += 1;
+		return activeProfileCalls === 1
+			? profile
+			: makeProfile({ publishMode: 'direct', targetBranch: 'develop' });
+	};
+	try {
+		const bindToctou = await harness.coordinator.manualBindCommitSha(landedSha);
+		assert.equal(bindToctou.kind, 'reconciliation-required');
+		if (bindToctou.kind === 'reconciliation-required') {
+			assert.ok(bindToctou.actionError);
+		}
+		assert.equal((await harness.indexService.getRecord(notePath, profile.profileId))?.pendingPublish?.intentId, 'intent-drift-guard');
+	} finally {
+		harness.siteProfileService.getActiveProfile = originalGetActiveProfile;
+	}
+
+	// 3. Post-await TOCTOU profile drift inside reconcilePending preserves pendingPublish.
+	activeProfileCalls = 0;
+	harness.siteProfileService.getActiveProfile = async () => {
+		activeProfileCalls += 1;
+		return activeProfileCalls === 1
+			? profile
+			: makeProfile({ publishMode: 'direct', targetRepo: 'other/repo' });
+	};
+	try {
+		const reconToctou = await harness.coordinator.reconcilePending();
+		assert.equal(reconToctou.kind, 'reconciliation-required');
+		if (reconToctou.kind === 'reconciliation-required') {
+			assert.ok(reconToctou.actionError);
+		}
+		assert.equal((await harness.indexService.getRecord(notePath, profile.profileId))?.pendingPublish?.intentId, 'intent-drift-guard');
+	} finally {
+		harness.siteProfileService.getActiveProfile = originalGetActiveProfile;
+	}
+});

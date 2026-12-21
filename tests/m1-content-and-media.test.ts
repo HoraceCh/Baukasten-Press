@@ -47,8 +47,12 @@ import {
 import type { PublicationIndexRecordV1 } from '../src/contracts/publication-index';
 import type { ClockPort, ImageRotatorPort, VaultSourcePort, YamlCodecPort } from '../src/application/ports';
 import {
+	FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
+	LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB,
 	MediaPipeline,
+	SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
 	createBrowserCanvasImageRotator,
+	evaluateMediaMemoryBudgets,
 	type CapturedAssetBytes,
 } from '../src/application/media-pipeline';
 import { ContentPipeline } from '../src/application/content-pipeline';
@@ -1577,4 +1581,105 @@ test('G1.1: createBrowserCanvasImageRotator closes bitmap before toBlob, resets 
 		/Canvas creation failed/,
 	);
 	assert.equal(throwBitmapClosed, true);
+});
+
+test('G1.1: evaluateMediaMemoryBudgets enforces 150/180/180 MiB caps and rejects historical BAP-103 Wave 5C singleRotation overrun', () => {
+	assert.equal(LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB, 150);
+	assert.equal(SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB, 180);
+	assert.equal(FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB, 180);
+
+	const historicalFail = evaluateMediaMemoryBudgets({
+		baselineMiB: 280,
+		singleRotationPeakDeltaMiB: 198.48,
+		singleRotationSettledMiB: 317.90,
+		fiveRotationPeakDeltaMiB: 126.48,
+		fiveRotationSettledMiB: 291.03,
+	});
+	assert.equal(historicalFail.ok, false);
+	assert.deepEqual(historicalFail.violations, ['SINGLE_ROTATION_BUDGET_EXCEEDED']);
+
+	const validPass = evaluateMediaMemoryBudgets({
+		baselineMiB: 280,
+		singleLosslessPeakDeltaMiB: 140,
+		fiveLosslessPeakDeltaMiB: 150,
+		singleRotationPeakDeltaMiB: 180,
+		singleRotationSettledMiB: 310,
+		fiveRotationPeakDeltaMiB: 179.5,
+		fiveRotationSettledMiB: 320,
+		repeatedSingleRotationPeakDeltaMiB: 170,
+		repeatedSingleRotationSettledMiB: 300,
+	});
+	assert.equal(validPass.ok, true);
+	assert.deepEqual(validPass.violations, []);
+	assert.deepEqual(validPass.budgetsMiB, {
+		losslessDeltaMiB: 150,
+		singleRotationDeltaMiB: 180,
+		fiveRotationDeltaMiB: 180,
+	});
+
+	const repeatedFail = evaluateMediaMemoryBudgets({
+		baselineMiB: 280,
+		singleRotationPeakDeltaMiB: 140,
+		singleRotationSettledMiB: 300,
+		fiveRotationPeakDeltaMiB: 150,
+		fiveRotationSettledMiB: 300,
+		repeatedSingleRotationPeakDeltaMiB: 181,
+	});
+	assert.equal(repeatedFail.ok, false);
+	assert.deepEqual(repeatedFail.violations, ['SINGLE_ROTATION_BUDGET_EXCEEDED']);
+
+	const fiveAndLosslessFail = evaluateMediaMemoryBudgets({
+		baselineMiB: 280,
+		singleLosslessPeakDeltaMiB: 151,
+		fiveLosslessPeakDeltaMiB: 152,
+		singleRotationPeakDeltaMiB: 140,
+		singleRotationSettledMiB: 300,
+		fiveRotationPeakDeltaMiB: 185,
+		fiveRotationSettledMiB: 300,
+	});
+	assert.equal(fiveAndLosslessFail.ok, false);
+	assert.deepEqual(fiveAndLosslessFail.violations, [
+		'SINGLE_LOSSLESS_BUDGET_EXCEEDED',
+		'FIVE_LOSSLESS_BUDGET_EXCEEDED',
+		'FIVE_ROTATION_BUDGET_EXCEEDED',
+	]);
+
+	const recoveryFail = evaluateMediaMemoryBudgets({
+		baselineMiB: 280,
+		singleRotationPeakDeltaMiB: 140,
+		singleRotationSettledMiB: 460.1,
+		fiveRotationPeakDeltaMiB: 140,
+		fiveRotationSettledMiB: 300,
+	});
+	assert.equal(recoveryFail.ok, false);
+	assert.deepEqual(recoveryFail.violations, ['POST_ROTATION_RECOVERY_EXCEEDED']);
+
+	for (const badInput of [
+		{
+			baselineMiB: Number.NaN,
+			singleRotationPeakDeltaMiB: 10,
+			singleRotationSettledMiB: 300,
+			fiveRotationPeakDeltaMiB: 10,
+			fiveRotationSettledMiB: 300,
+		},
+		{
+			baselineMiB: 280,
+			singleRotationPeakDeltaMiB: -1,
+			singleRotationSettledMiB: 300,
+			fiveRotationPeakDeltaMiB: 10,
+			fiveRotationSettledMiB: 300,
+		},
+		{
+			baselineMiB: 280,
+			singleRotationPeakDeltaMiB: 10,
+			singleRotationSettledMiB: 300,
+			fiveRotationPeakDeltaMiB: 10,
+			fiveRotationSettledMiB: 0,
+		},
+		{ baselineMiB: 280 } as unknown as Parameters<typeof evaluateMediaMemoryBudgets>[0],
+	]) {
+		const invalidRes = evaluateMediaMemoryBudgets(badInput);
+		assert.equal(invalidRes.ok, false);
+		assert.deepEqual(invalidRes.violations, ['INVALID_MEASUREMENT']);
+	}
 });
