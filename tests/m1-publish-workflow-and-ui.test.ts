@@ -277,6 +277,8 @@ class FakeGitHubRemote implements HttpTransportPort {
 				return makeJson(404, { message: 'Not Found' });
 			}
 			return makeJson(200, {
+				type: 'file',
+				path: filePath,
 				sha: entry.sha,
 				content: Buffer.from(entry.bytes).toString('base64'),
 			});

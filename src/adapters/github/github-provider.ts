@@ -1964,10 +1964,10 @@ export class GitHubProvider implements GitProviderPort {
 		if (body.target !== undefined || body.submodule_git_url !== undefined) {
 			throw new GitHubProviderError('api-error', 'GitHub contents response did not describe a regular file.');
 		}
-		if (body.type !== undefined && body.type !== 'file') {
+		if (body.type !== 'file') {
 			throw new GitHubProviderError('api-error', 'GitHub contents response did not describe a regular file.');
 		}
-		if (typeof body.path === 'string' && body.path !== expectedPath) {
+		if (typeof body.path !== 'string' || body.path !== expectedPath) {
 			throw new GitHubProviderError(
 				'api-error',
 				`GitHub contents response path did not match requested path "${expectedPath}".`,

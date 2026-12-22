@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
 
 import {
@@ -30,6 +28,10 @@ import {
 	type PendingPublishIntentV1,
 	type PublicationIndexRecordV1,
 } from '../src/contracts/publication-index';
+import {
+	isSafeManifestId,
+	resolvePluginDataFromDisk,
+} from '../src/contracts/plugin-data-disk-fallback';
 import {
 	DEFAULT_ASTRO_SITE_PROFILE,
 	parseAstroSiteProfileV1,
@@ -379,6 +381,8 @@ test('P1-02 & P1-03 checkRemoteSyncStatus handles NO_OP, C-07 asset collisions, 
 		}
 		if (req.url.includes('/contents/src/content/blog/hello.md')) {
 			return makeResponse(200, {
+				type: 'file',
+				path: remotePath,
 				sha: noteSha,
 				content: bytesToBase64(new TextEncoder().encode(markdownContent)),
 			});
@@ -505,7 +509,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(200, { object: { sha: openPrHead } });
 		}
 		if (req.method === 'GET' && req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_PR_HEAD}`)) {
-			return makeResponse(200, { sha: BLOB_OLD, content: bytesToBase64(new TextEncoder().encode('# Draft')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_OLD, content: bytesToBase64(new TextEncoder().encode('# Draft')) });
 		}
 		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_PR_HEAD}`)) {
 			return makeResponse(200, { sha: COMMIT_PR_HEAD, tree: { sha: 'tree-pr-cur' } });
@@ -571,7 +575,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return prDeleted ? makeResponse(404, { message: 'Not Found' }) : makeResponse(200, { object: { sha: COMMIT_NEXT } });
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
-			return makeResponse(200, { sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# External')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# External')) });
 		}
 		throw new Error(`Unexpected: ${req.url}`);
 	});
@@ -605,14 +609,14 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(200, { tree: [{ path: remotePath, type: 'blob', sha: targetBlobAtMain }] });
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_TARGET_ADV}`)) {
-			return makeResponse(200, { sha: targetBlobAtMain, content: bytesToBase64(new TextEncoder().encode('# Merged')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: targetBlobAtMain, content: bytesToBase64(new TextEncoder().encode('# Merged')) });
 		}
 		if (req.url.endsWith('/pulls/42')) {
 			return makeResponse(200, prStatePayload);
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_MERGED}`)) {
 			return mergeCommitStatus === 200
-				? makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
+				? makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
 				: makeResponse(mergeCommitStatus, { message: 'No commit found' });
 		}
 		throw new Error(`Unexpected: ${req.url}`);
@@ -750,7 +754,7 @@ test('P1-09..P1-11 (C-06) pendingPublish WAL reconciliation, bounded scan cap, z
 				return makeResponse(200, { status: 'ahead', ahead_by: 15, commits: compareCommits });
 			}
 			if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
-				return makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
+				return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
 			}
 			throw new Error(`Unexpected: ${req.url}`);
 		}),
@@ -781,7 +785,7 @@ test('P1-09..P1-11 (C-06) pendingPublish WAL reconciliation, bounded scan cap, z
 			if (req.url.includes('page=2')) return makeResponse(200, makePage(2, false));
 			if (req.url.includes('page=3')) return makeResponse(200, makePage(3, true));
 			if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
-				return makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
+				return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
 			}
 			throw new Error(`Unexpected: ${req.url}`);
 		}),
@@ -817,7 +821,7 @@ test('P1-09..P1-11 (C-06) pendingPublish WAL reconciliation, bounded scan cap, z
 			return makeResponse(200, { sha: COMMIT_NEXT, html_url: `https://github.com/horace/astro-blog/commit/${COMMIT_NEXT}` });
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
-			return makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
 		}
 		return makeResponse(404, { message: 'Not Found' });
 	});
@@ -1044,47 +1048,111 @@ test('SiteProfileService fails closed on corrupted data, preserves legacyQueueAr
 	await assert.rejects(() => service.saveProfile(profile), /corrupted/i);
 });
 
-test('G4 regression: malformed, empty, or unreadable existing data.json fails closed instead of falling back to fresh-empty', async () => {
+test('G4 regression: resolvePluginDataFromDisk and isSafeManifestId fail closed for malformed, empty, or unreadable data.json', async () => {
 	const profile = makeProfile({ targetRepo: 'horace/astro-blog' });
+	const dataPath = 'vault-cfg/plugins/baukasten-press/data.json';
 	const secrets: SecretCredentialPort = {
 		getGitHubPat: async () => null,
 		setGitHubPat: async () => {},
 		clearGitHubPat: async () => {},
 	};
 
-	for (const corruptedResult of [
-		{ kind: 'corrupted', error: 'Plugin data.json contains malformed JSON: Unexpected token', rawData: null },
-		{ kind: 'corrupted', error: 'Plugin data.json exists on disk but is empty.', rawData: '   ' },
-		{ kind: 'corrupted', error: 'Failed to read plugin data.json: EACCES', rawData: null },
-	] as const satisfies readonly PluginDataLoadResult[]) {
+	// Safe vs unsafe manifest IDs.
+	assert.equal(isSafeManifestId('baukasten-press'), true);
+	for (const unsafeId of ['', '.', '..', 'a/b', 'a\\b', 'bad..id', 'bad\nid', 'bad\0id']) {
+		assert.equal(isSafeManifestId(unsafeId), false, `expected unsafe manifest id: ${JSON.stringify(unsafeId)}`);
+	}
+
+	// Absent file returns null so caller falls back to parsePluginDataEnvelope(rawData).
+	const absentResult = await resolvePluginDataFromDisk({
+		exists: async () => false,
+		read: async () => {
+			throw new Error('read must not be called when file does not exist');
+		},
+	}, dataPath);
+	assert.equal(absentResult, null);
+
+	// Literal JSON null returns fresh-empty.
+	const literalNullResult = await resolvePluginDataFromDisk({
+		exists: async () => true,
+		read: async () => 'null',
+	}, dataPath);
+	assert.equal(literalNullResult?.kind, 'fresh-empty');
+
+	// Valid v3 JSON returns v3 envelope.
+	const validV3Json = JSON.stringify({
+		schemaVersion: 3,
+		activeProfile: profile,
+	});
+	const validV3Result = await resolvePluginDataFromDisk({
+		exists: async () => true,
+		read: async () => validV3Json,
+	}, dataPath);
+	assert.equal(validV3Result?.kind, 'v3');
+	if (validV3Result?.kind === 'v3') {
+		assert.deepEqual(validV3Result.envelope.activeProfile, profile);
+	}
+
+	// Corrupted outcomes (empty/whitespace, malformed JSON, unsupported schema, exists throws, read throws).
+	const corruptedCases: Array<{ readonly label: string; readonly run: () => Promise<PluginDataLoadResult | null>; readonly expectRawDataNull?: boolean }> = [
+		{
+			label: 'empty',
+			run: () => resolvePluginDataFromDisk({ exists: async () => true, read: async () => '' }, dataPath),
+		},
+		{
+			label: 'whitespace',
+			run: () => resolvePluginDataFromDisk({ exists: async () => true, read: async () => '   \n\t  ' }, dataPath),
+		},
+		{
+			label: 'malformed-json',
+			run: () => resolvePluginDataFromDisk({ exists: async () => true, read: async () => '{not-valid-json' }, dataPath),
+			expectRawDataNull: true,
+		},
+		{
+			label: 'unsupported-schema',
+			run: () => resolvePluginDataFromDisk({ exists: async () => true, read: async () => JSON.stringify({ schemaVersion: 99 }) }, dataPath),
+		},
+		{
+			label: 'exists-throws',
+			run: () => resolvePluginDataFromDisk({
+				exists: async () => {
+					throw new Error('EACCES inspecting data.json');
+				},
+				read: async () => '{}',
+			}, dataPath),
+			expectRawDataNull: true,
+		},
+		{
+			label: 'read-throws',
+			run: () => resolvePluginDataFromDisk({
+				exists: async () => true,
+				read: async () => {
+					throw new Error('EACCES reading data.json');
+				},
+			}, dataPath),
+			expectRawDataNull: true,
+		},
+	];
+
+	for (const testCase of corruptedCases) {
+		const loaded = await testCase.run();
+		assert.ok(loaded !== null, testCase.label);
+		assert.equal(loaded.kind, 'corrupted', testCase.label);
+		if (testCase.expectRawDataNull && loaded.kind === 'corrupted') {
+			assert.equal(loaded.rawData, null, testCase.label);
+		}
+
 		let saveCalls = 0;
 		const service = new SiteProfileService({
-			loadEnvelope: async () => corruptedResult,
+			loadEnvelope: async () => loaded,
 			saveEnvelope: async () => {
 				saveCalls += 1;
 			},
 		}, secrets);
-		assert.equal(await service.getActiveProfile(), null);
-		await assert.rejects(() => service.saveProfile(profile), /corrupted/i);
-		assert.equal(saveCalls, 0);
+		assert.equal(await service.getActiveProfile(), null, testCase.label);
+		await assert.rejects(() => service.saveProfile(profile), /corrupted/i, testCase.label);
+		assert.equal(saveCalls, 0, testCase.label);
 	}
-
-	// Verify ObsidianSiteProfileStore guards against Obsidian loadData() swallowing malformed JSON as null.
-	// Note: plugin-data-store.ts imports runtime 'obsidian' (types-only package), so assert its exact disk-fallback contract here.
-	const storeSource = readFileSync(
-		path.join(process.cwd(), 'src', 'adapters', 'obsidian', 'plugin-data-store.ts'),
-		'utf8',
-	);
-	assert.match(storeSource, /rawData === null \|\| rawData === undefined/);
-	assert.match(storeSource, /isPosixRelativePath\(configDir\) && isSafeManifestId\(manifestId\)/);
-	assert.match(storeSource, /adapter\.exists\(dataPath\)/);
-	assert.match(storeSource, /adapter\.read\(dataPath\)/);
-	assert.match(storeSource, /Plugin data\.json exists on disk but is empty\./);
-	assert.match(storeSource, /Plugin data\.json contains malformed JSON:/);
-	assert.match(storeSource, /Failed to read plugin data\.json:/);
-	assert.match(storeSource, /Failed to inspect plugin data\.json:/);
-	assert.match(storeSource, /if \(parsed === null\)\s*\{\s*return parsePluginDataEnvelope\(null\);/);
-	assert.match(storeSource, /return parsePluginDataEnvelope\(parsed\);/);
 });
 
 test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallback PR branch, refuses expectedBlobSha fabrication, and reads pr-merged strictly from merge_commit_sha', async () => {
@@ -1168,7 +1236,7 @@ test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallb
 			}]);
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_PR_HEAD}`)) {
-			return makeResponse(200, { sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# Hello')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# Hello')) });
 		}
 		throw new Error(`Unexpected: ${req.method} ${req.url}`);
 	});
@@ -1245,7 +1313,7 @@ test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallb
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_MERGED}`)) {
 			return mergeCommitFileStatus === 200
-				? makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
+				? makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
 				: makeResponse(mergeCommitFileStatus, { message: 'Not Found' });
 		}
 		throw new Error(`Unexpected: ${req.method} ${req.url}`);
@@ -1369,7 +1437,7 @@ test('G1.2: truncated recursive trees verify candidate asset paths at pinned com
 			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-big' } });
 		}
 		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_BASE}`)) {
-			return makeResponse(200, { sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Hello\n')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Hello\n')) });
 		}
 		if (req.url.endsWith('/git/trees/tree-big?recursive=1')) {
 			return makeResponse(200, treeResponse);
@@ -1460,7 +1528,7 @@ test('G1.2: truncated recursive trees verify candidate asset paths at pinned com
 		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_BASE}`)) return makeResponse(404, { message: 'Not Found' });
 		if (req.url.endsWith('/pulls/42')) return makeResponse(200, { state: 'open', merged: false, head: { ref: 'baukasten/hello' }, base: { sha: COMMIT_BASE } });
 		if (req.url.endsWith('/git/ref/heads/baukasten/hello')) return makeResponse(200, { object: { sha: COMMIT_PR_HEAD } });
-		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_PR_HEAD}`)) return makeResponse(200, { sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Draft')) });
+		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_PR_HEAD}`)) return makeResponse(200, { type: 'file', path: remotePath, sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Draft')) });
 		if (req.url.endsWith(`/git/commits/${COMMIT_PR_HEAD}`)) return makeResponse(200, { sha: COMMIT_PR_HEAD, tree: { sha: 'tree-pr' } });
 		if (req.url.endsWith('/git/trees/tree-pr?recursive=1')) return makeResponse(200, { truncated: true, tree: [] });
 		if (req.url.includes(`/contents/${assetPresent}`)) {
@@ -1574,10 +1642,10 @@ test('G1.3: verifyCommitBySha PR association validation, base/repo/branch guards
 				: makeResponse(200, { object: { sha: liveBranchHead } });
 		}
 		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_PR_HEAD}`)) {
-			return makeResponse(200, { sha: BLOB_OLD, content: bytesToBase64(new TextEncoder().encode('# Open')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_OLD, content: bytesToBase64(new TextEncoder().encode('# Open')) });
 		}
 		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_MERGED}`)) {
-			return makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) });
 		}
 		throw new Error(`Unexpected PR verify request: ${req.url}`);
 	});
@@ -1720,6 +1788,8 @@ test('Section 9: symlink/submodule contents & tree ancestor guards, 404 disambig
 
 	for (const badNoteBody of [
 		{ type: 'file', path: 'README.md', sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Evil\n')) },
+		{ path: remotePath, sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Missing type\n')) },
+		{ type: 'file', sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Missing path\n')) },
 		{ type: 'file', path: remotePath, sha: noteSha, target: '../secret.md', content: bytesToBase64(new TextEncoder().encode('# Evil\n')) },
 		{ type: 'file', path: remotePath, sha: noteSha, submodule_git_url: 'https://example.com/sub.git', content: bytesToBase64(new TextEncoder().encode('# Evil\n')) },
 	]) {

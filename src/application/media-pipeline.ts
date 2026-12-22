@@ -79,6 +79,7 @@ export interface MediaProcessOptions {
 export const LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB = 150;
 export const SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB = 180;
 export const FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB = 180;
+export const REPEATED_FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB = 200;
 
 export type MediaMemoryBudgetViolationCode =
 	| 'INVALID_MEASUREMENT'
@@ -90,14 +91,16 @@ export type MediaMemoryBudgetViolationCode =
 
 export interface MediaMemoryBudgetInput {
 	readonly baselineMiB: number;
+	readonly singleLosslessPeakDeltaMiB: number;
+	readonly fiveLosslessPeakDeltaMiB: number;
 	readonly singleRotationPeakDeltaMiB: number;
 	readonly singleRotationSettledMiB: number;
 	readonly fiveRotationPeakDeltaMiB: number;
 	readonly fiveRotationSettledMiB: number;
-	readonly singleLosslessPeakDeltaMiB?: number;
-	readonly fiveLosslessPeakDeltaMiB?: number;
-	readonly repeatedSingleRotationPeakDeltaMiB?: number;
-	readonly repeatedSingleRotationSettledMiB?: number;
+	readonly repeatedSingleRotationPeakDeltaMiB: number;
+	readonly repeatedSingleRotationSettledMiB: number;
+	readonly repeatedFiveRotationPeakDeltaMiB: number;
+	readonly repeatedFiveRotationSettledMiB: number;
 }
 
 export interface MediaMemoryBudgetResult {
@@ -106,6 +109,7 @@ export interface MediaMemoryBudgetResult {
 		readonly losslessDeltaMiB: number;
 		readonly singleRotationDeltaMiB: number;
 		readonly fiveRotationDeltaMiB: number;
+		readonly repeatedFiveRotationDeltaMiB: number;
 	};
 	readonly violations: readonly MediaMemoryBudgetViolationCode[];
 }
@@ -123,20 +127,23 @@ export function evaluateMediaMemoryBudgets(input: MediaMemoryBudgetInput): Media
 		losslessDeltaMiB: LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB,
 		singleRotationDeltaMiB: SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
 		fiveRotationDeltaMiB: FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
+		repeatedFiveRotationDeltaMiB: REPEATED_FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
 	};
 
 	const candidate: unknown = input;
 	if (
 		!isPlainRecord(candidate)
 		|| !isFinitePositive(input.baselineMiB)
+		|| !isFiniteNonNegative(input.singleLosslessPeakDeltaMiB)
+		|| !isFiniteNonNegative(input.fiveLosslessPeakDeltaMiB)
 		|| !isFiniteNonNegative(input.singleRotationPeakDeltaMiB)
 		|| !isFinitePositive(input.singleRotationSettledMiB)
 		|| !isFiniteNonNegative(input.fiveRotationPeakDeltaMiB)
 		|| !isFinitePositive(input.fiveRotationSettledMiB)
-		|| (input.singleLosslessPeakDeltaMiB !== undefined && !isFiniteNonNegative(input.singleLosslessPeakDeltaMiB))
-		|| (input.fiveLosslessPeakDeltaMiB !== undefined && !isFiniteNonNegative(input.fiveLosslessPeakDeltaMiB))
-		|| (input.repeatedSingleRotationPeakDeltaMiB !== undefined && !isFiniteNonNegative(input.repeatedSingleRotationPeakDeltaMiB))
-		|| (input.repeatedSingleRotationSettledMiB !== undefined && !isFinitePositive(input.repeatedSingleRotationSettledMiB))
+		|| !isFiniteNonNegative(input.repeatedSingleRotationPeakDeltaMiB)
+		|| !isFinitePositive(input.repeatedSingleRotationSettledMiB)
+		|| !isFiniteNonNegative(input.repeatedFiveRotationPeakDeltaMiB)
+		|| !isFinitePositive(input.repeatedFiveRotationSettledMiB)
 	) {
 		return {
 			ok: false,
@@ -147,37 +154,29 @@ export function evaluateMediaMemoryBudgets(input: MediaMemoryBudgetInput): Media
 
 	const violations: MediaMemoryBudgetViolationCode[] = [];
 
-	if (
-		input.singleLosslessPeakDeltaMiB !== undefined
-		&& input.singleLosslessPeakDeltaMiB > LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB
-	) {
+	if (input.singleLosslessPeakDeltaMiB > LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB) {
 		violations.push('SINGLE_LOSSLESS_BUDGET_EXCEEDED');
 	}
-	if (
-		input.fiveLosslessPeakDeltaMiB !== undefined
-		&& input.fiveLosslessPeakDeltaMiB > LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB
-	) {
+	if (input.fiveLosslessPeakDeltaMiB > LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB) {
 		violations.push('FIVE_LOSSLESS_BUDGET_EXCEEDED');
 	}
 	if (
 		input.singleRotationPeakDeltaMiB > SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
-		|| (
-			input.repeatedSingleRotationPeakDeltaMiB !== undefined
-			&& input.repeatedSingleRotationPeakDeltaMiB > SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
-		)
+		|| input.repeatedSingleRotationPeakDeltaMiB > SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
 	) {
 		violations.push('SINGLE_ROTATION_BUDGET_EXCEEDED');
 	}
-	if (input.fiveRotationPeakDeltaMiB > FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB) {
+	if (
+		input.fiveRotationPeakDeltaMiB > FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| input.repeatedFiveRotationPeakDeltaMiB > REPEATED_FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+	) {
 		violations.push('FIVE_ROTATION_BUDGET_EXCEEDED');
 	}
 	if (
 		input.singleRotationSettledMiB > input.baselineMiB + SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
 		|| input.fiveRotationSettledMiB > input.baselineMiB + FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
-		|| (
-			input.repeatedSingleRotationSettledMiB !== undefined
-			&& input.repeatedSingleRotationSettledMiB > input.baselineMiB + SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
-		)
+		|| input.repeatedSingleRotationSettledMiB > input.baselineMiB + SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| input.repeatedFiveRotationSettledMiB > input.baselineMiB + FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
 	) {
 		violations.push('POST_ROTATION_RECOVERY_EXCEEDED');
 	}
@@ -249,8 +248,8 @@ export function createBrowserCanvasImageRotator(
 					bitmap.close();
 				}
 
-				const quality = mimeType === 'image/jpeg' ? 0.92 : undefined;
-				const outputBlob = await new Promise<Blob>((resolve, reject) => {
+				const quality = mimeType === 'image/jpeg' ? 0.85 : undefined;
+				let outputBlob: Blob | null = await new Promise<Blob>((resolve, reject) => {
 					activeCanvas.toBlob(
 						(encoded) => {
 							if (!encoded) {
@@ -268,7 +267,9 @@ export function createBrowserCanvasImageRotator(
 				activeCanvas.width = 0;
 				activeCanvas.height = 0;
 
-				return new Uint8Array(await outputBlob.arrayBuffer());
+				const outBuffer = await outputBlob.arrayBuffer();
+				outputBlob = null;
+				return new Uint8Array(outBuffer);
 			} finally {
 				if (!bitmapClosed) {
 					bitmap.close();
@@ -367,8 +368,12 @@ export class MediaPipeline {
 			);
 			rawBytes = null;
 			if (index < assetPaths.length - 1 && typeof window !== 'undefined') {
+				const lastAsset = outputAssets[outputAssets.length - 1];
+				const wasRotated = lastAsset?.sourceVaultPath === vaultPath
+					&& lastAsset.transformKind === 'oriented-srgb-reencode';
+				const yieldMs = wasRotated ? 150 : 0;
 				await new Promise<void>((resolve) => {
-					window.setTimeout(resolve, 0);
+					window.setTimeout(resolve, yieldMs);
 				});
 			}
 		}

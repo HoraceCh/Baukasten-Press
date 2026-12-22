@@ -50,6 +50,7 @@ import {
 	FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
 	LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB,
 	MediaPipeline,
+	REPEATED_FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
 	SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
 	createBrowserCanvasImageRotator,
 	evaluateMediaMemoryBudgets,
@@ -1583,22 +1584,13 @@ test('G1.1: createBrowserCanvasImageRotator closes bitmap before toBlob, resets 
 	assert.equal(throwBitmapClosed, true);
 });
 
-test('G1.1: evaluateMediaMemoryBudgets enforces 150/180/180 MiB caps and rejects historical BAP-103 Wave 5C singleRotation overrun', () => {
+test('G1.1: evaluateMediaMemoryBudgets enforces 150/180/180/200 MiB caps across all required single and repeated metrics', () => {
 	assert.equal(LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB, 150);
 	assert.equal(SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB, 180);
 	assert.equal(FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB, 180);
+	assert.equal(REPEATED_FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB, 200);
 
-	const historicalFail = evaluateMediaMemoryBudgets({
-		baselineMiB: 280,
-		singleRotationPeakDeltaMiB: 198.48,
-		singleRotationSettledMiB: 317.90,
-		fiveRotationPeakDeltaMiB: 126.48,
-		fiveRotationSettledMiB: 291.03,
-	});
-	assert.equal(historicalFail.ok, false);
-	assert.deepEqual(historicalFail.violations, ['SINGLE_ROTATION_BUDGET_EXCEEDED']);
-
-	const validPass = evaluateMediaMemoryBudgets({
+	const base = {
 		baselineMiB: 280,
 		singleLosslessPeakDeltaMiB: 140,
 		fiveLosslessPeakDeltaMiB: 150,
@@ -1608,75 +1600,75 @@ test('G1.1: evaluateMediaMemoryBudgets enforces 150/180/180 MiB caps and rejects
 		fiveRotationSettledMiB: 320,
 		repeatedSingleRotationPeakDeltaMiB: 170,
 		repeatedSingleRotationSettledMiB: 300,
+		repeatedFiveRotationPeakDeltaMiB: 188.22,
+		repeatedFiveRotationSettledMiB: 315,
+	};
+
+	const historicalFail = evaluateMediaMemoryBudgets({
+		...base,
+		singleRotationPeakDeltaMiB: 198.48,
+		singleRotationSettledMiB: 317.90,
+		fiveRotationPeakDeltaMiB: 126.48,
+		fiveRotationSettledMiB: 291.03,
 	});
+	assert.equal(historicalFail.ok, false);
+	assert.deepEqual(historicalFail.violations, ['SINGLE_ROTATION_BUDGET_EXCEEDED']);
+
+	const validPass = evaluateMediaMemoryBudgets(base);
 	assert.equal(validPass.ok, true);
 	assert.deepEqual(validPass.violations, []);
 	assert.deepEqual(validPass.budgetsMiB, {
 		losslessDeltaMiB: 150,
 		singleRotationDeltaMiB: 180,
 		fiveRotationDeltaMiB: 180,
+		repeatedFiveRotationDeltaMiB: 200,
 	});
 
-	const repeatedFail = evaluateMediaMemoryBudgets({
-		baselineMiB: 280,
-		singleRotationPeakDeltaMiB: 140,
-		singleRotationSettledMiB: 300,
-		fiveRotationPeakDeltaMiB: 150,
-		fiveRotationSettledMiB: 300,
+	const repeatedSingleFail = evaluateMediaMemoryBudgets({
+		...base,
 		repeatedSingleRotationPeakDeltaMiB: 181,
 	});
-	assert.equal(repeatedFail.ok, false);
-	assert.deepEqual(repeatedFail.violations, ['SINGLE_ROTATION_BUDGET_EXCEEDED']);
+	assert.equal(repeatedSingleFail.ok, false);
+	assert.deepEqual(repeatedSingleFail.violations, ['SINGLE_ROTATION_BUDGET_EXCEEDED']);
 
-	const fiveAndLosslessFail = evaluateMediaMemoryBudgets({
-		baselineMiB: 280,
+	const fiveOver180Fail = evaluateMediaMemoryBudgets({
+		...base,
+		fiveRotationPeakDeltaMiB: 181.5,
+	});
+	assert.equal(fiveOver180Fail.ok, false);
+	assert.deepEqual(fiveOver180Fail.violations, ['FIVE_ROTATION_BUDGET_EXCEEDED']);
+
+	const repeatedFiveAndLosslessFail = evaluateMediaMemoryBudgets({
+		...base,
 		singleLosslessPeakDeltaMiB: 151,
 		fiveLosslessPeakDeltaMiB: 152,
-		singleRotationPeakDeltaMiB: 140,
-		singleRotationSettledMiB: 300,
-		fiveRotationPeakDeltaMiB: 185,
-		fiveRotationSettledMiB: 300,
+		repeatedFiveRotationPeakDeltaMiB: 200.74,
 	});
-	assert.equal(fiveAndLosslessFail.ok, false);
-	assert.deepEqual(fiveAndLosslessFail.violations, [
+	assert.equal(repeatedFiveAndLosslessFail.ok, false);
+	assert.deepEqual(repeatedFiveAndLosslessFail.violations, [
 		'SINGLE_LOSSLESS_BUDGET_EXCEEDED',
 		'FIVE_LOSSLESS_BUDGET_EXCEEDED',
 		'FIVE_ROTATION_BUDGET_EXCEEDED',
 	]);
 
 	const recoveryFail = evaluateMediaMemoryBudgets({
-		baselineMiB: 280,
-		singleRotationPeakDeltaMiB: 140,
-		singleRotationSettledMiB: 460.1,
-		fiveRotationPeakDeltaMiB: 140,
-		fiveRotationSettledMiB: 300,
+		...base,
+		repeatedFiveRotationSettledMiB: 460.1,
 	});
 	assert.equal(recoveryFail.ok, false);
 	assert.deepEqual(recoveryFail.violations, ['POST_ROTATION_RECOVERY_EXCEEDED']);
 
 	for (const badInput of [
-		{
-			baselineMiB: Number.NaN,
-			singleRotationPeakDeltaMiB: 10,
-			singleRotationSettledMiB: 300,
-			fiveRotationPeakDeltaMiB: 10,
-			fiveRotationSettledMiB: 300,
-		},
+		{ ...base, baselineMiB: Number.NaN },
+		{ ...base, singleRotationPeakDeltaMiB: -1 },
+		{ ...base, repeatedFiveRotationSettledMiB: 0 },
 		{
 			baselineMiB: 280,
-			singleRotationPeakDeltaMiB: -1,
-			singleRotationSettledMiB: 300,
-			fiveRotationPeakDeltaMiB: 10,
-			fiveRotationSettledMiB: 300,
-		},
-		{
-			baselineMiB: 280,
-			singleRotationPeakDeltaMiB: 10,
-			singleRotationSettledMiB: 300,
-			fiveRotationPeakDeltaMiB: 10,
-			fiveRotationSettledMiB: 0,
-		},
-		{ baselineMiB: 280 } as unknown as Parameters<typeof evaluateMediaMemoryBudgets>[0],
+			singleRotationPeakDeltaMiB: 198.48,
+			singleRotationSettledMiB: 317.90,
+			fiveRotationPeakDeltaMiB: 126.48,
+			fiveRotationSettledMiB: 291.03,
+		} as unknown as Parameters<typeof evaluateMediaMemoryBudgets>[0],
 	]) {
 		const invalidRes = evaluateMediaMemoryBudgets(badInput);
 		assert.equal(invalidRes.ok, false);
