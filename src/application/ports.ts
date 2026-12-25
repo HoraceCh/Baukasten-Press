@@ -1,4 +1,8 @@
 import type {
+	CiObservationResult,
+	LayerADeploymentResult,
+} from '../contracts/deployment-verification';
+import type {
 	CommitVerificationResult,
 	GitHubPublishPayload,
 	ManualReconcileOutcome,
@@ -13,6 +17,10 @@ import type {
 	PublicationIndexFileV1,
 	PublicationIndexRecordV1,
 } from '../contracts/publication-index';
+import type {
+	ReleaseBeaconFetchInput,
+	ReleaseBeaconFetchOutcome,
+} from '../contracts/release-beacon-transport-core';
 import type {
 	AstroSiteProfileV1,
 	PluginDataLoadResult,
@@ -121,6 +129,32 @@ export interface GitProviderPort {
 		remotePath: PosixRelativePath,
 		pendingContext?: PendingCommitVerificationContext,
 	): Promise<CommitVerificationResult>;
+}
+
+export interface ReleaseBeaconTransportPort {
+	fetchBeacon(input: ReleaseBeaconFetchInput): Promise<ReleaseBeaconFetchOutcome>;
+}
+
+export interface GitHubObservationPort {
+	observeCommitChecks(input: {
+		readonly targetRepo: string;
+		readonly commitSha: GitCommitSha1;
+		readonly targetKind: 'merged-commit' | 'pr-head';
+		readonly token: string;
+	}): Promise<CiObservationResult>;
+	observeLatestDeployment(input: {
+		readonly targetRepo: string;
+		readonly commitSha: GitCommitSha1;
+		readonly environment: string;
+		readonly siteOriginUrl: string;
+		readonly siteBase: string;
+		readonly token: string;
+	}): Promise<LayerADeploymentResult>;
+	getCommitTreeSha(input: {
+		readonly targetRepo: string;
+		readonly commitSha: GitCommitSha1;
+		readonly token: string;
+	}): Promise<GitCommitSha1>;
 }
 
 export interface ClockPort {

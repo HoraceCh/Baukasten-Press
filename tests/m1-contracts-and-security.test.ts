@@ -316,12 +316,14 @@ test('PAT validation, OAuth scope check, HTTPS check, and Secret ID obey securit
 		assert.equal(validateGitHubPatInput(badPat).ok, false);
 	}
 
-	assert.deepEqual(hasForbiddenOAuthScopes('repo, read:user, admin:public_key'), []);
+	assert.deepEqual(hasForbiddenOAuthScopes('repo, read:user, admin:public_key'), ['admin:*']);
+	assert.deepEqual(hasForbiddenOAuthScopes('repo, read:user'), []);
 	assert.deepEqual(hasForbiddenOAuthScopes(null), []);
-	assert.deepEqual(hasForbiddenOAuthScopes('repo, workflow, delete_repo, site_admin, WORKFLOW'), [
+	assert.deepEqual(hasForbiddenOAuthScopes('repo, workflow, delete_repo, site_admin, WORKFLOW, admin:org, admin:github_pat_SECRET123'), [
 		'workflow',
 		'delete_repo',
 		'site_admin',
+		'admin:*',
 	]);
 
 	assert.equal(isSafeHttpsUrl('https://api.github.com/repos/a/b', 'api.github.com'), true);

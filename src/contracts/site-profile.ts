@@ -1,5 +1,10 @@
 import { asPosixRelativePath, type PosixRelativePath } from '../domain/v422-types';
 import {
+	isValidSiteBase,
+	parseDeploymentVerificationConfigV1,
+	type DeploymentVerificationConfigV1,
+} from './deployment-verification';
+import {
 	hasControlCharacter,
 	hasUnsafeKeysDeep,
 	isPlainRecord,
@@ -8,6 +13,8 @@ import {
 	isValidProfileId,
 	safeRepoTargetPath,
 } from './v422-security';
+
+export { isValidSiteBase };
 
 export interface AstroSiteProfileV1 {
 	readonly schemaVersion: 1;
@@ -22,6 +29,7 @@ export interface AstroSiteProfileV1 {
 	readonly frontmatterImageKeys: readonly string[];
 	readonly frontmatterFieldMap: Readonly<Record<string, string>>;
 	readonly calloutMode: 'preserve' | 'downgrade';
+	readonly deploymentVerification?: DeploymentVerificationConfigV1;
 }
 
 export interface PluginSettingsEnvelopeV3 {
@@ -56,7 +64,7 @@ export const DEFAULT_ASTRO_SITE_PROFILE: AstroSiteProfileV1 = Object.freeze({
 	calloutMode: 'preserve',
 });
 
-const PROFILE_KEYS: readonly string[] = [
+const PROFILE_REQUIRED_KEYS: readonly string[] = [
 	'schemaVersion',
 	'profileId',
 	'targetRepo',
@@ -71,47 +79,34 @@ const PROFILE_KEYS: readonly string[] = [
 	'calloutMode',
 ];
 
+const PROFILE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+	...PROFILE_REQUIRED_KEYS,
+	'deploymentVerification',
+]);
+
 const V3_ENVELOPE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	'schemaVersion',
 	'activeProfile',
 	'legacyQueueArchive',
 ]);
 
-function hasExactKeys(record: Record<string, unknown>, expectedKeys: readonly string[]): boolean {
+function hasAllRequiredAndOnlyAllowedKeys(
+	record: Record<string, unknown>,
+	requiredKeys: readonly string[],
+	allowedKeys: ReadonlySet<string>,
+): boolean {
 	const actualKeys = Object.keys(record);
-	if (actualKeys.length !== expectedKeys.length) {
+	if (!requiredKeys.every((key) => Object.prototype.hasOwnProperty.call(record, key))) {
 		return false;
 	}
-	return expectedKeys.every((key) => Object.prototype.hasOwnProperty.call(record, key));
-}
-
-function isValidSiteBase(value: unknown): value is string {
-	if (typeof value !== 'string' || !value.startsWith('/')) {
-		return false;
-	}
-	if (
-		hasControlCharacter(value)
-		|| /\s/.test(value)
-		|| value.includes('\\')
-		|| value.includes('?')
-		|| value.includes('#')
-		|| value.includes('//')
-	) {
-		return false;
-	}
-	for (const segment of value.split('/')) {
-		if (segment === '.' || segment === '..') {
-			return false;
-		}
-	}
-	return true;
+	return actualKeys.every((key) => allowedKeys.has(key));
 }
 
 export function parseAstroSiteProfileV1(raw: unknown): SiteProfileParseResult {
 	if (hasUnsafeKeysDeep(raw)) {
 		return { ok: false, error: 'Site profile contains unsafe keys or non-plain objects.' };
 	}
-	if (!isPlainRecord(raw) || !hasExactKeys(raw, PROFILE_KEYS)) {
+	if (!isPlainRecord(raw) || !hasAllRequiredAndOnlyAllowedKeys(raw, PROFILE_REQUIRED_KEYS, PROFILE_ALLOWED_KEYS)) {
 		return { ok: false, error: 'Site profile must be a plain object with exact schema v1 fields.' };
 	}
 	if (raw.schemaVersion !== 1) {
@@ -191,6 +186,18 @@ export function parseAstroSiteProfileV1(raw: unknown): SiteProfileParseResult {
 		return { ok: false, error: 'Site profile calloutMode must be preserve or downgrade.' };
 	}
 
+	let deploymentVerification: DeploymentVerificationConfigV1 | undefined;
+	if (Object.prototype.hasOwnProperty.call(raw, 'deploymentVerification') && raw.deploymentVerification !== undefined) {
+		try {
+			deploymentVerification = parseDeploymentVerificationConfigV1(raw.deploymentVerification);
+		} catch (error: unknown) {
+			return {
+				ok: false,
+				error: error instanceof Error ? error.message : 'Site profile deploymentVerification is invalid.',
+			};
+		}
+	}
+
 	return {
 		ok: true,
 		value: {
@@ -206,6 +213,7 @@ export function parseAstroSiteProfileV1(raw: unknown): SiteProfileParseResult {
 			frontmatterImageKeys,
 			frontmatterFieldMap,
 			calloutMode: raw.calloutMode,
+			...(deploymentVerification !== undefined ? { deploymentVerification } : {}),
 		},
 	};
 }
