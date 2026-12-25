@@ -10,6 +10,12 @@ import {
 import type { GitProviderPort, SecretCredentialPort } from '../application/ports';
 import type { SiteProfileService } from '../application/site-profile-service';
 import {
+	ALLOWED_BEACON_RELATIVE_PATHS,
+	DEFAULT_GITHUB_PAGES_ENVIRONMENT,
+	validateSiteOriginUrl,
+	type BeaconRelativePath,
+} from '../contracts/deployment-verification';
+import {
 	DEFAULT_ASTRO_SITE_PROFILE,
 	parseAstroSiteProfileV1,
 	type AstroSiteProfileV1,
@@ -35,12 +41,17 @@ interface EditableProfileDraft {
 	frontmatterImageKeysText: string;
 	frontmatterFieldMapText: string;
 	calloutMode: 'preserve' | 'downgrade';
+	deploymentVerificationEnabled: boolean;
+	siteOriginUrl: string;
+	githubEnvironment: string;
+	beaconRelativePath: BeaconRelativePath;
 }
 
 function toEditableDraft(profile: AstroSiteProfileV1): EditableProfileDraft {
 	const mapLines = Object.entries(profile.frontmatterFieldMap)
 		.map(([src, dst]) => `${src}=${dst}`)
 		.join('\n');
+	const dv = profile.deploymentVerification;
 	return {
 		profileId: profile.profileId,
 		targetRepo: profile.targetRepo,
@@ -53,6 +64,10 @@ function toEditableDraft(profile: AstroSiteProfileV1): EditableProfileDraft {
 		frontmatterImageKeysText: profile.frontmatterImageKeys.join(', '),
 		frontmatterFieldMapText: mapLines,
 		calloutMode: profile.calloutMode,
+		deploymentVerificationEnabled: dv?.enabled ?? false,
+		siteOriginUrl: dv?.siteOriginUrl ?? '',
+		githubEnvironment: dv?.githubEnvironment ?? DEFAULT_GITHUB_PAGES_ENVIRONMENT,
+		beaconRelativePath: dv?.beaconRelativePath ?? ALLOWED_BEACON_RELATIVE_PATHS[0],
 	};
 }
 
@@ -470,6 +485,59 @@ export class BaukastenPressSettingTab extends PluginSettingTab {
 				});
 			});
 
+		new Setting(containerEl).setName('Deployment verification (GitHub pages)').setHeading();
+
+		containerEl.createDiv({
+			text: 'Optional read-only fine-grained PAT permissions: Checks: Read, Commit statuses: Read, Deployments: Read. Zero workflow scope and zero automatic edits to .github/workflows/*.yml. See docs/guides/GITHUB_PAGES_RELEASE_BEACON.md for the release beacon template.',
+			cls: 'bp-banner bp-banner--neutral',
+		});
+
+		new Setting(containerEl)
+			.setName('Enable GitHub pages live verification')
+			.setDesc('Checks GitHub deployment status and fetches your public release beacon on demand.')
+			.addToggle((toggle) => {
+				toggle.setValue(draft.deploymentVerificationEnabled);
+				toggle.onChange((value) => {
+					draft.deploymentVerificationEnabled = value;
+				});
+			});
+
+		new Setting(containerEl)
+			.setName('Site origin URL')
+			.setDesc('Canonical HTTPS origin without path, query, fragment, or trailing slash.')
+			.addText((text) => {
+				text.setPlaceholder('https://username.github.io');
+				text.setValue(draft.siteOriginUrl);
+				text.onChange((value) => {
+					draft.siteOriginUrl = value;
+				});
+			});
+
+		new Setting(containerEl)
+			.setName('GitHub environment')
+			.setDesc('Deployment environment name reported by GitHub pages.')
+			.addText((text) => {
+				text.setPlaceholder(DEFAULT_GITHUB_PAGES_ENVIRONMENT);
+				text.setValue(draft.githubEnvironment);
+				text.onChange((value) => {
+					draft.githubEnvironment = value;
+				});
+			});
+
+		new Setting(containerEl)
+			.setName('Release beacon path')
+			.setDesc('Public JSON path served under your site base path.')
+			.addDropdown((dropdown) => {
+				dropdown.addOption('__baukasten/release.json', '__baukasten/release.json');
+				dropdown.addOption('baukasten/release.json', 'baukasten/release.json');
+				dropdown.setValue(draft.beaconRelativePath);
+				dropdown.onChange((value) => {
+					if (value === '__baukasten/release.json' || value === 'baukasten/release.json') {
+						draft.beaconRelativePath = value;
+					}
+				});
+			});
+
 		const saveStatusEl = containerEl.createDiv({ cls: 'bp-setting-status' });
 		saveStatusEl.setAttribute('aria-live', 'polite');
 
@@ -498,6 +566,20 @@ export class BaukastenPressSettingTab extends PluginSettingTab {
 						.map((item) => item.trim())
 						.filter((item) => item.length > 0);
 
+					const trimmedOrigin = draft.siteOriginUrl.trim();
+					const trimmedEnv = draft.githubEnvironment.trim();
+					if (draft.deploymentVerificationEnabled) {
+						const originCheck = validateSiteOriginUrl(trimmedOrigin);
+						if (!originCheck.ok) {
+							saveStatusEl.setText(originCheck.error);
+							return;
+						}
+					}
+					const shouldIncludeDeploymentConfig = draft.deploymentVerificationEnabled
+						|| trimmedOrigin.length > 0
+						|| trimmedEnv !== DEFAULT_GITHUB_PAGES_ENVIRONMENT
+						|| draft.beaconRelativePath !== ALLOWED_BEACON_RELATIVE_PATHS[0];
+
 					const candidate = {
 						schemaVersion: 1,
 						profileId: draft.profileId.trim(),
@@ -511,6 +593,17 @@ export class BaukastenPressSettingTab extends PluginSettingTab {
 						frontmatterImageKeys: imageKeys,
 						frontmatterFieldMap: fieldMapRes.value,
 						calloutMode: draft.calloutMode,
+						...(shouldIncludeDeploymentConfig
+							? {
+								deploymentVerification: {
+									enabled: draft.deploymentVerificationEnabled,
+									provider: 'github-pages' as const,
+									siteOriginUrl: trimmedOrigin,
+									githubEnvironment: trimmedEnv.length > 0 ? trimmedEnv : DEFAULT_GITHUB_PAGES_ENVIRONMENT,
+									beaconRelativePath: draft.beaconRelativePath,
+								},
+							}
+							: {}),
 					};
 
 					const parsed = parseAstroSiteProfileV1(candidate);

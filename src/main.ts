@@ -7,6 +7,7 @@ import {
 } from './adapters/obsidian/config-dir-index-store';
 import { createObsidianCanvasImageRotator } from './adapters/obsidian/obsidian-canvas-rotator';
 import { ObsidianHttpTransport } from './adapters/obsidian/obsidian-http-transport';
+import { ObsidianReleaseBeaconTransport } from './adapters/obsidian/obsidian-release-beacon-transport';
 import { ObsidianYamlCodec } from './adapters/obsidian/obsidian-yaml-codec';
 import {
 	ObsidianSecretCredentialStore,
@@ -93,6 +94,8 @@ export default class BaukastenPressPlugin extends Plugin {
 			contentPipeline,
 			mediaPipeline,
 			gitProvider,
+			gitObserver: gitProvider,
+			beaconTransport: new ObsidianReleaseBeaconTransport(),
 			secretStore,
 			confirmationRegistry,
 			clock,

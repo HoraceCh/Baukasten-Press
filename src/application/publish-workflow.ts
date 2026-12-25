@@ -1,4 +1,16 @@
 import {
+	isValidGitHubEnvironment,
+	isValidReleaseId,
+	isValidSiteBase,
+	resolveVerificationTarget,
+	validateSiteOriginUrl,
+	type BeaconRelativePath,
+	type CiObservationResult,
+	type DeploymentObservationSnapshot,
+	type LiveVerificationResult,
+	type SessionVerifiedEntry,
+} from '../contracts/deployment-verification';
+import {
 	deriveReusableRemoteAssetBlobs,
 	evaluateRemoteTreeMatch,
 	type AssetTransferSummary,
@@ -10,6 +22,7 @@ import {
 	type RemoteSyncStatus,
 } from '../contracts/git-provider';
 import {
+	indexRecordKey,
 	type PendingPublishIntentV1,
 	type PublicationIndexRecordV1,
 } from '../contracts/publication-index';
@@ -53,8 +66,10 @@ import {
 } from './media-pipeline';
 import {
 	type ClockPort,
+	type GitHubObservationPort,
 	type GitProviderPort,
 	type LocalPublicationIndexPort,
+	type ReleaseBeaconTransportPort,
 	type SecretCredentialPort,
 	type VaultSourcePort,
 } from './ports';
@@ -299,9 +314,95 @@ export interface PublishWorkflowCoordinatorDeps {
 	readonly confirmationRegistry: ConfirmationSessionRegistry;
 	readonly clock: ClockPort;
 	readonly uuidFactory?: () => string;
+	readonly gitObserver?: GitHubObservationPort;
+	readonly beaconTransport?: ReleaseBeaconTransportPort;
 }
 
 export type WorkflowStateListener = (state: WorkflowViewState) => void;
+export type ObservationSnapshotListener = (snapshot: DeploymentObservationSnapshot) => void;
+
+interface StoredSessionVerifiedEntry extends SessionVerifiedEntry {
+	readonly siteOriginUrl: string;
+	readonly siteBase: string;
+	readonly beaconRelativePath: BeaconRelativePath;
+}
+
+interface DeploymentObservationEntry {
+	readonly ciBySha: Map<string, CiObservationResult>;
+	readonly liveBySha: Map<string, LiveVerificationResult>;
+	lastVerifiedInSession?: StoredSessionVerifiedEntry;
+}
+
+interface ObservationPin {
+	readonly targetVersion: number;
+	readonly recordKey: string;
+	readonly targetKind: 'merged-commit' | 'pr-head';
+	readonly commitSha: GitCommitSha1;
+	readonly targetRepo: string;
+	readonly targetBranch: string;
+	readonly remotePath: string;
+	readonly siteBase: string;
+	readonly environment: string;
+	readonly siteOriginUrl: string;
+	readonly beaconRelativePath: BeaconRelativePath | null;
+	readonly enabled: boolean;
+}
+
+function isObservationLockedState(kind: WorkflowStateKind): boolean {
+	return (
+		kind === 'empty'
+		|| kind === 'preparing'
+		|| kind === 'confirming'
+		|| kind === 'publishing'
+		|| kind === 'reconciling'
+		|| kind === 'reconciliation-required'
+		|| kind === 'index-corrupted'
+	);
+}
+
+function computeObservationFingerprint(state: WorkflowViewState): string {
+	const ctx = state.context;
+	const rec = ctx.existingRecord;
+	const profile = ctx.profile;
+	const dv = profile?.deploymentVerification;
+	return JSON.stringify([
+		ctx.activeSourcePath,
+		profile?.profileId ?? null,
+		profile?.targetRepo ?? null,
+		profile?.targetBranch ?? null,
+		profile?.siteBase ?? null,
+		rec?.remotePath ?? null,
+		rec?.lastCommitSha ?? null,
+		rec?.lastPrNumber ?? null,
+		rec?.prBranch ?? null,
+		rec?.prHeadSha ?? null,
+		rec?.pendingPublish?.intentId ?? null,
+		dv?.enabled ?? null,
+		dv?.provider ?? null,
+		dv?.siteOriginUrl ?? null,
+		dv?.githubEnvironment ?? null,
+		dv?.beaconRelativePath ?? null,
+	]);
+}
+
+function toPublicSessionVerified(entry: StoredSessionVerifiedEntry | undefined): SessionVerifiedEntry | undefined {
+	if (!entry) {
+		return undefined;
+	}
+	return {
+		commitSha: entry.commitSha,
+		targetRepo: entry.targetRepo,
+		targetBranch: entry.targetBranch,
+		remotePath: entry.remotePath,
+		environment: entry.environment,
+		environmentUrl: entry.environmentUrl,
+		beaconUrl: entry.beaconUrl,
+		verifiedAt: entry.verifiedAt,
+		...(entry.releaseId !== undefined ? { releaseId: entry.releaseId } : {}),
+		...(entry.builtAt !== undefined ? { builtAt: entry.builtAt } : {}),
+		treeShaVerified: entry.treeShaVerified,
+	};
+}
 
 function buildEmptyContext(): WorkflowContextSummary {
 	return {
@@ -470,9 +571,16 @@ export class PublishWorkflowCoordinator {
 	};
 
 	private readonly listeners = new Set<WorkflowStateListener>();
+	private readonly observationListeners = new Set<ObservationSnapshotListener>();
+	private readonly observationMap = new Map<string, DeploymentObservationEntry>();
 	private readonly uuidFactory: () => string;
 	private pendingResolutions: Record<string, UnresolvedRefAction> = {};
 	private workflowQueue: Promise<void> = Promise.resolve();
+	private targetVersion = 0;
+	private lastObservationFingerprint = computeObservationFingerprint(this.state);
+	private lastSourceChangedFlag = false;
+	private activeCiInFlight: { readonly pinKey: string; readonly promise: Promise<DeploymentObservationSnapshot> } | null = null;
+	private activeLiveInFlight: { readonly pinKey: string; readonly promise: Promise<DeploymentObservationSnapshot> } | null = null;
 
 	public constructor(private readonly deps: PublishWorkflowCoordinatorDeps) {
 		this.uuidFactory = deps.uuidFactory ?? (() => crypto.randomUUID());
@@ -487,6 +595,519 @@ export class PublishWorkflowCoordinator {
 		return () => {
 			this.listeners.delete(listener);
 		};
+	}
+
+	public subscribeObservation(listener: ObservationSnapshotListener): () => void {
+		this.observationListeners.add(listener);
+		return () => {
+			this.observationListeners.delete(listener);
+		};
+	}
+
+	public getDeploymentObservation(): DeploymentObservationSnapshot {
+		const ctx = this.state.context;
+		const target = resolveVerificationTarget(ctx.existingRecord);
+		const recordKey = this.currentObservationRecordKey();
+		const entry = recordKey !== null ? this.observationMap.get(recordKey) : undefined;
+		const lastVerified = entry?.lastVerifiedInSession;
+
+		const isSessionVerificationStale = lastVerified !== undefined && this.isStoredVerificationStale(lastVerified, target);
+
+		const ciPinKey = this.currentInFlightPinKey('ci', target);
+		const ciLoading = ciPinKey !== null && this.activeCiInFlight?.pinKey === ciPinKey;
+		const ciResult = target.kind !== 'none' ? entry?.ciBySha.get(target.commitSha) : undefined;
+
+		const livePinKey = this.currentInFlightPinKey('live', target);
+		const liveLoading = livePinKey !== null && this.activeLiveInFlight?.pinKey === livePinKey;
+		const liveResult = target.kind !== 'none' ? entry?.liveBySha.get(target.commitSha) : undefined;
+
+		const publicLastVerified = toPublicSessionVerified(lastVerified);
+
+		return {
+			target,
+			ci: ciLoading
+				? { state: 'loading', ...(ciResult !== undefined ? { result: ciResult } : {}) }
+				: ciResult !== undefined
+					? { state: 'loaded', result: ciResult }
+					: { state: 'not-checked' },
+			live: liveLoading
+				? { state: 'loading', ...(liveResult !== undefined ? { result: liveResult } : {}) }
+				: liveResult !== undefined
+					? { state: 'loaded', result: liveResult }
+					: { state: 'not-checked' },
+			...(publicLastVerified !== undefined ? { lastVerifiedInSession: publicLastVerified } : {}),
+			isSessionVerificationStale,
+			sourceChangedFromBaseline: ctx.sourceChangedFromBaseline,
+		};
+	}
+
+	public observeActionsStatus(): Promise<DeploymentObservationSnapshot> {
+		if (isObservationLockedState(this.state.kind)) {
+			return Promise.resolve(this.getDeploymentObservation());
+		}
+		const ctx = this.state.context;
+		const profile = ctx.profile;
+		const record = ctx.existingRecord;
+		const target = resolveVerificationTarget(record);
+		if (
+			target.kind === 'none'
+			|| profile === null
+			|| record === null
+			|| !isValidGitHubRepoSlug(profile.targetRepo)
+			|| !this.deps.gitObserver
+		) {
+			return Promise.resolve(this.getDeploymentObservation());
+		}
+
+		const pin = this.captureObservationPin(profile, record, target);
+		const pinKey = `${pin.targetVersion}|ci|${pin.recordKey}|${pin.commitSha}`;
+		if (this.activeCiInFlight?.pinKey === pinKey) {
+			return this.activeCiInFlight.promise;
+		}
+
+		const entry = this.getOrCreateObservationEntry(pin.recordKey);
+		const observer = this.deps.gitObserver;
+
+		const run = (async (): Promise<DeploymentObservationSnapshot> => {
+			try {
+				const token = await this.deps.secretStore.getGitHubPat();
+				if (!this.isObservationPinValid(pin)) {
+					return this.getDeploymentObservation();
+				}
+				if (token === null) {
+					entry.ciBySha.set(pin.commitSha, {
+						status: 'unavailable',
+						observedCommitSha: pin.commitSha,
+						targetKind: pin.targetKind,
+						observedAt: this.deps.clock.nowIso(),
+						checkRuns: { ok: false, httpStatus: null, count: 0, truncated: false },
+						commitStatus: { ok: false, httpStatus: null, count: 0 },
+						failingNames: [],
+						items: [],
+						message: 'Save a GitHub personal access token in plugin settings to check CI status.',
+					});
+					if (this.activeCiInFlight?.pinKey === pinKey) {
+						this.activeCiInFlight = null;
+					}
+					return this.emitObservation();
+				}
+
+				const result = await observer.observeCommitChecks({
+					targetRepo: pin.targetRepo,
+					commitSha: pin.commitSha,
+					targetKind: pin.targetKind,
+					token,
+				});
+				if (!this.isObservationPinValid(pin)) {
+					return this.getDeploymentObservation();
+				}
+				entry.ciBySha.set(pin.commitSha, result);
+				if (this.activeCiInFlight?.pinKey === pinKey) {
+					this.activeCiInFlight = null;
+				}
+				return this.emitObservation();
+			} catch (error: unknown) {
+				if (!this.isObservationPinValid(pin)) {
+					return this.getDeploymentObservation();
+				}
+				entry.ciBySha.set(pin.commitSha, {
+					status: 'unavailable',
+					observedCommitSha: pin.commitSha,
+					targetKind: pin.targetKind,
+					observedAt: this.deps.clock.nowIso(),
+					checkRuns: { ok: false, httpStatus: null, count: 0, truncated: false },
+					commitStatus: { ok: false, httpStatus: null, count: 0 },
+					failingNames: [],
+					items: [],
+					message: sanitizeErrorSummary(error),
+				});
+				if (this.activeCiInFlight?.pinKey === pinKey) {
+					this.activeCiInFlight = null;
+				}
+				return this.emitObservation();
+			} finally {
+				if (this.activeCiInFlight?.pinKey === pinKey) {
+					this.activeCiInFlight = null;
+					this.emitObservation();
+				}
+			}
+		})();
+
+		this.activeCiInFlight = { pinKey, promise: run };
+		this.emitObservation();
+		return run;
+	}
+
+	public verifyLiveDeployment(
+		options?: { readonly expectedReleaseId?: string },
+	): Promise<DeploymentObservationSnapshot> {
+		if (isObservationLockedState(this.state.kind)) {
+			return Promise.resolve(this.getDeploymentObservation());
+		}
+		const ctx = this.state.context;
+		const profile = ctx.profile;
+		const record = ctx.existingRecord;
+		const recordKey = this.currentObservationRecordKey();
+		const target = resolveVerificationTarget(record);
+
+		if (recordKey === null || profile === null || record === null) {
+			return Promise.resolve(this.getDeploymentObservation());
+		}
+
+		const dv = profile.deploymentVerification;
+		const configuredEnv = dv?.githubEnvironment ?? 'github-pages';
+		const entry = this.getOrCreateObservationEntry(recordKey);
+
+		if (target.kind === 'none') {
+			return Promise.resolve(this.getDeploymentObservation());
+		}
+
+		if (target.kind === 'pr-head') {
+			entry.liveBySha.set(target.commitSha, {
+				status: 'not-eligible',
+				reasonCode: 'NOT_ELIGIBLE_OPEN_PR',
+				targetRepo: profile.targetRepo,
+				expectedCommitSha: target.commitSha,
+				environment: configuredEnv,
+				treeShaVerified: false,
+				verifiedAt: this.deps.clock.nowIso(),
+				message: target.prNumber !== null
+					? `Open pull request #${target.prNumber} must merge before live deployment can be verified.`
+					: 'Open pull request must merge before live deployment can be verified.',
+			});
+			return Promise.resolve(this.emitObservation());
+		}
+
+		if (
+			!isValidGitHubRepoSlug(profile.targetRepo)
+			|| dv === undefined
+			|| !dv.enabled
+			|| !validateSiteOriginUrl(dv.siteOriginUrl).ok
+			|| !isValidSiteBase(profile.siteBase)
+			|| !isValidGitHubEnvironment(dv.githubEnvironment)
+		) {
+			entry.liveBySha.set(target.commitSha, {
+				status: 'not-eligible',
+				reasonCode: 'NOT_ELIGIBLE_UNCONFIGURED',
+				targetRepo: profile.targetRepo,
+				expectedCommitSha: target.commitSha,
+				environment: configuredEnv,
+				treeShaVerified: false,
+				verifiedAt: this.deps.clock.nowIso(),
+				message: 'Enable GitHub Pages deployment verification and configure a valid site origin URL in settings.',
+			});
+			return Promise.resolve(this.emitObservation());
+		}
+
+		if (options?.expectedReleaseId !== undefined && !isValidReleaseId(options.expectedReleaseId)) {
+			entry.liveBySha.set(target.commitSha, {
+				status: 'verification-mismatch',
+				reasonCode: 'VERIFICATION_MISMATCH',
+				targetRepo: profile.targetRepo,
+				expectedCommitSha: target.commitSha,
+				environment: dv.githubEnvironment,
+				treeShaVerified: false,
+				verifiedAt: this.deps.clock.nowIso(),
+				message: 'Expected release identifier contains invalid characters.',
+			});
+			return Promise.resolve(this.emitObservation());
+		}
+
+		if (!this.deps.gitObserver || !this.deps.beaconTransport) {
+			entry.liveBySha.set(target.commitSha, {
+				status: 'unavailable',
+				reasonCode: 'UNAVAILABLE',
+				targetRepo: profile.targetRepo,
+				expectedCommitSha: target.commitSha,
+				environment: dv.githubEnvironment,
+				treeShaVerified: false,
+				verifiedAt: this.deps.clock.nowIso(),
+				message: 'Live verification transport is unavailable in this session.',
+			});
+			return Promise.resolve(this.emitObservation());
+		}
+
+		const pin = this.captureObservationPin(profile, record, target);
+		const expectedReleaseKey = options?.expectedReleaseId ?? '';
+		const pinKey = `${pin.targetVersion}|live|${pin.recordKey}|${pin.commitSha}|${expectedReleaseKey}`;
+		if (this.activeLiveInFlight?.pinKey === pinKey) {
+			return this.activeLiveInFlight.promise;
+		}
+
+		const observer = this.deps.gitObserver;
+		const beaconTransport = this.deps.beaconTransport;
+		const beaconRelativePath = dv.beaconRelativePath;
+
+		const run = (async (): Promise<DeploymentObservationSnapshot> => {
+			try {
+				const finishLive = (): DeploymentObservationSnapshot => {
+					if (this.activeLiveInFlight?.pinKey === pinKey) {
+						this.activeLiveInFlight = null;
+					}
+					return this.emitObservation();
+				};
+
+				const token = await this.deps.secretStore.getGitHubPat();
+				if (!this.isObservationPinValid(pin)) {
+					return this.getDeploymentObservation();
+				}
+				if (token === null) {
+					entry.liveBySha.set(pin.commitSha, {
+						status: 'unavailable',
+						reasonCode: 'UNAVAILABLE',
+						targetRepo: pin.targetRepo,
+						expectedCommitSha: pin.commitSha,
+						environment: pin.environment,
+						treeShaVerified: false,
+						verifiedAt: this.deps.clock.nowIso(),
+						message: 'Save a GitHub personal access token in plugin settings to verify live deployment.',
+					});
+					return finishLive();
+				}
+
+				const layerA = await observer.observeLatestDeployment({
+					targetRepo: pin.targetRepo,
+					commitSha: pin.commitSha,
+					environment: pin.environment,
+					siteOriginUrl: pin.siteOriginUrl,
+					siteBase: pin.siteBase,
+					token,
+				});
+				if (!this.isObservationPinValid(pin)) {
+					return this.getDeploymentObservation();
+				}
+
+				if (layerA.status !== 'ready') {
+					entry.liveBySha.set(pin.commitSha, {
+						status: layerA.status,
+						reasonCode: layerA.reasonCode,
+						targetRepo: pin.targetRepo,
+						expectedCommitSha: pin.commitSha,
+						environment: layerA.environment,
+						...(layerA.deploymentId !== undefined ? { deploymentId: layerA.deploymentId } : {}),
+						...(layerA.deploymentState !== undefined ? { deploymentState: layerA.deploymentState } : {}),
+						...(layerA.observedCommitSha !== undefined ? { observedCommitSha: layerA.observedCommitSha } : {}),
+						treeShaVerified: false,
+						verifiedAt: this.deps.clock.nowIso(),
+						...(layerA.message !== undefined ? { message: layerA.message } : {}),
+					});
+					return finishLive();
+				}
+
+				const beaconRes = await beaconTransport.fetchBeacon({
+					siteOriginUrl: pin.siteOriginUrl,
+					siteBase: pin.siteBase,
+					beaconRelativePath,
+				});
+				if (!this.isObservationPinValid(pin)) {
+					return this.getDeploymentObservation();
+				}
+
+				if (!beaconRes.ok) {
+					const isTransientUnavailable = beaconRes.code === 'timeout'
+						|| beaconRes.code === 'network-error'
+						|| (beaconRes.code === 'http-error' && typeof beaconRes.httpStatus === 'number' && beaconRes.httpStatus >= 500);
+					entry.liveBySha.set(pin.commitSha, {
+						status: isTransientUnavailable ? 'unavailable' : 'verification-mismatch',
+						reasonCode: isTransientUnavailable ? 'UNAVAILABLE' : 'VERIFICATION_MISMATCH',
+						targetRepo: pin.targetRepo,
+						expectedCommitSha: pin.commitSha,
+						environment: layerA.environment,
+						...(layerA.deploymentId !== undefined ? { deploymentId: layerA.deploymentId } : {}),
+						...(layerA.deploymentState !== undefined ? { deploymentState: layerA.deploymentState } : {}),
+						...(layerA.environmentUrl !== undefined ? { environmentUrl: layerA.environmentUrl } : {}),
+						treeShaVerified: false,
+						verifiedAt: this.deps.clock.nowIso(),
+						message: sanitizeErrorSummary(beaconRes.message),
+					});
+					return finishLive();
+				}
+
+				const beacon = beaconRes.beacon;
+				if (beacon.commitSha !== pin.commitSha) {
+					entry.liveBySha.set(pin.commitSha, {
+						status: 'verification-mismatch',
+						reasonCode: 'VERIFICATION_MISMATCH',
+						targetRepo: pin.targetRepo,
+						expectedCommitSha: pin.commitSha,
+						environment: layerA.environment,
+						...(layerA.deploymentId !== undefined ? { deploymentId: layerA.deploymentId } : {}),
+						...(layerA.deploymentState !== undefined ? { deploymentState: layerA.deploymentState } : {}),
+						...(layerA.environmentUrl !== undefined ? { environmentUrl: layerA.environmentUrl } : {}),
+						beaconUrl: beaconRes.beaconUrl,
+						beaconSchemaVersion: 1,
+						observedCommitSha: beacon.commitSha,
+						...(beacon.treeSha !== undefined ? { observedTreeSha: beacon.treeSha } : {}),
+						treeShaVerified: false,
+						...(beacon.releaseId !== undefined ? { observedReleaseId: beacon.releaseId } : {}),
+						...(beacon.builtAt !== undefined ? { observedBuiltAt: beacon.builtAt } : {}),
+						verifiedAt: this.deps.clock.nowIso(),
+						message: `Live release beacon reports commit ${beacon.commitSha.slice(0, 8)}, expected ${pin.commitSha.slice(0, 8)}.`,
+					});
+					return finishLive();
+				}
+
+				let treeShaVerified = false;
+				let expectedTreeSha: GitCommitSha1 | undefined;
+				if (beacon.treeSha !== undefined) {
+					try {
+						const remoteTreeSha = await observer.getCommitTreeSha({
+							targetRepo: pin.targetRepo,
+							commitSha: pin.commitSha,
+							token,
+						});
+						if (!this.isObservationPinValid(pin)) {
+							return this.getDeploymentObservation();
+						}
+						if (remoteTreeSha !== beacon.treeSha) {
+							entry.liveBySha.set(pin.commitSha, {
+								status: 'verification-mismatch',
+								reasonCode: 'VERIFICATION_MISMATCH',
+								targetRepo: pin.targetRepo,
+								expectedCommitSha: pin.commitSha,
+								expectedTreeSha: remoteTreeSha,
+								environment: layerA.environment,
+								...(layerA.deploymentId !== undefined ? { deploymentId: layerA.deploymentId } : {}),
+								...(layerA.deploymentState !== undefined ? { deploymentState: layerA.deploymentState } : {}),
+								...(layerA.environmentUrl !== undefined ? { environmentUrl: layerA.environmentUrl } : {}),
+								beaconUrl: beaconRes.beaconUrl,
+								beaconSchemaVersion: 1,
+								observedCommitSha: beacon.commitSha,
+								observedTreeSha: beacon.treeSha,
+								treeShaVerified: false,
+								...(beacon.releaseId !== undefined ? { observedReleaseId: beacon.releaseId } : {}),
+								...(beacon.builtAt !== undefined ? { observedBuiltAt: beacon.builtAt } : {}),
+								verifiedAt: this.deps.clock.nowIso(),
+								message: `Live release beacon tree hash ${beacon.treeSha.slice(0, 8)} does not match Git commit tree ${remoteTreeSha.slice(0, 8)}.`,
+							});
+							return finishLive();
+						}
+						expectedTreeSha = remoteTreeSha;
+						treeShaVerified = true;
+					} catch (error: unknown) {
+						if (!this.isObservationPinValid(pin)) {
+							return this.getDeploymentObservation();
+						}
+						entry.liveBySha.set(pin.commitSha, {
+							status: 'verification-mismatch',
+							reasonCode: 'VERIFICATION_MISMATCH',
+							targetRepo: pin.targetRepo,
+							expectedCommitSha: pin.commitSha,
+							environment: layerA.environment,
+							...(layerA.deploymentId !== undefined ? { deploymentId: layerA.deploymentId } : {}),
+							...(layerA.deploymentState !== undefined ? { deploymentState: layerA.deploymentState } : {}),
+							...(layerA.environmentUrl !== undefined ? { environmentUrl: layerA.environmentUrl } : {}),
+							beaconUrl: beaconRes.beaconUrl,
+							beaconSchemaVersion: 1,
+							observedCommitSha: beacon.commitSha,
+							observedTreeSha: beacon.treeSha,
+							treeShaVerified: false,
+							...(beacon.releaseId !== undefined ? { observedReleaseId: beacon.releaseId } : {}),
+							...(beacon.builtAt !== undefined ? { observedBuiltAt: beacon.builtAt } : {}),
+							verifiedAt: this.deps.clock.nowIso(),
+							message: `Could not verify commit tree SHA against GitHub: ${sanitizeErrorSummary(error)}`,
+						});
+						return finishLive();
+					}
+				}
+
+				if (options?.expectedReleaseId !== undefined && beacon.releaseId !== options.expectedReleaseId) {
+					entry.liveBySha.set(pin.commitSha, {
+						status: 'verification-mismatch',
+						reasonCode: 'VERIFICATION_MISMATCH',
+						targetRepo: pin.targetRepo,
+						expectedCommitSha: pin.commitSha,
+						...(expectedTreeSha !== undefined ? { expectedTreeSha } : {}),
+						environment: layerA.environment,
+						...(layerA.deploymentId !== undefined ? { deploymentId: layerA.deploymentId } : {}),
+						...(layerA.deploymentState !== undefined ? { deploymentState: layerA.deploymentState } : {}),
+						...(layerA.environmentUrl !== undefined ? { environmentUrl: layerA.environmentUrl } : {}),
+						beaconUrl: beaconRes.beaconUrl,
+						beaconSchemaVersion: 1,
+						observedCommitSha: beacon.commitSha,
+						...(beacon.treeSha !== undefined ? { observedTreeSha: beacon.treeSha } : {}),
+						treeShaVerified,
+						...(beacon.releaseId !== undefined ? { observedReleaseId: beacon.releaseId } : {}),
+						...(beacon.builtAt !== undefined ? { observedBuiltAt: beacon.builtAt } : {}),
+						verifiedAt: this.deps.clock.nowIso(),
+						message: 'Live release beacon releaseId did not match the expected release identifier.',
+					});
+					return finishLive();
+				}
+
+				if (!this.isObservationPinValid(pin) || layerA.environmentUrl === undefined) {
+					return this.getDeploymentObservation();
+				}
+
+				const verifiedAt = this.deps.clock.nowIso();
+				const verifiedResult: LiveVerificationResult = {
+					status: 'verified-live',
+					reasonCode: 'VERIFIED',
+					targetRepo: pin.targetRepo,
+					expectedCommitSha: pin.commitSha,
+					...(expectedTreeSha !== undefined ? { expectedTreeSha } : {}),
+					environment: layerA.environment,
+					...(layerA.deploymentId !== undefined ? { deploymentId: layerA.deploymentId } : {}),
+					...(layerA.deploymentState !== undefined ? { deploymentState: layerA.deploymentState } : {}),
+					environmentUrl: layerA.environmentUrl,
+					beaconUrl: beaconRes.beaconUrl,
+					beaconSchemaVersion: 1,
+					observedCommitSha: beacon.commitSha,
+					...(beacon.treeSha !== undefined ? { observedTreeSha: beacon.treeSha } : {}),
+					treeShaVerified,
+					...(beacon.releaseId !== undefined ? { observedReleaseId: beacon.releaseId } : {}),
+					...(beacon.builtAt !== undefined ? { observedBuiltAt: beacon.builtAt } : {}),
+					verifiedAt,
+				};
+
+				entry.liveBySha.set(pin.commitSha, verifiedResult);
+				entry.lastVerifiedInSession = {
+					commitSha: pin.commitSha,
+					targetRepo: pin.targetRepo,
+					targetBranch: pin.targetBranch,
+					remotePath: pin.remotePath,
+					environment: layerA.environment,
+					siteOriginUrl: pin.siteOriginUrl,
+					siteBase: pin.siteBase,
+					beaconRelativePath,
+					environmentUrl: layerA.environmentUrl,
+					beaconUrl: beaconRes.beaconUrl,
+					verifiedAt,
+					...(beacon.releaseId !== undefined ? { releaseId: beacon.releaseId } : {}),
+					...(beacon.builtAt !== undefined ? { builtAt: beacon.builtAt } : {}),
+					treeShaVerified,
+				};
+
+				return finishLive();
+			} catch (error: unknown) {
+				if (!this.isObservationPinValid(pin)) {
+					return this.getDeploymentObservation();
+				}
+				entry.liveBySha.set(pin.commitSha, {
+					status: 'unavailable',
+					reasonCode: 'UNAVAILABLE',
+					targetRepo: pin.targetRepo,
+					expectedCommitSha: pin.commitSha,
+					environment: pin.environment,
+					treeShaVerified: false,
+					verifiedAt: this.deps.clock.nowIso(),
+					message: sanitizeErrorSummary(error),
+				});
+				if (this.activeLiveInFlight?.pinKey === pinKey) {
+					this.activeLiveInFlight = null;
+				}
+				return this.emitObservation();
+			} finally {
+				if (this.activeLiveInFlight?.pinKey === pinKey) {
+					this.activeLiveInFlight = null;
+					this.emitObservation();
+				}
+			}
+		})();
+
+		this.activeLiveInFlight = { pinKey, promise: run };
+		this.emitObservation();
+		return run;
 	}
 
 	public selectNote(
@@ -2392,10 +3013,151 @@ export class PublishWorkflowCoordinator {
 		}
 	}
 
+	private currentObservationRecordKey(): string | null {
+		const ctx = this.state.context;
+		if (ctx.existingRecord !== null) {
+			return indexRecordKey(ctx.existingRecord.localPath, ctx.existingRecord.profileId);
+		}
+		if (ctx.activeSourcePath !== null && ctx.profile !== null) {
+			return indexRecordKey(ctx.activeSourcePath, ctx.profile.profileId);
+		}
+		return null;
+	}
+
+	private getOrCreateObservationEntry(recordKey: string): DeploymentObservationEntry {
+		let entry = this.observationMap.get(recordKey);
+		if (!entry) {
+			entry = {
+				ciBySha: new Map(),
+				liveBySha: new Map(),
+			};
+			this.observationMap.set(recordKey, entry);
+		}
+		return entry;
+	}
+
+	private currentInFlightPinKey(
+		lane: 'ci' | 'live',
+		target: ReturnType<typeof resolveVerificationTarget>,
+	): string | null {
+		if (target.kind === 'none') {
+			return null;
+		}
+		const recordKey = this.currentObservationRecordKey();
+		if (recordKey === null) {
+			return null;
+		}
+		const prefix = `${this.targetVersion}|${lane}|${recordKey}|${target.commitSha}`;
+		if (lane === 'ci') {
+			return this.activeCiInFlight?.pinKey === prefix ? prefix : null;
+		}
+		return this.activeLiveInFlight?.pinKey.startsWith(`${prefix}|`) === true
+			? this.activeLiveInFlight.pinKey
+			: null;
+	}
+
+	private isStoredVerificationStale(
+		lastVerified: StoredSessionVerifiedEntry,
+		target: ReturnType<typeof resolveVerificationTarget>,
+	): boolean {
+		const rec = this.state.context.existingRecord;
+		const profile = this.state.context.profile;
+		const dv = profile?.deploymentVerification;
+		return (
+			target.kind !== 'merged-commit'
+			|| target.commitSha !== lastVerified.commitSha
+			|| rec === null
+			|| rec.targetRepo !== lastVerified.targetRepo
+			|| rec.targetBranch !== lastVerified.targetBranch
+			|| rec.remotePath !== lastVerified.remotePath
+			|| profile === null
+			|| profile.siteBase !== lastVerified.siteBase
+			|| dv?.enabled !== true
+			|| dv.siteOriginUrl !== lastVerified.siteOriginUrl
+			|| dv.githubEnvironment !== lastVerified.environment
+			|| dv.beaconRelativePath !== lastVerified.beaconRelativePath
+		);
+	}
+
+	private captureObservationPin(
+		profile: AstroSiteProfileV1,
+		record: PublicationIndexRecordV1,
+		target: { readonly kind: 'merged-commit' | 'pr-head'; readonly commitSha: GitCommitSha1 },
+	): ObservationPin {
+		const dv = profile.deploymentVerification;
+		return {
+			targetVersion: this.targetVersion,
+			recordKey: indexRecordKey(record.localPath, record.profileId),
+			targetKind: target.kind,
+			commitSha: target.commitSha,
+			targetRepo: profile.targetRepo,
+			targetBranch: profile.targetBranch,
+			remotePath: record.remotePath,
+			siteBase: profile.siteBase,
+			environment: dv?.githubEnvironment ?? 'github-pages',
+			siteOriginUrl: dv?.siteOriginUrl ?? '',
+			beaconRelativePath: dv?.beaconRelativePath ?? null,
+			enabled: dv?.enabled === true,
+		};
+	}
+
+	private isObservationPinValid(pin: ObservationPin): boolean {
+		if (this.targetVersion !== pin.targetVersion || isObservationLockedState(this.state.kind)) {
+			return false;
+		}
+		const rec = this.state.context.existingRecord;
+		const profile = this.state.context.profile;
+		if (rec === null || profile === null) {
+			return false;
+		}
+		if (indexRecordKey(rec.localPath, rec.profileId) !== pin.recordKey) {
+			return false;
+		}
+		const currentTarget = resolveVerificationTarget(rec);
+		if (currentTarget.kind !== pin.targetKind || currentTarget.commitSha !== pin.commitSha) {
+			return false;
+		}
+		const dv = profile.deploymentVerification;
+		return (
+			profile.targetRepo === pin.targetRepo
+			&& profile.targetBranch === pin.targetBranch
+			&& rec.remotePath === pin.remotePath
+			&& profile.siteBase === pin.siteBase
+			&& (dv?.githubEnvironment ?? 'github-pages') === pin.environment
+			&& (dv?.siteOriginUrl ?? '') === pin.siteOriginUrl
+			&& (dv?.beaconRelativePath ?? null) === pin.beaconRelativePath
+			&& (dv?.enabled === true) === pin.enabled
+		);
+	}
+
+	private emitObservation(): DeploymentObservationSnapshot {
+		const snapshot = this.getDeploymentObservation();
+		for (const listener of this.observationListeners) {
+			listener(snapshot);
+		}
+		return snapshot;
+	}
+
 	private emit(nextState: WorkflowViewState): WorkflowViewState {
+		const prevKind = this.state.kind;
 		this.state = nextState;
+
+		const nextFingerprint = computeObservationFingerprint(nextState);
+		const enteredLockedState = !isObservationLockedState(prevKind) && isObservationLockedState(nextState.kind);
+		const sourceChangedToggled = nextState.context.sourceChangedFromBaseline !== this.lastSourceChangedFlag;
+		const fingerprintChanged = nextFingerprint !== this.lastObservationFingerprint;
+
+		if (fingerprintChanged || enteredLockedState) {
+			this.targetVersion += 1;
+			this.lastObservationFingerprint = nextFingerprint;
+		}
+		this.lastSourceChangedFlag = nextState.context.sourceChangedFromBaseline;
+
 		for (const listener of this.listeners) {
 			listener(nextState);
+		}
+		if (fingerprintChanged || enteredLockedState || sourceChangedToggled) {
+			this.emitObservation();
 		}
 		return nextState;
 	}

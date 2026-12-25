@@ -51,10 +51,22 @@ export {
 	type RemoteTreeAssetCollision,
 	type RemoteTreeMatchResult,
 };
+import {
+	aggregateCiObservation,
+	isValidGitHubEnvironment,
+	isValidSiteBase,
+	sanitizeDisplayText,
+	validateEnvironmentUrl,
+	validateSiteOriginUrl,
+	type CiEndpointObservationInput,
+	type CiObservationResult,
+	type LayerADeploymentResult,
+} from '../../contracts/deployment-verification';
 import type { PublicationIndexRecordV1 } from '../../contracts/publication-index';
 import { parseAstroSiteProfileV1, type AstroSiteProfileV1 } from '../../contracts/site-profile';
 import type {
 	ClockPort,
+	GitHubObservationPort,
 	GitProviderPort,
 	HttpRequestOptions,
 	HttpResponseData,
@@ -70,6 +82,20 @@ const MAX_RECONCILE_PAGES = 3;
 const RECONCILE_PER_PAGE = 30;
 const RECONCILE_LOOKBACK_GRACE_MS = 10 * 60 * 1000;
 const MAX_COMPARE_AHEAD_BY = 250;
+const MAX_CHECK_RUN_PAGES = 3;
+const CHECK_RUNS_PER_PAGE = 100;
+const DEPLOYMENTS_PER_PAGE = 30;
+const LINK_NEXT_PATTERN = /<[^>]+>;\s*rel="next"/i;
+const PENDING_DEPLOYMENT_STATES: ReadonlySet<string> = new Set([
+	'queued',
+	'in_progress',
+	'pending',
+	'waiting',
+]);
+const FAILED_DEPLOYMENT_STATES: ReadonlySet<string> = new Set([
+	'failure',
+	'error',
+]);
 const textDecoder = new TextDecoder();
 
 export const DEFAULT_GITHUB_USER_AGENT = 'Baukasten-Press/unknown';
@@ -394,7 +420,50 @@ function toProviderError(error: unknown): GitHubProviderError {
 	return new GitHubProviderError('network-error', sanitizeErrorSummary(error));
 }
 
-export class GitHubProvider implements GitProviderPort {
+function hasNextLinkPage(headers: Readonly<Record<string, string>>): boolean {
+	const linkHeader = getHeaderCaseInsensitive(headers, 'link');
+	return linkHeader !== undefined && LINK_NEXT_PATTERN.test(linkHeader);
+}
+
+function classifyObservationHttpError(
+	status: number,
+	headers: Readonly<Record<string, string>>,
+	body: unknown,
+	capabilityLabel: string,
+): { readonly kind: 'permission-missing' | 'unavailable'; readonly message: string } {
+	const fallback = `GitHub ${capabilityLabel} check failed (HTTP ${status}).`;
+	const message = extractApiMessage(body, fallback);
+	if (status === 403) {
+		const remaining = getHeaderCaseInsensitive(headers, 'x-ratelimit-remaining');
+		if (remaining === '0' || /rate limit/i.test(message)) {
+			return {
+				kind: 'unavailable',
+				message: `GitHub API rate limit reached while checking ${capabilityLabel}.`,
+			};
+		}
+		return {
+			kind: 'permission-missing',
+			message: `Token may lack read permission for ${capabilityLabel} (HTTP 403).`,
+		};
+	}
+	if (status === 404) {
+		return {
+			kind: 'permission-missing',
+			message: `GitHub returned HTTP 404 for ${capabilityLabel}; confirm repository access and read permission.`,
+		};
+	}
+	return { kind: 'unavailable', message };
+}
+
+function parseTimestampMs(raw: unknown): number | null {
+	if (typeof raw !== 'string' || raw.length === 0) {
+		return null;
+	}
+	const ms = Date.parse(raw);
+	return Number.isFinite(ms) ? ms : null;
+}
+
+export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 	private readonly userAgent: string;
 
 	public constructor(
@@ -547,7 +616,7 @@ export class GitHubProvider implements GitProviderPort {
 			}
 			const targetRef = targetLookup.sha;
 
-			const targetTreeSha = await this.getCommitTreeSha(slug, targetRef, validatedToken);
+			const targetTreeSha = await this.fetchCommitTreeSha(slug, targetRef, validatedToken);
 			const targetRemoteFile = await this.getRemoteFileAtRef(slug, remotePath, targetRef, validatedToken);
 
 			let recoveredBaseline: RecoveredBaselineCleanup | undefined;
@@ -669,7 +738,7 @@ export class GitHubProvider implements GitProviderPort {
 					}
 
 					if (validProfile.publishMode === 'pr') {
-						const prTreeSha = await this.getCommitTreeSha(slug, actualPrHeadSha, validatedToken);
+						const prTreeSha = await this.fetchCommitTreeSha(slug, actualPrHeadSha, validatedToken);
 						const remoteTreeBlobs = await this.getTreeBlobs(
 							slug,
 							prTreeSha,
@@ -1005,7 +1074,7 @@ export class GitHubProvider implements GitProviderPort {
 
 			if (candidateReusablePaths.length > 0 && payload.baseCommitSha !== null) {
 				emitProgress('verifying-base-tree');
-				const verifiedBaseTreeSha = await this.getCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
+				const verifiedBaseTreeSha = await this.fetchCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
 				if (!GIT_SHA1_PATTERN.test(verifiedBaseTreeSha)) {
 					return {
 						status: 'failed',
@@ -1047,7 +1116,7 @@ export class GitHubProvider implements GitProviderPort {
 					verifiedReusablePaths.add(repoPath);
 				}
 			} else if (baseTreeSha === null && payload.baseCommitSha !== null) {
-				baseTreeSha = await this.getCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
+				baseTreeSha = await this.fetchCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
 			}
 
 			const existingOpenPrNumber = payload.existingPrNumber ?? null;
@@ -1534,7 +1603,7 @@ export class GitHubProvider implements GitProviderPort {
 				if (!anyBranchInconclusive) {
 					if (!sawExistingBranch) {
 						if (baseCommitSha !== null) {
-							await this.getCommitTreeSha(slug, baseCommitSha, validatedToken.token);
+							await this.fetchCommitTreeSha(slug, baseCommitSha, validatedToken.token);
 						} else {
 							await this.assertRepositoryReadable(slug, validatedToken.token);
 						}
@@ -2035,6 +2104,503 @@ export class GitHubProvider implements GitProviderPort {
 		};
 	}
 
+	public async observeCommitChecks(input: {
+		readonly targetRepo: string;
+		readonly commitSha: GitCommitSha1;
+		readonly targetKind: 'merged-commit' | 'pr-head';
+		readonly token: string;
+	}): Promise<CiObservationResult> {
+		const observedAt = this.clock.nowIso();
+		const buildUnavailable = (message: string): CiObservationResult => aggregateCiObservation({
+			...(isValidGitHubRepoSlug(input.targetRepo) ? { targetRepo: input.targetRepo } : {}),
+			observedCommitSha: input.commitSha,
+			targetKind: input.targetKind,
+			observedAt,
+			checkRuns: { ok: false, httpStatus: null, kind: 'unavailable', message },
+			commitStatus: { ok: false, httpStatus: null, kind: 'unavailable' },
+		});
+
+		const validatedToken = validateGitHubPatInput(input.token);
+		if (!validatedToken.ok) {
+			return buildUnavailable(validatedToken.error);
+		}
+		if (!isGitCommitSha1(input.commitSha)) {
+			return buildUnavailable('Commit SHA must be a 40-character lowercase hex SHA-1.');
+		}
+		let slug: ParsedRepoSlug;
+		try {
+			slug = parseRepoSlug(input.targetRepo);
+		} catch (error: unknown) {
+			return buildUnavailable(toProviderError(error).message);
+		}
+
+		let checkRunsInput: CiEndpointObservationInput & {
+			readonly items?: readonly unknown[];
+			readonly reportedTotalCount?: number | null;
+		};
+		try {
+			const collected: unknown[] = [];
+			let lastStatus: number | null = null;
+			let reportedTotalCount: number | null = null;
+			let truncated = false;
+			let endpointError: { readonly kind: 'permission-missing' | 'unavailable'; readonly message: string } | null = null;
+
+			for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page += 1) {
+				const res = await this.requestJson(
+					'GET',
+					`/repos/${slug.encodedOwner}/${slug.encodedRepo}/commits/${input.commitSha}/check-runs?per_page=${CHECK_RUNS_PER_PAGE}&page=${page}`,
+					validatedToken.token,
+					undefined,
+					15_000,
+					1,
+				);
+				lastStatus = res.status;
+				if (res.status >= 400) {
+					endpointError = classifyObservationHttpError(res.status, res.headers, res.body, 'checks');
+					break;
+				}
+				if (!isPlainRecord(res.body) || !isUnknownArray(res.body.check_runs)) {
+					endpointError = {
+						kind: 'unavailable',
+						message: 'GitHub check-runs response was malformed.',
+					};
+					break;
+				}
+				if (res.body.total_count !== undefined) {
+					if (
+						typeof res.body.total_count !== 'number'
+						|| !Number.isSafeInteger(res.body.total_count)
+						|| res.body.total_count < 0
+					) {
+						endpointError = {
+							kind: 'unavailable',
+							message: 'GitHub check-runs total_count was invalid.',
+						};
+						break;
+					}
+					reportedTotalCount = res.body.total_count;
+				}
+
+				for (const item of res.body.check_runs) {
+					collected.push(item);
+				}
+
+				const hasMore = hasNextLinkPage(res.headers)
+					|| (reportedTotalCount !== null && collected.length < reportedTotalCount);
+				if (!hasMore || res.body.check_runs.length < CHECK_RUNS_PER_PAGE) {
+					if (reportedTotalCount !== null && collected.length < reportedTotalCount) {
+						truncated = true;
+					}
+					break;
+				}
+				if (page === MAX_CHECK_RUN_PAGES) {
+					truncated = true;
+				}
+			}
+
+			if (endpointError !== null) {
+				checkRunsInput = {
+					ok: false,
+					httpStatus: lastStatus,
+					kind: endpointError.kind,
+					message: endpointError.message,
+				};
+			} else {
+				checkRunsInput = {
+					ok: true,
+					httpStatus: lastStatus,
+					kind: 'ok',
+					count: collected.length,
+					truncated,
+					items: collected,
+					reportedTotalCount,
+				};
+			}
+		} catch (error: unknown) {
+			checkRunsInput = {
+				ok: false,
+				httpStatus: null,
+				kind: 'unavailable',
+				message: toProviderError(error).message,
+			};
+		}
+
+		let commitStatusInput: CiEndpointObservationInput & {
+			readonly combinedState?: unknown;
+			readonly statuses?: readonly unknown[];
+		};
+		try {
+			const res = await this.requestJson(
+				'GET',
+				`/repos/${slug.encodedOwner}/${slug.encodedRepo}/commits/${input.commitSha}/status?per_page=${CHECK_RUNS_PER_PAGE}`,
+				validatedToken.token,
+				undefined,
+				15_000,
+				1,
+			);
+			if (res.status >= 400) {
+				const classified = classifyObservationHttpError(res.status, res.headers, res.body, 'commit statuses');
+				commitStatusInput = {
+					ok: false,
+					httpStatus: res.status,
+					kind: classified.kind,
+					message: classified.message,
+				};
+			} else if (!isPlainRecord(res.body) || !isUnknownArray(res.body.statuses)) {
+				commitStatusInput = {
+					ok: false,
+					httpStatus: res.status,
+					kind: 'unavailable',
+					message: 'GitHub commit status response was malformed.',
+				};
+			} else if (
+				hasNextLinkPage(res.headers)
+				|| (typeof res.body.total_count === 'number' && Number.isSafeInteger(res.body.total_count) && res.body.total_count > res.body.statuses.length)
+			) {
+				commitStatusInput = {
+					ok: false,
+					httpStatus: res.status,
+					kind: 'unavailable',
+					count: res.body.statuses.length,
+					truncated: true,
+					message: 'GitHub returned more commit statuses than the single-page limit.',
+				};
+			} else {
+				commitStatusInput = {
+					ok: true,
+					httpStatus: res.status,
+					kind: 'ok',
+					count: res.body.statuses.length,
+					combinedState: res.body.state,
+					statuses: res.body.statuses,
+				};
+			}
+		} catch (error: unknown) {
+			commitStatusInput = {
+				ok: false,
+				httpStatus: null,
+				kind: 'unavailable',
+				message: toProviderError(error).message,
+			};
+		}
+
+		return aggregateCiObservation({
+			targetRepo: input.targetRepo,
+			observedCommitSha: input.commitSha,
+			targetKind: input.targetKind,
+			observedAt,
+			checkRuns: checkRunsInput,
+			commitStatus: commitStatusInput,
+		});
+	}
+
+	public async observeLatestDeployment(input: {
+		readonly targetRepo: string;
+		readonly commitSha: GitCommitSha1;
+		readonly environment: string;
+		readonly siteOriginUrl: string;
+		readonly siteBase: string;
+		readonly token: string;
+	}): Promise<LayerADeploymentResult> {
+		const env = input.environment;
+		const failUnavailable = (message: string, deploymentId?: number, deploymentState?: string, observedCommitSha?: GitCommitSha1): LayerADeploymentResult => ({
+			status: 'unavailable',
+			reasonCode: 'UNAVAILABLE',
+			environment: env,
+			...(deploymentId !== undefined ? { deploymentId } : {}),
+			...(deploymentState !== undefined ? { deploymentState } : {}),
+			...(observedCommitSha !== undefined ? { observedCommitSha } : {}),
+			message: sanitizeErrorSummary(message),
+		});
+
+		const validatedToken = validateGitHubPatInput(input.token);
+		if (!validatedToken.ok) {
+			return failUnavailable(validatedToken.error);
+		}
+		if (!isGitCommitSha1(input.commitSha)) {
+			return failUnavailable('Commit SHA must be a 40-character lowercase hex SHA-1.');
+		}
+		if (!isValidGitHubEnvironment(env)) {
+			return failUnavailable('Configured GitHub environment name is invalid.');
+		}
+		const originCheck = validateSiteOriginUrl(input.siteOriginUrl);
+		if (!originCheck.ok) {
+			return failUnavailable(originCheck.error);
+		}
+		if (!isValidSiteBase(input.siteBase)) {
+			return failUnavailable('Configured site base path is invalid.');
+		}
+
+		let slug: ParsedRepoSlug;
+		try {
+			slug = parseRepoSlug(input.targetRepo);
+		} catch (error: unknown) {
+			return failUnavailable(toProviderError(error).message);
+		}
+
+		try {
+			const deploymentsRes = await this.requestJson(
+				'GET',
+				`/repos/${slug.encodedOwner}/${slug.encodedRepo}/deployments?environment=${encodeURIComponent(env)}&per_page=${DEPLOYMENTS_PER_PAGE}`,
+				validatedToken.token,
+				undefined,
+				15_000,
+				1,
+			);
+			if (deploymentsRes.status >= 400) {
+				const classified = classifyObservationHttpError(deploymentsRes.status, deploymentsRes.headers, deploymentsRes.body, 'deployments');
+				if (classified.kind === 'permission-missing') {
+					return {
+						status: 'permission-missing',
+						reasonCode: 'PERMISSION_MISSING',
+						environment: env,
+						message: classified.message,
+					};
+				}
+				return failUnavailable(classified.message);
+			}
+			if (!isUnknownArray(deploymentsRes.body)) {
+				return failUnavailable('GitHub deployments response was not an array.');
+			}
+			if (deploymentsRes.body.length === 0) {
+				return {
+					status: 'pending-deployment',
+					reasonCode: 'NO_DEPLOYMENT_FOUND',
+					environment: env,
+					message: `No GitHub deployment has been recorded yet for environment "${sanitizeDisplayText(env, 80)}".`,
+				};
+			}
+
+			interface DeploymentCandidate {
+				readonly id: number;
+				readonly sha: GitCommitSha1;
+				readonly createdAtMs: number;
+			}
+
+			const candidates: DeploymentCandidate[] = [];
+			for (const entry of deploymentsRes.body) {
+				if (!isPlainRecord(entry)) {
+					return failUnavailable('GitHub deployments response contained a malformed entry.');
+				}
+				if (typeof entry.id !== 'number' || !Number.isSafeInteger(entry.id) || entry.id < 1) {
+					return failUnavailable('GitHub deployment entry contained an invalid deployment ID.');
+				}
+				if (typeof entry.environment !== 'string' || entry.environment.toLowerCase() !== env.toLowerCase()) {
+					return failUnavailable('GitHub deployment entry environment did not match the configured environment.');
+				}
+				if (!isGitCommitSha1(entry.sha)) {
+					return failUnavailable('GitHub deployment entry contained an invalid commit SHA.');
+				}
+				const createdAtMs = parseTimestampMs(entry.created_at);
+				if (entry.created_at !== undefined && createdAtMs === null) {
+					return failUnavailable('GitHub deployment entry contained an invalid created_at timestamp.');
+				}
+				candidates.push({
+					id: entry.id,
+					sha: asGitCommitSha1(entry.sha),
+					createdAtMs: createdAtMs ?? Number.NEGATIVE_INFINITY,
+				});
+			}
+
+			candidates.sort((left, right) => {
+				if (right.createdAtMs !== left.createdAtMs) {
+					return right.createdAtMs - left.createdAtMs;
+				}
+				return right.id - left.id;
+			});
+
+			const latest = candidates[0];
+			if (!latest) {
+				return {
+					status: 'pending-deployment',
+					reasonCode: 'NO_DEPLOYMENT_FOUND',
+					environment: env,
+				};
+			}
+
+			if (latest.sha !== input.commitSha) {
+				return {
+					status: 'superseded',
+					reasonCode: 'SUPERSEDED_BEFORE_VERIFY',
+					deploymentId: latest.id,
+					environment: env,
+					observedCommitSha: latest.sha,
+					message: `A newer deployment (${latest.sha.slice(0, 8)}) superseded commit ${input.commitSha.slice(0, 8)} for environment "${sanitizeDisplayText(env, 80)}".`,
+				};
+			}
+
+			const statusesRes = await this.requestJson(
+				'GET',
+				`/repos/${slug.encodedOwner}/${slug.encodedRepo}/deployments/${latest.id}/statuses?per_page=${DEPLOYMENTS_PER_PAGE}`,
+				validatedToken.token,
+				undefined,
+				15_000,
+				1,
+			);
+			if (statusesRes.status >= 400) {
+				const classified = classifyObservationHttpError(statusesRes.status, statusesRes.headers, statusesRes.body, 'deployments');
+				if (classified.kind === 'permission-missing') {
+					return {
+						status: 'permission-missing',
+						reasonCode: 'PERMISSION_MISSING',
+						deploymentId: latest.id,
+						environment: env,
+						observedCommitSha: latest.sha,
+						message: classified.message,
+					};
+				}
+				return failUnavailable(classified.message, latest.id, undefined, latest.sha);
+			}
+			if (!isUnknownArray(statusesRes.body)) {
+				return failUnavailable('GitHub deployment statuses response was not an array.', latest.id, undefined, latest.sha);
+			}
+			if (statusesRes.body.length === 0) {
+				return {
+					status: 'pending-deployment',
+					reasonCode: 'DEPLOYMENT_PENDING',
+					deploymentId: latest.id,
+					environment: env,
+					observedCommitSha: latest.sha,
+					message: 'Deployment exists on GitHub, waiting for its first status update.',
+				};
+			}
+
+			interface DeploymentStatusCandidate {
+				readonly index: number;
+				readonly id: number;
+				readonly createdAtMs: number;
+				readonly state: string;
+				readonly environmentUrl: unknown;
+			}
+
+			const parsedStatuses: DeploymentStatusCandidate[] = [];
+			for (let index = 0; index < statusesRes.body.length; index += 1) {
+				const entry = statusesRes.body[index];
+				if (!isPlainRecord(entry) || typeof entry.state !== 'string') {
+					return failUnavailable('GitHub deployment status entry was malformed.', latest.id, undefined, latest.sha);
+				}
+				const id = typeof entry.id === 'number' && Number.isSafeInteger(entry.id) && entry.id >= 1
+					? entry.id
+					: 0;
+				const createdAtMs = parseTimestampMs(entry.created_at);
+				if (entry.created_at !== undefined && createdAtMs === null) {
+					return failUnavailable('GitHub deployment status entry contained an invalid created_at timestamp.', latest.id, undefined, latest.sha);
+				}
+				parsedStatuses.push({
+					index,
+					id,
+					createdAtMs: createdAtMs ?? Number.NEGATIVE_INFINITY,
+					state: entry.state,
+					environmentUrl: entry.environment_url,
+				});
+			}
+
+			parsedStatuses.sort((left, right) => {
+				if (right.createdAtMs !== left.createdAtMs) {
+					return right.createdAtMs - left.createdAtMs;
+				}
+				if (right.id !== left.id) {
+					return right.id - left.id;
+				}
+				return left.index - right.index;
+			});
+
+			const newest = parsedStatuses[0];
+			if (!newest) {
+				return {
+					status: 'pending-deployment',
+					reasonCode: 'DEPLOYMENT_PENDING',
+					deploymentId: latest.id,
+					environment: env,
+					observedCommitSha: latest.sha,
+				};
+			}
+
+			if (PENDING_DEPLOYMENT_STATES.has(newest.state)) {
+				return {
+					status: 'pending-deployment',
+					reasonCode: 'DEPLOYMENT_PENDING',
+					deploymentId: latest.id,
+					environment: env,
+					deploymentState: newest.state,
+					observedCommitSha: latest.sha,
+					message: `GitHub deployment is currently ${newest.state}.`,
+				};
+			}
+			if (FAILED_DEPLOYMENT_STATES.has(newest.state)) {
+				return {
+					status: 'deployment-failed',
+					reasonCode: 'DEPLOYMENT_FAILED',
+					deploymentId: latest.id,
+					environment: env,
+					deploymentState: newest.state,
+					observedCommitSha: latest.sha,
+					message: `GitHub deployment reported status "${newest.state}".`,
+				};
+			}
+			if (newest.state === 'inactive') {
+				return {
+					status: 'deployment-failed',
+					reasonCode: 'DEPLOYMENT_INACTIVE',
+					deploymentId: latest.id,
+					environment: env,
+					deploymentState: 'inactive',
+					observedCommitSha: latest.sha,
+					message: 'GitHub deployment is marked inactive and is no longer serving the site.',
+				};
+			}
+			if (newest.state === 'success') {
+				const envUrlCheck = validateEnvironmentUrl(newest.environmentUrl, originCheck.origin, input.siteBase);
+				if (!envUrlCheck.ok) {
+					return {
+						status: 'verification-mismatch',
+						reasonCode: 'ENVIRONMENT_URL_MISMATCH',
+						deploymentId: latest.id,
+						environment: env,
+						deploymentState: 'success',
+						observedCommitSha: latest.sha,
+						message: envUrlCheck.error,
+					};
+				}
+				return {
+					status: 'ready',
+					reasonCode: 'VERIFIED',
+					deploymentId: latest.id,
+					environment: env,
+					deploymentState: 'success',
+					observedCommitSha: latest.sha,
+					environmentUrl: envUrlCheck.url,
+				};
+			}
+
+			return failUnavailable(
+				`GitHub deployment returned unrecognized status "${sanitizeDisplayText(newest.state, 64)}".`,
+				latest.id,
+				sanitizeDisplayText(newest.state, 64),
+				latest.sha,
+			);
+		} catch (error: unknown) {
+			return failUnavailable(toProviderError(error).message);
+		}
+	}
+
+	public async getCommitTreeSha(input: {
+		readonly targetRepo: string;
+		readonly commitSha: GitCommitSha1;
+		readonly token: string;
+	}): Promise<GitCommitSha1> {
+		const validatedToken = this.requireValidToken(input.token);
+		if (!isGitCommitSha1(input.commitSha)) {
+			throw new GitHubProviderError('validation-error', 'Commit SHA must be a 40-character lowercase hex SHA-1.');
+		}
+		const slug = parseRepoSlug(input.targetRepo);
+		const treeSha = await this.fetchCommitTreeSha(slug, input.commitSha, validatedToken, 1);
+		if (!isGitCommitSha1(treeSha)) {
+			throw new GitHubProviderError('api-error', 'GitHub commit response did not contain a valid SHA-1 tree digest.');
+		}
+		return asGitCommitSha1(treeSha);
+	}
+
 	private requireValidToken(token: string): string {
 		const validated = validateGitHubPatInput(token);
 		if (!validated.ok) {
@@ -2068,6 +2634,7 @@ export class GitHubProvider implements GitProviderPort {
 		token: string,
 		bodyObj?: unknown,
 		timeoutMs?: number,
+		maxGetAttemptsOverride?: number,
 	): Promise<{ readonly status: number; readonly headers: Readonly<Record<string, string>>; readonly body: unknown }> {
 		const url = `${GITHUB_API_BASE}${path}`;
 		if (!isSafeHttpsUrl(url, GITHUB_API_HOST)) {
@@ -2091,7 +2658,9 @@ export class GitHubProvider implements GitProviderPort {
 			: method === 'GET'
 				? 15_000
 				: 30_000;
-		const maxAttempts = method === 'GET' ? 1 + MAX_GET_RETRIES : 1;
+		const maxAttempts = method === 'GET'
+			? (maxGetAttemptsOverride ?? (1 + MAX_GET_RETRIES))
+			: 1;
 		let lastResponse: { readonly status: number; readonly headers: Readonly<Record<string, string>>; readonly body: unknown } | null = null;
 
 		for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -2199,11 +2768,19 @@ export class GitHubProvider implements GitProviderPort {
 		return lookup.kind === 'found' ? lookup.sha : null;
 	}
 
-	private async getCommitTreeSha(slug: ParsedRepoSlug, commitSha: GitCommitSha1, token: string): Promise<string> {
+	private async fetchCommitTreeSha(
+		slug: ParsedRepoSlug,
+		commitSha: GitCommitSha1,
+		token: string,
+		maxGetAttemptsOverride?: number,
+	): Promise<string> {
 		const res = await this.requestJson(
 			'GET',
 			`/repos/${slug.encodedOwner}/${slug.encodedRepo}/git/commits/${commitSha}`,
 			token,
+			undefined,
+			15_000,
+			maxGetAttemptsOverride,
 		);
 		if (res.status >= 400) {
 			const message = extractApiMessage(res.body, `Failed to read commit ${commitSha} (HTTP ${res.status}).`);

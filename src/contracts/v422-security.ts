@@ -257,6 +257,8 @@ export function sanitizeErrorSummary(raw: unknown): string {
 	sanitized = sanitized.replace(/github_pat_[A-Za-z0-9_]+/g, '[REDACTED_TOKEN]');
 	sanitized = sanitized.replace(/gh[pousr]_[A-Za-z0-9_]+/g, '[REDACTED_TOKEN]');
 	sanitized = sanitized.replace(/https?:\/\/[^/\s:@]+(?::[^/\s@]*)?@/gi, 'https://[REDACTED]@');
+	sanitized = sanitized.replace(/\b(?:Set-)?Cookie\s*:\s*[^\r\n;]+(?:;[^\r\n]*)*/gi, 'Cookie: [REDACTED]');
+	sanitized = sanitized.replace(/\bbp_nonce=[^&\s#;]+/gi, 'bp_nonce=[REDACTED]');
 	sanitized = sanitized.replace(/\bAuthorization\s*[:=]\s*[^\s,;]+(?:\s+[^\s,;]+)?/gi, 'Authorization: [REDACTED]');
 	sanitized = sanitized.replace(/\b(?:Bearer|Basic|token)\s+\S+/gi, '[REDACTED_AUTH]');
 	sanitized = sanitized.replace(
@@ -311,16 +313,33 @@ export function hasForbiddenOAuthScopes(headerValue: string | null | undefined):
 	const seen = new Set<string>();
 	for (const part of headerValue.split(',')) {
 		const scope = part.trim().toLowerCase();
-		if (scope.length > 0 && FORBIDDEN_OAUTH_SCOPES.has(scope) && !seen.has(scope)) {
-			seen.add(scope);
-			flagged.push(scope);
+		if (scope.length === 0) {
+			continue;
+		}
+		if (FORBIDDEN_OAUTH_SCOPES.has(scope)) {
+			if (!seen.has(scope)) {
+				seen.add(scope);
+				flagged.push(scope);
+			}
+		} else if (scope.startsWith('admin:') && !seen.has('admin:*')) {
+			// Normalize admin:* matches so attacker-controlled suffixes are never reflected.
+			seen.add('admin:*');
+			flagged.push('admin:*');
 		}
 	}
 	return flagged;
 }
 
 export function isSafeHttpsUrl(raw: unknown, requiredHost?: string): boolean {
-	if (typeof raw !== 'string' || raw.length === 0 || hasControlCharacter(raw)) {
+	if (
+		typeof raw !== 'string'
+		|| raw.length === 0
+		|| raw.trim() !== raw
+		|| /\s/.test(raw)
+		|| hasControlCharacter(raw)
+		|| raw.includes('\\')
+		|| /^https:\/\/[^/?#]*@/i.test(raw)
+	) {
 		return false;
 	}
 	try {
@@ -328,10 +347,13 @@ export function isSafeHttpsUrl(raw: unknown, requiredHost?: string): boolean {
 		if (parsed.protocol !== 'https:' || parsed.hostname.length === 0) {
 			return false;
 		}
-		if (parsed.username !== '' || parsed.password !== '') {
+		if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') {
 			return false;
 		}
-		if (requiredHost !== undefined && parsed.hostname.toLowerCase() !== requiredHost.toLowerCase()) {
+		if (
+			requiredHost !== undefined
+			&& parsed.hostname.toLowerCase() !== requiredHost.toLowerCase()
+		) {
 			return false;
 		}
 		return true;
