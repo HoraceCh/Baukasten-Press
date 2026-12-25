@@ -26,7 +26,7 @@ import type {
 import type {
 	AstroSiteProfileV1,
 	PluginDataLoadResult,
-	PluginSettingsEnvelopeV3,
+	PluginSettingsEnvelopeV4,
 } from '../contracts/site-profile';
 import type { GitBlobSha1, GitCommitSha1, IsoUtcTimestamp, PosixRelativePath } from '../domain/v422-types';
 
@@ -54,13 +54,21 @@ export interface ImageRotatorPort {
 
 export interface SiteProfileStorePort {
 	loadEnvelope(): Promise<PluginDataLoadResult>;
-	saveEnvelope(envelope: PluginSettingsEnvelopeV3): Promise<void>;
+	saveEnvelope(envelope: PluginSettingsEnvelopeV4): Promise<void>;
 }
 
 export interface SecretCredentialPort {
-	getGitHubPat(): Promise<string | null>;
-	setGitHubPat(token: string): Promise<void>;
-	clearGitHubPat(): Promise<void>;
+	getGitHubPat(profileId: string): Promise<string | null>;
+	setGitHubPat(profileId: string, token: string): Promise<void>;
+	clearGitHubPat(profileId: string): Promise<void>;
+}
+
+export interface LegacySecretMigrationPort {
+	isSecretStorageAvailable(): boolean;
+	readLegacyV3GitHubPat(): Promise<string | null>;
+	migrateLegacyV3PatToProfile(profileId: string): Promise<{ readonly migrated: boolean; readonly warning?: string }>;
+	clearLegacyV3GitHubPat(): Promise<void>;
+	scrubOrphanSecretIfPresent(profileId: string): Promise<void>;
 }
 
 export interface PersistVerifiedLiveInput {
@@ -108,6 +116,9 @@ export interface LocalPublicationIndexPort {
 	}): Promise<PublicationIndexRecordV2>;
 	persistVerifiedLiveIfCurrent(input: PersistVerifiedLiveInput): Promise<PersistVerifiedLiveResult>;
 	buildPublishedSlugMap(profile: AstroSiteProfileV1): Promise<ReadonlyMap<string, string>>;
+	hasRecordsForProfile(profileId: string): Promise<boolean>;
+	getPendingPathsForProfile(profileId: string): Promise<readonly PosixRelativePath[]>;
+	hasOpenPrForProfile(profileId: string): Promise<boolean>;
 }
 
 export interface HttpRequestOptions {

@@ -368,6 +368,7 @@ test('ConfirmationSessionRegistry enforces single-use consumption, expiry, desti
 	assert.equal(
 		registry.consume(session.sessionId, {
 			now: T2,
+			profileId: 'default-astro',
 			destination,
 			snapshotHash: SHA256_A,
 			artifactPins: [pinNote, pinAsset],
@@ -377,6 +378,7 @@ test('ConfirmationSessionRegistry enforces single-use consumption, expiry, desti
 	assert.equal(
 		registry.consume(session.sessionId, {
 			now: T1,
+			profileId: 'default-astro',
 			destination: { ...destination, publishMode: 'pr' },
 			snapshotHash: SHA256_A,
 			artifactPins: [pinNote, pinAsset],
@@ -386,6 +388,7 @@ test('ConfirmationSessionRegistry enforces single-use consumption, expiry, desti
 	assert.equal(
 		registry.consume(session.sessionId, {
 			now: T1,
+			profileId: 'default-astro',
 			destination,
 			snapshotHash: SHA256_B,
 			artifactPins: [pinNote, pinAsset],
@@ -395,6 +398,7 @@ test('ConfirmationSessionRegistry enforces single-use consumption, expiry, desti
 	assert.equal(
 		registry.consume(session.sessionId, {
 			now: T1,
+			profileId: 'default-astro',
 			destination,
 			snapshotHash: SHA256_A,
 			artifactPins: [{ ...pinNote, gitBlobSha1: BLOB_B }, pinAsset],
@@ -404,6 +408,7 @@ test('ConfirmationSessionRegistry enforces single-use consumption, expiry, desti
 
 	const consumed = registry.consume(session.sessionId, {
 		now: T1,
+		profileId: 'default-astro',
 		destination,
 		snapshotHash: SHA256_A,
 		artifactPins: [pinAsset, pinNote],
@@ -415,6 +420,7 @@ test('ConfirmationSessionRegistry enforces single-use consumption, expiry, desti
 
 	const replay = registry.consume(session.sessionId, {
 		now: T1,
+		profileId: 'default-astro',
 		destination,
 		snapshotHash: SHA256_A,
 		artifactPins: [pinNote, pinAsset],

@@ -3,6 +3,7 @@ import {
 	isGitBlobSha1,
 	isIsoUtcTimestamp,
 	isPosixRelativePath,
+	sha256TextSync,
 	type ContentSha256,
 	type GitBlobSha1,
 	type IsoUtcTimestamp,
@@ -10,6 +11,9 @@ import {
 } from '../domain/v422-types';
 
 export const GITHUB_PAT_SECRET_ID = 'baukasten-press-github-pat' as const;
+export const GITHUB_PAT_SCOPED_SECRET_PREFIX = 'baukasten-press-pat-' as const;
+export const MAX_OBSIDIAN_SECRET_ID_LENGTH = 64 as const;
+const HASHED_SECRET_SUFFIX_HEX_LENGTH = 42;
 
 const STATIC_CONFIG_DIR_FALLBACK = `.${'obsidian'}`;
 const MAX_DEEP_OBJECT_DEPTH = 64;
@@ -22,6 +26,7 @@ const FORBIDDEN_OAUTH_SCOPES: ReadonlySet<string> = new Set([
 ]);
 const GITHUB_REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const PROFILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const NEW_PROFILE_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,42}[a-z0-9])?$/;
 const PRINTABLE_ASCII_NO_SPACE_PATTERN = /^[\x21-\x7e]+$/;
 
 export function hasControlCharacter(value: string): boolean {
@@ -57,6 +62,30 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
 
 export function isValidProfileId(value: unknown): value is string {
 	return typeof value === 'string' && PROFILE_ID_PATTERN.test(value) && !value.includes('..');
+}
+
+export function isValidNewProfileId(value: unknown): value is string {
+	return (
+		typeof value === 'string'
+		&& NEW_PROFILE_ID_PATTERN.test(value)
+		&& !value.includes('--')
+		&& !value.startsWith('x-')
+		&& value !== GITHUB_PAT_SECRET_ID
+	);
+}
+
+export function githubPatSecretIdForProfile(profileId: string): string {
+	if (!isValidProfileId(profileId) || profileId.toLowerCase() === GITHUB_PAT_SECRET_ID) {
+		throw new TypeError('Cannot derive GitHub PAT secret ID for an invalid or reserved profileId.');
+	}
+	if (
+		NEW_PROFILE_ID_PATTERN.test(profileId)
+		&& !profileId.includes('--')
+		&& !profileId.startsWith('x-')
+	) {
+		return `${GITHUB_PAT_SCOPED_SECRET_PREFIX}${profileId}`;
+	}
+	return `${GITHUB_PAT_SCOPED_SECRET_PREFIX}x-${sha256TextSync(profileId).slice(0, HASHED_SECRET_SUFFIX_HEX_LENGTH)}`;
 }
 
 export function isValidGitHubRepoSlug(value: unknown): value is string {
@@ -400,7 +429,7 @@ export interface IssueConfirmationSessionInput {
 
 export interface PublishConfirmationVerifier {
 	readonly now?: IsoUtcTimestamp;
-	readonly profileId?: string;
+	readonly profileId: string;
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
@@ -611,7 +640,7 @@ export class ConfirmationSessionRegistry {
 			return { ok: false, code: 'expired', reason: 'Confirmation session has expired; preview and confirm again.' };
 		}
 
-		if (verifier.profileId !== undefined && verifier.profileId !== entry.profileId) {
+		if (!isValidProfileId(verifier.profileId) || verifier.profileId !== entry.profileId) {
 			return { ok: false, code: 'destination_mismatch', reason: 'Profile ID does not match confirmation session.' };
 		}
 		if (!isValidDestination(verifier.destination) || !destinationsEqual(entry.destination, verifier.destination)) {

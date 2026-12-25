@@ -115,9 +115,19 @@ export default class BaukastenPressPlugin extends Plugin {
 		this.addSettingTab(
 			new BaukastenPressSettingTab(this.app, this, {
 				siteProfileService,
-				secretStore,
+				indexService,
 				gitProvider,
+				getWorkflowLockReason: () => {
+					const check = coordinator.canSwitchProfile();
+					return check.allowed ? null : check.reason;
+				},
+				onProfileDeleted: (profileId: string) => {
+					coordinator.clearObservationsForProfile(profileId);
+				},
 				onSettingsChanged: () => {
+					if (coordinator.isWriteOperationInFlight() || !coordinator.canSwitchProfile().allowed) {
+						return;
+					}
 					void this.syncActiveMarkdownNote(coordinator, true);
 				},
 			}),
@@ -186,6 +196,10 @@ export default class BaukastenPressPlugin extends Plugin {
 				const oldRel = asPosixRelativePath(normalizedOld);
 				const newRel = asPosixRelativePath(normalizedNew);
 				if (!safeVaultContentPath(newRel, configDir)) {
+					return;
+				}
+				if (coordinator.isWriteOperationInFlight()) {
+					console.warn('Deferred publication index rename update while publish or reconciliation is in flight.');
 					return;
 				}
 				void indexService.rekeyOnRename(oldRel, newRel).then(

@@ -420,6 +420,59 @@
 	font-size: 0.88em;
 }
 
+.baukasten-press .bp-profile-switcher {
+	display: flex;
+	min-width: 0;
+	max-width: 100%;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--bp-space-2);
+	margin-top: var(--bp-space-1);
+}
+
+.baukasten-press .bp-profile-switcher-label {
+	color: var(--bp-text-muted);
+	font-size: 0.86em;
+	font-weight: 500;
+}
+
+.baukasten-press .bp-profile-switcher-select {
+	width: auto;
+	min-width: 0;
+	max-width: 100%;
+	min-height: 30px;
+	padding: var(--bp-space-1) 28px var(--bp-space-1) var(--bp-space-2);
+}
+
+.baukasten-press .bp-profile-switcher-reason {
+	flex: 1 0 100%;
+	margin: 0;
+	color: var(--bp-error);
+	font-size: 0.84em;
+	overflow-wrap: anywhere;
+}
+
+.baukasten-press .bp-settings-profile-actions {
+	display: flex;
+	min-width: 0;
+	max-width: 100%;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--bp-space-2);
+	margin-top: var(--bp-space-2);
+}
+
+.baukasten-press .bp-settings-danger-row {
+	display: flex;
+	min-width: 0;
+	max-width: 100%;
+	align-items: center;
+	justify-content: flex-end;
+	margin-top: var(--bp-space-3);
+	padding-top: var(--bp-space-3);
+	border-top: 1px solid var(--bp-border);
+}
+
 .baukasten-press .bp-actions-col {
 	display: flex;
 	flex-direction: column;
@@ -723,6 +776,12 @@
 	font: inherit;
 }
 
+.baukasten-press .bp-select {
+	height: auto;
+	line-height: 1.4;
+	padding-right: 28px;
+}
+
 .baukasten-press .bp-input:focus-visible,
 .baukasten-press .bp-select:focus-visible {
 	outline: 2px solid var(--bp-border-focus);
@@ -1001,6 +1060,19 @@
 		flex-direction: column;
 	}
 
+	.baukasten-press .bp-profile-switcher,
+	.baukasten-press .bp-settings-profile-actions,
+	.baukasten-press .bp-settings-danger-row {
+		min-width: 0;
+		max-width: 100%;
+		align-items: stretch;
+		flex-direction: column;
+	}
+
+	.baukasten-press .bp-profile-switcher-select {
+		width: 100%;
+	}
+
 	.baukasten-press .bp-history-row-head,
 	.baukasten-press .bp-history-row-meta {
 		align-items: flex-start;
@@ -1037,6 +1109,19 @@
 
 	.baukasten-press .bp-review-grid {
 		grid-template-columns: 1fr;
+	}
+
+	.baukasten-press .bp-profile-switcher,
+	.baukasten-press .bp-settings-profile-actions,
+	.baukasten-press .bp-settings-danger-row {
+		min-width: 0;
+		max-width: 100%;
+		align-items: stretch;
+		flex-direction: column;
+	}
+
+	.baukasten-press .bp-profile-switcher-select {
+		width: 100%;
 	}
 
 	.baukasten-press .bp-history-row-head,
@@ -1112,7 +1197,9 @@
 	}
 
 	.baukasten-press .bp-button:disabled,
-	.baukasten-press .bp-button[aria-disabled="true"] {
+	.baukasten-press .bp-button[aria-disabled="true"],
+	.baukasten-press .bp-select:disabled,
+	.baukasten-press select:disabled {
 		border-color: GrayText;
 		background: ButtonFace;
 		color: GrayText;

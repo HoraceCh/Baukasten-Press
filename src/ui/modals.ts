@@ -6,7 +6,15 @@ import type {
 	UnresolvedPrivateLinkItem,
 } from '../application/publish-workflow';
 import type { PendingPublishIntentV1 } from '../contracts/publication-index';
-import { isSafeHttpsUrl, safeRepoTargetPath, sanitizeErrorSummary } from '../contracts/v422-security';
+import type { AstroSiteProfileV1 } from '../contracts/site-profile';
+import {
+	isSafeHttpsUrl,
+	isValidGitBranchName,
+	isValidGitHubRepoSlug,
+	isValidNewProfileId,
+	safeRepoTargetPath,
+	sanitizeErrorSummary,
+} from '../contracts/v422-security';
 import {
 	asPosixRelativePath,
 	isGitBlobSha1,
@@ -26,6 +34,13 @@ export interface ConfirmationModalOutcome {
 export interface RelinkModalSubmission {
 	readonly remotePath: PosixRelativePath;
 	readonly recoveredMergedBlobSha: GitBlobSha1 | null;
+}
+
+export interface DuplicateProfileSubmission {
+	readonly newProfileId: string;
+	readonly targetRepo: string;
+	readonly targetBranch: string;
+	readonly contentDir: PosixRelativePath;
 }
 
 export class UnsavedBufferModal extends Modal {
@@ -280,7 +295,9 @@ export class PublicationConfirmModal extends Modal {
 		contentEl.createEl('h3', { text: title, cls: 'bp-modal-title' });
 
 		const kvList = contentEl.createEl('dl', { cls: 'bp-kv-list' });
+		appendKvPair(kvList, 'Profile', this.summary.profileId);
 		appendKvPair(kvList, 'Action', this.summary.actionLabel);
+		appendKvPair(kvList, 'Mode', this.summary.publishMode === 'direct' ? 'Direct commit' : 'Pull request');
 		appendKvPair(kvList, 'Destination', this.summary.destinationSummary);
 		appendKvPair(kvList, 'Source snapshot', this.summary.snapshotHash.slice(0, 12));
 		appendKvPair(kvList, 'Note hash', this.summary.noteBlobSha1.slice(0, 12));
@@ -439,6 +456,7 @@ export interface TimeoutReconcileHandlers {
 export class TimeoutReconcileModal extends Modal {
 	public constructor(
 		app: App,
+		private readonly profileId: string,
 		private readonly pendingPublish: PendingPublishIntentV1,
 		private readonly reason: string,
 		private readonly historyUrl: string,
@@ -459,6 +477,7 @@ export class TimeoutReconcileModal extends Modal {
 		contentEl.createEl('p', { text: this.reason, cls: 'bp-modal-lead' });
 
 		const kvList = contentEl.createEl('dl', { cls: 'bp-kv-list' });
+		appendKvPair(kvList, 'Profile', this.profileId);
 		appendKvPair(kvList, 'Repository', this.pendingPublish.targetRepo);
 		appendKvPair(
 			kvList,
@@ -575,6 +594,7 @@ export class TimeoutReconcileModal extends Modal {
 export class ManualRelinkModal extends Modal {
 	public constructor(
 		app: App,
+		private readonly profileId: string,
 		private readonly localPath: PosixRelativePath,
 		private readonly initialRemotePath: string,
 		private readonly onSubmit: (submission: RelinkModalSubmission) => Promise<string | null>,
@@ -589,10 +609,9 @@ export class ManualRelinkModal extends Modal {
 		contentEl.addClass('baukasten-press', 'bp-modal');
 
 		contentEl.createEl('h3', { text: 'Relink local note to repository path', cls: 'bp-modal-title' });
-		contentEl.createEl('p', {
-			text: `Local source note: ${this.localPath}`,
-			cls: 'bp-modal-lead bp-mono',
-		});
+		const kvList = contentEl.createEl('dl', { cls: 'bp-kv-list' });
+		appendKvPair(kvList, 'Profile', this.profileId);
+		appendKvPair(kvList, 'Local source note', this.localPath);
 
 		const statusEl = contentEl.createEl('p', { cls: 'bp-error-inline' });
 		statusEl.setAttribute('aria-live', 'polite');
@@ -677,6 +696,254 @@ export class ManualRelinkModal extends Modal {
 		this.contentEl.empty();
 		this.onDidClose?.();
 	}
+}
+
+export class DuplicateProfileModal extends Modal {
+	public constructor(
+		app: App,
+		private readonly sourceProfile: AstroSiteProfileV1,
+		private readonly existingProfiles: readonly AstroSiteProfileV1[],
+		private readonly onSubmit: (submission: DuplicateProfileSubmission) => Promise<string | null>,
+		private readonly onDidClose?: () => void,
+	) {
+		super(app);
+	}
+
+	public onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass('baukasten-press', 'bp-modal');
+
+		contentEl.createEl('h3', {
+			text: `Duplicate profile ${this.sourceProfile.profileId}`,
+			cls: 'bp-modal-title',
+		});
+		contentEl.createDiv({
+			text: 'Credentials (personal access token) are not copied to the duplicated profile.',
+			cls: 'bp-banner bp-banner--warning',
+		});
+		contentEl.createEl('p', {
+			text: 'Choose a new profile ID and adjust the target repository, branch, or content directory so it does not overlap an existing profile.',
+			cls: 'bp-modal-lead',
+		});
+
+		const statusEl = contentEl.createEl('p', { cls: 'bp-error-inline' });
+		statusEl.setAttribute('aria-live', 'polite');
+
+		const idField = contentEl.createDiv({ cls: 'bp-field' });
+		const idLabel = idField.createEl('label', { text: 'New profile ID', cls: 'bp-field-label' });
+		idLabel.htmlFor = 'bp-duplicate-profile-id';
+		const idInput = idField.createEl('input', { cls: 'bp-input bp-mono' });
+		idInput.type = 'text';
+		idInput.placeholder = 'Enter a lowercase profile ID';
+		idInput.id = 'bp-duplicate-profile-id';
+
+		const repoField = contentEl.createDiv({ cls: 'bp-field' });
+		const repoLabel = repoField.createEl('label', { text: 'Target repository', cls: 'bp-field-label' });
+		repoLabel.htmlFor = 'bp-duplicate-target-repo';
+		const repoInput = repoField.createEl('input', { cls: 'bp-input bp-mono' });
+		repoInput.type = 'text';
+		repoInput.value = this.sourceProfile.targetRepo;
+		repoInput.id = 'bp-duplicate-target-repo';
+
+		const branchField = contentEl.createDiv({ cls: 'bp-field' });
+		const branchLabel = branchField.createEl('label', { text: 'Target branch', cls: 'bp-field-label' });
+		branchLabel.htmlFor = 'bp-duplicate-target-branch';
+		const branchInput = branchField.createEl('input', { cls: 'bp-input bp-mono' });
+		branchInput.type = 'text';
+		branchInput.value = this.sourceProfile.targetBranch;
+		branchInput.id = 'bp-duplicate-target-branch';
+
+		const contentDirField = contentEl.createDiv({ cls: 'bp-field' });
+		const contentDirLabel = contentDirField.createEl('label', { text: 'Content directory', cls: 'bp-field-label' });
+		contentDirLabel.htmlFor = 'bp-duplicate-content-dir';
+		const contentDirInput = contentDirField.createEl('input', { cls: 'bp-input bp-mono' });
+		contentDirInput.type = 'text';
+		contentDirInput.value = this.sourceProfile.contentDir;
+		contentDirInput.id = 'bp-duplicate-content-dir';
+
+		const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+		const cancelButton = actions.createEl('button', { text: 'Cancel', cls: 'bp-button' });
+		cancelButton.type = 'button';
+		const submitButton = actions.createEl('button', { text: 'Create duplicate profile', cls: 'bp-button mod-cta' });
+		submitButton.type = 'button';
+
+		const validateInputs = (): { readonly ok: true; readonly submission: DuplicateProfileSubmission } | { readonly ok: false; readonly error: string } => {
+			const newProfileId = idInput.value.trim();
+			const targetRepo = repoInput.value.trim();
+			const targetBranch = branchInput.value.trim();
+			const contentDirRaw = contentDirInput.value.trim();
+
+			if (!isValidNewProfileId(newProfileId)) {
+				return {
+					ok: false,
+					error: 'New profile ID must be 1-44 lowercase letters, numbers, or single hyphens, and cannot start with "x-".',
+				};
+			}
+			const lowerId = newProfileId.toLowerCase();
+			if (this.existingProfiles.some((entry) => entry.profileId.toLowerCase() === lowerId)) {
+				return {
+					ok: false,
+					error: `A site profile with ID "${newProfileId}" already exists.`,
+				};
+			}
+			if (!isValidGitHubRepoSlug(targetRepo)) {
+				return {
+					ok: false,
+					error: 'Target repository must be a valid owner/name slug.',
+				};
+			}
+			if (!isValidGitBranchName(targetBranch)) {
+				return {
+					ok: false,
+					error: 'Target branch must be a valid Git branch name.',
+				};
+			}
+			if (!isPosixRelativePath(contentDirRaw) || !safeRepoTargetPath(contentDirRaw)) {
+				return {
+					ok: false,
+					error: 'Content directory must be a safe repository relative path.',
+				};
+			}
+			const contentDir = asPosixRelativePath(contentDirRaw);
+			const overlap = this.existingProfiles.find(
+				(entry) => entry.targetRepo.toLowerCase() === targetRepo.toLowerCase()
+					&& entry.targetBranch === targetBranch
+					&& entry.contentDir === contentDir,
+			);
+			if (overlap) {
+				return {
+					ok: false,
+					error: `Destination ${targetRepo}@${targetBranch} (${contentDir}) is already used by profile "${overlap.profileId}".`,
+				};
+			}
+			return {
+				ok: true,
+				submission: {
+					newProfileId,
+					targetRepo,
+					targetBranch,
+					contentDir,
+				},
+			};
+		};
+
+		cancelButton.addEventListener('click', () => {
+			this.close();
+		});
+
+		submitButton.addEventListener('click', () => {
+			const validation = validateInputs();
+			if (!validation.ok) {
+				statusEl.setText(validation.error);
+				return;
+			}
+			statusEl.setText('');
+			submitButton.disabled = true;
+			void this.onSubmit(validation.submission).then(
+				(err) => {
+					submitButton.disabled = false;
+					if (err === null) {
+						this.close();
+					} else {
+						statusEl.setText(err);
+					}
+				},
+				(error: unknown) => {
+					submitButton.disabled = false;
+					statusEl.setText(sanitizeErrorSummary(error));
+				},
+			);
+		});
+	}
+
+	public onClose(): void {
+		this.contentEl.empty();
+		this.onDidClose?.();
+	}
+}
+
+export class DeleteProfileConfirmModal extends Modal {
+	private settled = false;
+
+	public constructor(
+		app: App,
+		private readonly profile: AstroSiteProfileV1,
+		private readonly isActive: boolean,
+		private readonly onResolve: (confirmed: boolean) => void,
+	) {
+		super(app);
+	}
+
+	public onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass('baukasten-press', 'bp-modal');
+
+		contentEl.createEl('h3', {
+			text: `Delete profile ${this.profile.profileId}`,
+			cls: 'bp-modal-title',
+		});
+
+		const kvList = contentEl.createEl('dl', { cls: 'bp-kv-list' });
+		appendKvPair(kvList, 'Profile', this.profile.profileId);
+		appendKvPair(kvList, 'Destination', `${this.profile.targetRepo}@${this.profile.targetBranch}`);
+		appendKvPair(
+			kvList,
+			'Status',
+			this.isActive
+				? 'Currently active (active profile will become unselected)'
+				: 'Inactive',
+		);
+
+		contentEl.createDiv({
+			text: 'This removes the profile configuration and clears its stored GitHub token. Files on GitHub and local publication index history remain untouched.',
+			cls: 'bp-banner bp-banner--warning',
+		});
+
+		const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+		const cancelButton = actions.createEl('button', { text: 'Cancel', cls: 'bp-button' });
+		cancelButton.type = 'button';
+		const deleteButton = actions.createEl('button', {
+			text: `Delete profile ${this.profile.profileId}`,
+			cls: 'bp-button bp-button--danger mod-warning',
+		});
+		deleteButton.type = 'button';
+
+		cancelButton.addEventListener('click', () => {
+			this.finish(false);
+		});
+		deleteButton.addEventListener('click', () => {
+			this.finish(true);
+		});
+	}
+
+	public onClose(): void {
+		this.contentEl.empty();
+		if (!this.settled) {
+			this.settled = true;
+			this.onResolve(false);
+		}
+	}
+
+	private finish(confirmed: boolean): void {
+		if (!this.settled) {
+			this.settled = true;
+			this.close();
+			this.onResolve(confirmed);
+		}
+	}
+}
+
+export function promptDeleteProfileConfirmModal(
+	app: App,
+	profile: AstroSiteProfileV1,
+	isActive: boolean,
+): Promise<boolean> {
+	return new Promise((resolve) => {
+		const modal = new DeleteProfileConfirmModal(app, profile, isActive, resolve);
+		modal.open();
+	});
 }
 
 function appendKvPair(container: HTMLElement, label: string, value: string): void {

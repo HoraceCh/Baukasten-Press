@@ -18,6 +18,7 @@ import {
 	type AstroSiteProfileV1,
 } from '../contracts/site-profile';
 import {
+	isValidProfileId,
 	safeRepoTargetPath,
 	sanitizeErrorSummary,
 } from '../contracts/v422-security';
@@ -185,6 +186,14 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
 			const existing = index.records[key];
+			if (
+				existing?.pendingPublish !== undefined
+				&& existing.pendingPublish.intentId !== pending.intentId
+			) {
+				throw new Error(
+					`Cannot overwrite unresolved pending publish intent "${existing.pendingPublish.intentId}" for "${localPath}" (${profileId}).`,
+				);
+			}
 			const nextRecord: PublicationIndexRecordV2 = {
 				...baseline,
 				lastVerifiedLive: existing ? existing.lastVerifiedLive : baseline.lastVerifiedLive,
@@ -302,6 +311,11 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
 			const existing = index.records[key];
+			if (existing?.pendingPublish !== undefined) {
+				throw new Error(
+					`Cannot manually relink "${input.localPath}" while pending publish intent "${existing.pendingPublish.intentId}" is unresolved; reconcile it first.`,
+				);
+			}
 			const nextMergedSha = input.recoveredMergedBlobSha !== undefined
 				? input.recoveredMergedBlobSha
 				: (existing?.lastMergedBlobSha ?? null);
@@ -459,15 +473,17 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			const { index } = await this.loadWithStatusInternal();
 			const slugMap = new Map<string, string>();
 			const stemCandidates = new Map<string, string[]>();
+			const contentPrefix = `${profile.contentDir}/`;
 
-			for (const record of Object.values(index.records)) {
-				if (record.profileId !== profile.profileId || record.targetRepo !== profile.targetRepo) {
-					continue;
-				}
-				if (record.lastMergedBlobSha === null && record.lastCommitSha === null) {
-					continue;
-				}
+			const eligibleRecords = Object.values(index.records).filter(
+				(record) => record.profileId === profile.profileId
+					&& record.targetRepo === profile.targetRepo
+					&& record.targetBranch === profile.targetBranch
+					&& record.lastMergedBlobSha !== null
+					&& record.remotePath.startsWith(contentPrefix),
+			);
 
+			for (const record of eligibleRecords) {
 				const url = computePublishedNoteUrl(record.remotePath, profile.contentDir, profile.siteBase);
 				const localWithoutExt = stripMdExtension(record.localPath);
 				slugMap.set(record.localPath, url);
@@ -483,13 +499,7 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 				}
 			}
 
-			for (const record of Object.values(index.records)) {
-				if (record.profileId !== profile.profileId || record.targetRepo !== profile.targetRepo) {
-					continue;
-				}
-				if (record.lastMergedBlobSha === null && record.lastCommitSha === null) {
-					continue;
-				}
+			for (const record of eligibleRecords) {
 				const stem = stripMdExtension(posixBasename(record.localPath));
 				const matches = stemCandidates.get(stem.toLowerCase());
 				if (matches && matches.length === 1 && !slugMap.has(stem)) {
@@ -498,6 +508,41 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			}
 
 			return slugMap;
+		});
+	}
+
+	public hasRecordsForProfile(profileId: string): Promise<boolean> {
+		if (!isValidProfileId(profileId)) {
+			return Promise.reject(new TypeError('hasRecordsForProfile requires a valid profileId.'));
+		}
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			return Object.values(index.records).some((record) => record.profileId === profileId);
+		});
+	}
+
+	public getPendingPathsForProfile(profileId: string): Promise<readonly PosixRelativePath[]> {
+		if (!isValidProfileId(profileId)) {
+			return Promise.reject(new TypeError('getPendingPathsForProfile requires a valid profileId.'));
+		}
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			return Object.values(index.records)
+				.filter((record) => record.profileId === profileId && record.pendingPublish !== undefined)
+				.map((record) => record.localPath);
+		});
+	}
+
+	public hasOpenPrForProfile(profileId: string): Promise<boolean> {
+		if (!isValidProfileId(profileId)) {
+			return Promise.reject(new TypeError('hasOpenPrForProfile requires a valid profileId.'));
+		}
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			return Object.values(index.records).some(
+				(record) => record.profileId === profileId
+					&& (record.lastPrNumber !== null || record.pendingPublish !== undefined),
+			);
 		});
 	}
 

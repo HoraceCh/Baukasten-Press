@@ -44,6 +44,7 @@ import {
 	safeVaultContentPath,
 	sanitizeErrorSummary,
 	type PublishConfirmationArtifactPin,
+	type PublishConfirmationDestination,
 	type PublishConfirmationSession,
 } from '../contracts/v422-security';
 import { deriveDefaultPrBranch, posixJoin } from '../domain/astro-paths';
@@ -122,10 +123,20 @@ export interface UnresolvedPrivateLinkItem {
 	readonly lines: readonly number[];
 }
 
+export interface SiteProfileSummary {
+	readonly profileId: string;
+	readonly targetRepo: string;
+	readonly targetBranch: string;
+	readonly publishMode: 'direct' | 'pr';
+}
+
 export interface WorkflowContextSummary {
 	readonly activeSourcePath: PosixRelativePath | null;
 	readonly protectedNoteReason: string | null;
 	readonly profile: AstroSiteProfileV1 | null;
+	readonly availableProfiles: readonly SiteProfileSummary[];
+	readonly settingsCorruptedReason: string | null;
+	readonly isLegacyV3Settings: boolean;
 	readonly hasPat: boolean;
 	readonly existingRecord: PublicationIndexRecordV2 | null;
 	readonly legacyQueueWarning: string | null;
@@ -155,6 +166,9 @@ export interface PreparedReviewData {
 
 export interface PublishConfirmationSummary {
 	readonly session: PublishConfirmationSession;
+	readonly profileId: string;
+	readonly targetRepo: string;
+	readonly publishMode: 'direct' | 'pr';
 	readonly actionLabel: 'Direct commit' | 'Create pull request' | 'Update pull request';
 	readonly destinationSummary: string;
 	readonly targetBranch: string;
@@ -335,6 +349,7 @@ interface StoredSessionVerifiedEntry extends SessionVerifiedEntry {
 }
 
 interface DeploymentObservationEntry {
+	readonly profileId: string;
 	readonly ciBySha: Map<string, CiObservationResult>;
 	readonly liveBySha: Map<string, LiveVerificationResult>;
 	lastVerifiedInSession?: StoredSessionVerifiedEntry;
@@ -346,6 +361,7 @@ interface DeploymentObservationEntry {
 interface ObservationPin {
 	readonly targetVersion: number;
 	readonly recordKey: string;
+	readonly profileId: string;
 	readonly targetKind: 'merged-commit' | 'pr-head';
 	readonly commitSha: GitCommitSha1;
 	readonly targetRepo: string;
@@ -356,6 +372,36 @@ interface ObservationPin {
 	readonly siteOriginUrl: string;
 	readonly beaconRelativePath: BeaconRelativePath | null;
 	readonly enabled: boolean;
+}
+
+interface ActiveConfirmationHandle {
+	readonly sessionId: string;
+	readonly profileId: string;
+	readonly destination: PublishConfirmationDestination;
+	readonly snapshotHash: ContentSha256;
+	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+}
+
+function profilesMatchForPublish(a: AstroSiteProfileV1, b: AstroSiteProfileV1): boolean {
+	return (
+		a.profileId === b.profileId
+		&& a.targetRepo === b.targetRepo
+		&& a.targetBranch === b.targetBranch
+		&& a.publishMode === b.publishMode
+		&& a.contentDir === b.contentDir
+		&& a.assetMode === b.assetMode
+		&& a.assetsDir === b.assetsDir
+		&& a.siteBase === b.siteBase
+	);
+}
+
+function toProfileSummaries(profiles: readonly AstroSiteProfileV1[]): readonly SiteProfileSummary[] {
+	return profiles.map((profile) => ({
+		profileId: profile.profileId,
+		targetRepo: profile.targetRepo,
+		targetBranch: profile.targetBranch,
+		publishMode: profile.publishMode,
+	}));
 }
 
 function isObservationLockedState(kind: WorkflowStateKind): boolean {
@@ -419,6 +465,9 @@ function buildEmptyContext(): WorkflowContextSummary {
 		activeSourcePath: null,
 		protectedNoteReason: null,
 		profile: null,
+		availableProfiles: [],
+		settingsCorruptedReason: null,
+		isLegacyV3Settings: false,
 		hasPat: false,
 		existingRecord: null,
 		legacyQueueWarning: null,
@@ -592,9 +641,69 @@ export class PublishWorkflowCoordinator {
 	private lastSourceChangedFlag = false;
 	private activeCiInFlight: { readonly pinKey: string; readonly promise: Promise<DeploymentObservationSnapshot> } | null = null;
 	private activeLiveInFlight: { readonly pinKey: string; readonly promise: Promise<DeploymentObservationSnapshot> } | null = null;
+	private activeConfirmationHandle: ActiveConfirmationHandle | null = null;
 
 	public constructor(private readonly deps: PublishWorkflowCoordinatorDeps) {
 		this.uuidFactory = deps.uuidFactory ?? (() => crypto.randomUUID());
+	}
+
+	public canSwitchProfile(): { readonly allowed: boolean; readonly reason: string | null } {
+		if (
+			this.state.kind === 'preparing'
+			|| this.state.kind === 'confirming'
+			|| this.state.kind === 'publishing'
+			|| this.state.kind === 'reconciling'
+		) {
+			return {
+				allowed: false,
+				reason: 'Finish or cancel the active workflow step before switching site profiles.',
+			};
+		}
+		return { allowed: true, reason: null };
+	}
+
+	public isWriteOperationInFlight(): boolean {
+		return this.state.kind === 'publishing' || this.state.kind === 'reconciling';
+	}
+
+	public clearObservationsForProfile(profileId: string): void {
+		for (const [key, entry] of this.observationMap.entries()) {
+			if (entry.profileId === profileId) {
+				this.observationMap.delete(key);
+			}
+		}
+		if (this.state.context.profile?.profileId === profileId) {
+			this.activeCiInFlight = null;
+			this.activeLiveInFlight = null;
+			this.targetVersion += 1;
+			this.emitObservation();
+		}
+	}
+
+	public switchProfile(profileId: string | null): Promise<WorkflowViewState> {
+		if (!this.canSwitchProfile().allowed) {
+			return Promise.resolve(this.state);
+		}
+		return this.enqueue(async () => {
+			if (!this.canSwitchProfile().allowed) {
+				return this.state;
+			}
+			const currentProfileId = this.state.context.profile?.profileId ?? null;
+			if (
+				profileId === currentProfileId
+				&& !this.state.context.isLegacyV3Settings
+				&& this.state.context.settingsCorruptedReason === null
+			) {
+				return this.state;
+			}
+			await this.deps.siteProfileService.setActiveProfile(profileId);
+			this.revokeActiveConfirmationQuietly();
+			this.pendingResolutions = {};
+			this.activeCiInFlight = null;
+			this.activeLiveInFlight = null;
+			this.targetVersion += 1;
+			return this.selectNoteInternal(this.state.context.activeSourcePath, { forceRefresh: true });
+		});
 	}
 
 	public getState(): WorkflowViewState {
@@ -695,12 +804,12 @@ export class PublishWorkflowCoordinator {
 			return this.activeCiInFlight.promise;
 		}
 
-		const entry = this.getOrCreateObservationEntry(pin.recordKey);
+		const entry = this.getOrCreateObservationEntry(pin.recordKey, pin.profileId);
 		const observer = this.deps.gitObserver;
 
 		const run = (async (): Promise<DeploymentObservationSnapshot> => {
 			try {
-				const token = await this.deps.secretStore.getGitHubPat();
+				const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(pin.profileId);
 				if (!this.isObservationPinValid(pin)) {
 					return this.getDeploymentObservation();
 				}
@@ -786,7 +895,7 @@ export class PublishWorkflowCoordinator {
 
 		const dv = profile.deploymentVerification;
 		const configuredEnv = dv?.githubEnvironment ?? 'github-pages';
-		const entry = this.getOrCreateObservationEntry(recordKey);
+		const entry = this.getOrCreateObservationEntry(recordKey, profile.profileId);
 
 		if (target.kind === 'none') {
 			return Promise.resolve(this.getDeploymentObservation());
@@ -892,7 +1001,7 @@ export class PublishWorkflowCoordinator {
 					return finishLive();
 				};
 
-				const token = await this.deps.secretStore.getGitHubPat();
+				const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(pin.profileId);
 				if (!this.isObservationPinValid(pin)) {
 					return this.getDeploymentObservation();
 				}
@@ -1263,6 +1372,9 @@ export class PublishWorkflowCoordinator {
 		}
 
 		this.pendingResolutions = {};
+		if (this.state.kind === 'confirming') {
+			this.revokeActiveConfirmationQuietly();
+		}
 
 		if (sourcePath === null) {
 			const ctx = await this.loadBaseContext(null, null);
@@ -1343,6 +1455,7 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
+		const prevProfileId = this.state.context.profile?.profileId ?? null;
 		if (resolutions !== undefined) {
 			this.pendingResolutions = { ...resolutions };
 		} else if (this.state.context.activeSourcePath !== sourcePath) {
@@ -1361,6 +1474,9 @@ export class PublishWorkflowCoordinator {
 		}
 
 		let context = ctxLoad.context;
+		if ((context.profile?.profileId ?? null) !== prevProfileId) {
+			this.pendingResolutions = resolutions !== undefined ? { ...resolutions } : {};
+		}
 		const existingPending = context.existingRecord?.pendingPublish;
 		if (existingPending) {
 			return this.emit({
@@ -1393,6 +1509,33 @@ export class PublishWorkflowCoordinator {
 				processedAssets: [],
 				mediaDiagnostics: [],
 				diagnostics: [configDiag],
+				unresolvedPrivateLinks: [],
+				appliedResolutions: { ...this.pendingResolutions },
+			});
+		}
+
+		if (
+			context.existingRecord !== null
+			&& (
+				context.existingRecord.targetRepo !== profile.targetRepo
+				|| context.existingRecord.targetBranch !== profile.targetBranch
+			)
+		) {
+			const mismatchDiag: PreflightDiagnosticItem = {
+				source: 'config',
+				code: 'DESTINATION_MISMATCH',
+				severity: 'blocking',
+				message: `Local publication record targets ${context.existingRecord.targetRepo}@${context.existingRecord.targetBranch}, but active profile "${profile.profileId}" targets ${profile.targetRepo}@${profile.targetBranch}. Relink this note or revert the profile destination before preparing.`,
+			};
+			return this.emit({
+				kind: 'preflight-blocked',
+				context,
+				sourcePath,
+				snapshot: null,
+				processedContent: null,
+				processedAssets: [],
+				mediaDiagnostics: [],
+				diagnostics: [mismatchDiag],
 				unresolvedPrivateLinks: [],
 				appliedResolutions: { ...this.pendingResolutions },
 			});
@@ -1468,7 +1611,7 @@ export class PublishWorkflowCoordinator {
 				baselineShaShort: baselineSha ? baselineSha.slice(0, 8) : null,
 			};
 
-			const token = await this.deps.secretStore.getGitHubPat();
+			const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
 			if (!context.hasPat || token === null) {
 				extraDiagnostics.push({
 					source: 'config',
@@ -1664,6 +1807,18 @@ export class PublishWorkflowCoordinator {
 				appliedResolutions: { ...this.pendingResolutions },
 			};
 
+			const liveProfileAfterPrepare = await this.deps.siteProfileService.getActiveProfile();
+			if (liveProfileAfterPrepare === null || !profilesMatchForPublish(liveProfileAfterPrepare, profile)) {
+				return this.emit({
+					kind: 'error',
+					context,
+					sourcePath,
+					summary: 'Active site profile changed while preparing this note. Refresh preparation to continue.',
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
+
 			return this.emit({
 				kind: 'review-ready',
 				context,
@@ -1757,7 +1912,11 @@ export class PublishWorkflowCoordinator {
 		});
 	}
 
-	public requestConfirmation(): PublishConfirmationSummary {
+	public requestConfirmation(): Promise<PublishConfirmationSummary> {
+		return this.enqueue(() => this.requestConfirmationInternal());
+	}
+
+	private async requestConfirmationInternal(): Promise<PublishConfirmationSummary> {
 		if (this.state.kind !== 'review-ready') {
 			throw new Error('Publication confirmation requires a completed review-ready state.');
 		}
@@ -1774,6 +1933,14 @@ export class PublishWorkflowCoordinator {
 		}
 		if (review.hasConflict && !review.explicitOverwriteAcked) {
 			throw new Error('Explicit remote conflict overwrite acknowledgement is required before confirming.');
+		}
+
+		const liveProfile = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfile === null || !profilesMatchForPublish(liveProfile, profile)) {
+			throw new Error('Active site profile changed since preparation. Refresh pre-flight before confirming publication.');
+		}
+		if (this.state.kind !== 'review-ready' || this.state.sourcePath !== sourcePath || this.state.context.profile?.profileId !== profile.profileId) {
+			throw new Error('Workflow state changed while checking the active profile. Refresh pre-flight before confirming.');
 		}
 
 		const nowMs = this.deps.clock.nowMs();
@@ -1795,6 +1962,13 @@ export class PublishWorkflowCoordinator {
 			issuedAt,
 			expiresAt,
 		});
+		this.activeConfirmationHandle = {
+			sessionId: session.sessionId,
+			profileId: profile.profileId,
+			destination,
+			snapshotHash: review.snapshot.sourceSha256,
+			artifactPins,
+		};
 
 		const existingOpenPr = review.remoteSync.kind === 'ready-pr' ? review.remoteSync.existingOpenPr : null;
 		const actionLabel: PublishConfirmationSummary['actionLabel'] = profile.publishMode === 'direct'
@@ -1818,6 +1992,9 @@ export class PublishWorkflowCoordinator {
 		}
 		const summary: PublishConfirmationSummary = {
 			session,
+			profileId: profile.profileId,
+			targetRepo: profile.targetRepo,
+			publishMode: profile.publishMode,
 			actionLabel,
 			destinationSummary: `${profile.targetRepo}@${profile.targetBranch}`,
 			targetBranch: profile.targetBranch,
@@ -1846,14 +2023,10 @@ export class PublishWorkflowCoordinator {
 	}
 
 	public cancelConfirmation(): WorkflowViewState {
+		this.revokeActiveConfirmationQuietly();
 		if (this.state.kind !== 'confirming') {
 			return this.state;
 		}
-		this.consumeSessionQuietly(
-			this.state.confirmation.session.sessionId,
-			this.state.context.profile,
-			this.state.review,
-		);
 		return this.emit({
 			kind: 'review-ready',
 			context: this.state.context,
@@ -1889,6 +2062,7 @@ export class PublishWorkflowCoordinator {
 		const { context, sourcePath, review, confirmation } = this.state;
 		const profile = context.profile;
 		if (profile === null) {
+			this.revokeActiveConfirmationQuietly();
 			return this.emit({
 				kind: 'error',
 				context,
@@ -1896,6 +2070,20 @@ export class PublishWorkflowCoordinator {
 				summary: 'Active site profile could not be loaded.',
 				unchangedMessage: 'No repository files or publication records were modified.',
 				retryable: false,
+			});
+		}
+
+		if (
+			confirmation.session.profileId !== profile.profileId
+			|| (context.existingRecord !== null && context.existingRecord.profileId !== profile.profileId)
+		) {
+			this.revokeActiveConfirmationQuietly();
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: [],
+				review,
 			});
 		}
 
@@ -1935,7 +2123,19 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
-		const token = await this.deps.secretStore.getGitHubPat();
+		const liveProfileBeforePat = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfileBeforePat === null || !profilesMatchForPublish(liveProfileBeforePat, profile)) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: [],
+				review,
+			});
+		}
+
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
 		if (token === null) {
 			this.consumeSessionQuietly(sessionId, profile, review);
 			return this.emit({
@@ -1945,6 +2145,18 @@ export class PublishWorkflowCoordinator {
 				summary: 'GitHub token is missing; save a token in plugin settings and retry.',
 				unchangedMessage: 'No repository files or publication records were modified.',
 				retryable: true,
+			});
+		}
+
+		const liveProfileAfterPat = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfileAfterPat === null || !profilesMatchForPublish(liveProfileAfterPat, profile)) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: [],
+				review,
 			});
 		}
 
@@ -2099,6 +2311,9 @@ export class PublishWorkflowCoordinator {
 		} finally {
 			active = false;
 		}
+		if (this.activeConfirmationHandle?.sessionId === sessionId) {
+			this.activeConfirmationHandle = null;
+		}
 		return this.handlePublishExecutionResult(
 			sourcePath,
 			profile,
@@ -2157,7 +2372,7 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
-		const token = await this.deps.secretStore.getGitHubPat();
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
 		if (token === null) {
 			return this.emit({
 				kind: 'reconciliation-required',
@@ -2592,7 +2807,7 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
-		const token = await this.deps.secretStore.getGitHubPat();
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
 		if (token === null) {
 			return this.emit({
 				...this.state,
@@ -2921,6 +3136,32 @@ export class PublishWorkflowCoordinator {
 		const profile = this.state.context.profile;
 		if (sourcePath === null || profile === null) {
 			return this.state;
+		}
+		if (this.state.context.existingRecord?.pendingPublish !== undefined) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: 'Cannot manually relink while a pending publish operation is unresolved. Reconcile it first.',
+				unchangedMessage: 'Publication index was not modified.',
+				retryable: false,
+			});
+		}
+		const liveProfile = await this.deps.siteProfileService.getActiveProfile();
+		if (
+			liveProfile === null
+			|| liveProfile.profileId !== profile.profileId
+			|| liveProfile.targetRepo !== profile.targetRepo
+			|| liveProfile.targetBranch !== profile.targetBranch
+		) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: 'Active site profile changed before manual relink could run. Refresh the workspace and try again.',
+				unchangedMessage: 'Publication index was not modified.',
+				retryable: true,
+			});
 		}
 		if (!safeRepoTargetPath(remotePath)) {
 			return this.emit({
@@ -3333,14 +3574,25 @@ export class PublishWorkflowCoordinator {
 		readonly context: WorkflowContextSummary;
 		readonly corrupted: IndexCorruptedError | null;
 	}> {
-		const [dataState, hasPat] = await Promise.all([
-			this.deps.siteProfileService.loadState(),
-			this.deps.siteProfileService.getPatPresence(),
-		]);
+		const dataState = await this.deps.siteProfileService.loadState();
 
 		let profile: AstroSiteProfileV1 | null = null;
+		let availableProfiles: readonly SiteProfileSummary[] = [];
+		let settingsCorruptedReason: string | null = null;
+		let isLegacyV3Settings = false;
 		let legacyQueueWarning: string | null = null;
-		if (dataState.kind === 'v3' || dataState.kind === 'fresh-empty') {
+
+		if (dataState.kind === 'v4' || dataState.kind === 'fresh-empty') {
+			availableProfiles = toProfileSummaries(dataState.envelope.profiles);
+			profile = dataState.envelope.activeProfileId !== null
+				? dataState.envelope.profiles.find((entry) => entry.profileId === dataState.envelope.activeProfileId) ?? null
+				: null;
+			if (dataState.envelope.legacyQueueArchive !== undefined) {
+				legacyQueueWarning = computeLegacyQueueWarning(dataState.envelope.legacyQueueArchive);
+			}
+		} else if (dataState.kind === 'v3') {
+			isLegacyV3Settings = true;
+			availableProfiles = toProfileSummaries(dataState.suggestedEnvelope.profiles);
 			profile = dataState.envelope.activeProfile;
 			if (dataState.envelope.legacyQueueArchive !== undefined) {
 				legacyQueueWarning = computeLegacyQueueWarning(dataState.envelope.legacyQueueArchive);
@@ -3348,13 +3600,21 @@ export class PublishWorkflowCoordinator {
 		} else if (dataState.kind === 'legacy-v1' || dataState.kind === 'legacy-v2') {
 			legacyQueueWarning = computeLegacyQueueWarning(dataState.rawLegacyData);
 		} else if (dataState.kind === 'corrupted') {
-			legacyQueueWarning = `Plugin settings data is corrupted (${dataState.error}); save will remain blocked until repaired.`;
+			settingsCorruptedReason = dataState.error;
+			legacyQueueWarning = dataState.unsupportedFutureVersion
+				? dataState.error
+				: `Plugin settings data is corrupted (${dataState.error}); save will remain blocked until repaired.`;
 		} else {
 			const rechecked = parsePluginDataEnvelope(null);
 			if (rechecked.kind === 'fresh-empty') {
-				profile = rechecked.envelope.activeProfile;
+				availableProfiles = toProfileSummaries(rechecked.envelope.profiles);
+				profile = null;
 			}
 		}
+
+		const hasPat = profile !== null
+			? await this.deps.siteProfileService.getPatPresence(profile.profileId)
+			: false;
 
 		try {
 			const indexStatus = await this.deps.indexService.loadWithStatus();
@@ -3380,6 +3640,9 @@ export class PublishWorkflowCoordinator {
 					activeSourcePath: sourcePath,
 					protectedNoteReason,
 					profile,
+					availableProfiles,
+					settingsCorruptedReason,
+					isLegacyV3Settings,
 					hasPat,
 					existingRecord,
 					legacyQueueWarning,
@@ -3397,6 +3660,9 @@ export class PublishWorkflowCoordinator {
 						activeSourcePath: sourcePath,
 						protectedNoteReason,
 						profile,
+						availableProfiles,
+						settingsCorruptedReason,
+						isLegacyV3Settings,
 						hasPat,
 						existingRecord: null,
 						legacyQueueWarning,
@@ -3448,11 +3714,32 @@ export class PublishWorkflowCoordinator {
 		}
 	}
 
+	private revokeActiveConfirmationQuietly(): void {
+		const handle = this.activeConfirmationHandle;
+		this.activeConfirmationHandle = null;
+		if (!handle) {
+			return;
+		}
+		try {
+			this.deps.confirmationRegistry.consume(handle.sessionId, {
+				profileId: handle.profileId,
+				destination: handle.destination,
+				snapshotHash: handle.snapshotHash,
+				artifactPins: handle.artifactPins,
+			});
+		} catch {
+			// Ignore expiration or replay if already consumed/expired.
+		}
+	}
+
 	private consumeSessionQuietly(
 		sessionId: string,
 		profile: AstroSiteProfileV1 | null,
 		review: PreparedReviewData,
 	): void {
+		if (this.activeConfirmationHandle?.sessionId === sessionId) {
+			this.activeConfirmationHandle = null;
+		}
 		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo)) {
 			return;
 		}
@@ -3484,10 +3771,11 @@ export class PublishWorkflowCoordinator {
 		return null;
 	}
 
-	private getOrCreateObservationEntry(recordKey: string): DeploymentObservationEntry {
+	private getOrCreateObservationEntry(recordKey: string, profileId: string): DeploymentObservationEntry {
 		let entry = this.observationMap.get(recordKey);
 		if (!entry) {
 			entry = {
+				profileId,
 				ciBySha: new Map(),
 				liveBySha: new Map(),
 				persistenceStatus: 'idle',
@@ -3560,6 +3848,7 @@ export class PublishWorkflowCoordinator {
 		return {
 			targetVersion: this.targetVersion,
 			recordKey: indexRecordKey(record.localPath, record.profileId),
+			profileId: profile.profileId,
 			targetKind: target.kind,
 			commitSha: target.commitSha,
 			targetRepo: profile.targetRepo,
@@ -3579,7 +3868,7 @@ export class PublishWorkflowCoordinator {
 		}
 		const rec = this.state.context.existingRecord;
 		const profile = this.state.context.profile;
-		if (rec === null || profile === null) {
+		if (rec === null || profile === null || profile.profileId !== pin.profileId) {
 			return false;
 		}
 		if (indexRecordKey(rec.localPath, rec.profileId) !== pin.recordKey) {

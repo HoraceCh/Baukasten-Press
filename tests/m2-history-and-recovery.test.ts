@@ -59,7 +59,7 @@ import {
 	parseAstroSiteProfileV1,
 	type AstroSiteProfileV1,
 	type PluginDataLoadResult,
-	type PluginSettingsEnvelopeV3,
+	type PluginSettingsEnvelopeV4,
 } from '../src/contracts/site-profile';
 import { ConfirmationSessionRegistry } from '../src/contracts/v422-security';
 import {
@@ -269,34 +269,38 @@ class MemoryVault implements VaultSourcePort {
 }
 
 class MemoryProfileStore implements SiteProfileStorePort {
-	public envelope: PluginSettingsEnvelopeV3;
+	public envelope: PluginSettingsEnvelopeV4;
 
 	public constructor(profile: AstroSiteProfileV1 | null) {
-		this.envelope = { schemaVersion: 3, activeProfile: profile };
+		this.envelope = {
+			schemaVersion: 4,
+			profiles: profile ? [profile] : [],
+			activeProfileId: profile?.profileId ?? null,
+		};
 	}
 
 	public async loadEnvelope(): Promise<PluginDataLoadResult> {
-		return { kind: 'v3', envelope: this.envelope };
+		return { kind: 'v4', envelope: this.envelope };
 	}
 
-	public async saveEnvelope(envelope: PluginSettingsEnvelopeV3): Promise<void> {
+	public async saveEnvelope(envelope: PluginSettingsEnvelopeV4): Promise<void> {
 		this.envelope = envelope;
 	}
 }
 
 class MemorySecretStore implements SecretCredentialPort {
-	public token: string | null = VALID_PAT;
+	public readonly tokens = new Map<string, string>();
 
-	public async getGitHubPat(): Promise<string | null> {
-		return this.token;
+	public async getGitHubPat(profileId: string): Promise<string | null> {
+		return this.tokens.get(profileId) ?? null;
 	}
 
-	public async setGitHubPat(token: string): Promise<void> {
-		this.token = token;
+	public async setGitHubPat(profileId: string, token: string): Promise<void> {
+		this.tokens.set(profileId, token);
 	}
 
-	public async clearGitHubPat(): Promise<void> {
-		this.token = null;
+	public async clearGitHubPat(profileId: string): Promise<void> {
+		this.tokens.delete(profileId);
 	}
 }
 
@@ -356,6 +360,7 @@ function makeCoordinatorHarness(options: {
 
 	const profileStore = new MemoryProfileStore(options.profile);
 	const secretStore = new MemorySecretStore();
+	secretStore.tokens.set(options.profile.profileId, VALID_PAT);
 	const siteProfileService = new SiteProfileService(profileStore, secretStore);
 
 	const storage = options.storage ?? new MemoryIndexStorage();
@@ -549,7 +554,7 @@ test('T-HIST-03: transient pre-ref publish failures do not append or evict histo
 		},
 	});
 	await harness.coordinator.prepareCurrentNote(harness.notePath);
-	const conf = harness.coordinator.requestConfirmation();
+	const conf = await harness.coordinator.requestConfirmation();
 	const failed = await harness.coordinator.executeConfirmedPublish(conf.session.sessionId);
 	assert.equal(failed.kind, 'error');
 	const after = await harness.indexService.getRecord(harness.notePath, 'default-astro');
@@ -1525,7 +1530,7 @@ test('T-CHAOS-01..09: crash recovery across deleted head branches, stripped squa
 		},
 	});
 	await postCommitHarness.coordinator.prepareCurrentNote(postCommitHarness.notePath);
-	const conf = postCommitHarness.coordinator.requestConfirmation();
+	const conf = await postCommitHarness.coordinator.requestConfirmation();
 	chaosStorage.primaryWriteHook = () => {
 		chaosStorage.primaryWriteError = () => Object.assign(new Error('EBUSY after commit'), { code: 'EBUSY' });
 	};
@@ -1556,7 +1561,7 @@ test('T-CHAOS-01..09: crash recovery across deleted head branches, stripped squa
 		},
 	});
 	await corruptPostHarness.coordinator.prepareCurrentNote(corruptPostHarness.notePath);
-	const corruptConf = corruptPostHarness.coordinator.requestConfirmation();
+	const corruptConf = await corruptPostHarness.coordinator.requestConfirmation();
 	corruptStorage.primaryWriteHook = () => {
 		corruptStorage.primaryWriteError = () => new IndexCorruptedError('bad primary', 'bad backup');
 	};
@@ -1705,9 +1710,11 @@ test('R3 remediation F-1, F-4, F-6: session-only drift staleness, failure clears
 	assert.equal(againSessionOnly.persistenceStatus, 'failed');
 	assert.equal(againSessionOnly.isVerifiedLiveFresh, true);
 	failStorage.primaryWriteError = null;
+	const nextEnvProfile = makeProfile({ deploymentVerification: makeDvConfig({ githubEnvironment: 'production' }) });
 	harness.profileStore.envelope = {
-		schemaVersion: 3,
-		activeProfile: makeProfile({ deploymentVerification: makeDvConfig({ githubEnvironment: 'production' }) }),
+		schemaVersion: 4,
+		profiles: [nextEnvProfile],
+		activeProfileId: nextEnvProfile.profileId,
 	};
 	await harness.coordinator.selectNote(harness.notePath, { forceRefresh: true });
 	const driftedSessionOnly = harness.coordinator.getDeploymentObservation();
@@ -1770,7 +1777,7 @@ test('R3 remediation F-1, F-4, F-6: session-only drift staleness, failure clears
 	});
 	const prepared = await openPrDirectHarness.coordinator.prepareCurrentNote(openPrDirectHarness.notePath);
 	assert.equal(prepared.kind, 'review-ready');
-	const confirmation = openPrDirectHarness.coordinator.requestConfirmation();
+	const confirmation = await openPrDirectHarness.coordinator.requestConfirmation();
 	const openPrDiag = confirmation.advisories.find((item) => item.code === 'OPEN_PR_ADVISORY');
 	assert.ok(openPrDiag);
 	assert.match(openPrDiag.message, /#42/);

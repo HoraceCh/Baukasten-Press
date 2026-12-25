@@ -252,6 +252,13 @@ export function sha256Text(text: string): Promise<ContentSha256> {
 	return Promise.resolve(sha256ZeroCopy(utf8Encoder.encode(text)));
 }
 
+export function sha256TextSync(text: string): ContentSha256 {
+	if (typeof text !== 'string') {
+		throw new TypeError('sha256TextSync requires a string input');
+	}
+	return sha256ZeroCopy(utf8Encoder.encode(text));
+}
+
 function sha1StreamingGitBlob(header: Uint8Array, body: Uint8Array): GitBlobSha1 {
 	let h0 = 0x67452301;
 	let h1 = 0xefcdab89;

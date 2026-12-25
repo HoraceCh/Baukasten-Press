@@ -1035,6 +1035,7 @@ export function toVerifiedLiveEvidence(
 		|| result.beaconUrl === undefined
 		|| result.beaconSchemaVersion !== 1
 		|| dv?.enabled !== true
+		|| record.profileId !== profile.profileId
 		|| record.targetRepo !== profile.targetRepo
 		|| record.targetBranch !== profile.targetBranch
 		|| result.targetRepo !== record.targetRepo
@@ -1101,7 +1102,8 @@ export function isVerifiedLiveFresh(
 		return false;
 	}
 	return (
-		record.targetRepo === evidence.targetRepo
+		record.profileId === profile.profileId
+		&& record.targetRepo === evidence.targetRepo
 		&& record.targetBranch === evidence.targetBranch
 		&& record.remotePath === evidence.remotePath
 		&& profile.targetRepo === evidence.targetRepo

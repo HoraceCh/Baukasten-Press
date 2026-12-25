@@ -55,7 +55,7 @@ import {
 	parsePluginDataEnvelope,
 	type AstroSiteProfileV1,
 	type PluginDataLoadResult,
-	type PluginSettingsEnvelopeV3,
+	type PluginSettingsEnvelopeV4,
 } from '../src/contracts/site-profile';
 import { ConfirmationSessionRegistry } from '../src/contracts/v422-security';
 import {
@@ -1023,21 +1023,21 @@ test('ERRATA-02 PublicationIndexService manages backups, EBUSY retries, failover
 
 test('SiteProfileService fails closed on corrupted data, preserves legacyQueueArchive, and isolates PAT storage', async () => {
 	let storedRaw: unknown = { schemaVersion: 1, queue: [{ sourcePath: 'Notes/Legacy.md', queuedAt: T0 }] };
-	let storedSecret: string | null = null;
+	const storedSecrets = new Map<string, string>();
 
 	const store: SiteProfileStorePort = {
 		loadEnvelope: async (): Promise<PluginDataLoadResult> => parsePluginDataEnvelope(storedRaw),
-		saveEnvelope: async (envelope: PluginSettingsEnvelopeV3): Promise<void> => {
+		saveEnvelope: async (envelope: PluginSettingsEnvelopeV4): Promise<void> => {
 			storedRaw = envelope;
 		},
 	};
 	const secrets: SecretCredentialPort = {
-		getGitHubPat: async () => storedSecret,
-		setGitHubPat: async (token) => {
-			storedSecret = token;
+		getGitHubPat: async (profileId) => storedSecrets.get(profileId) ?? null,
+		setGitHubPat: async (profileId, token) => {
+			storedSecrets.set(profileId, token);
 		},
-		clearGitHubPat: async () => {
-			storedSecret = null;
+		clearGitHubPat: async (profileId) => {
+			storedSecrets.delete(profileId);
 		},
 	};
 
@@ -1047,25 +1047,27 @@ test('SiteProfileService fails closed on corrupted data, preserves legacyQueueAr
 
 	const profile = makeProfile({ targetRepo: 'horace/astro-blog' });
 	await service.saveProfile(profile);
-	const afterSave = storedRaw as PluginSettingsEnvelopeV3;
-	assert.equal(afterSave.schemaVersion, 3);
+	const afterSave = storedRaw as PluginSettingsEnvelopeV4;
+	assert.equal(afterSave.schemaVersion, 4);
+	assert.equal(afterSave.activeProfileId, profile.profileId);
+	assert.deepEqual(afterSave.profiles, [profile]);
 	assert.deepEqual(afterSave.legacyQueueArchive, { schemaVersion: 1, queue: [{ sourcePath: 'Notes/Legacy.md', queuedAt: T0 }] });
 
 	// PAT management delegates exclusively to SecretCredentialPort and never touches data.json.
-	assert.equal(await service.getPatPresence(), false);
-	const badPat = await service.savePat('Bearer ghp_wrong');
+	assert.equal(await service.getPatPresence(profile.profileId), false);
+	const badPat = await service.savePat(profile.profileId, 'Bearer ghp_wrong');
 	assert.equal(badPat.ok, false);
-	const goodPat = await service.savePat(`  ${VALID_PAT}  `);
+	const goodPat = await service.savePat(profile.profileId, `  ${VALID_PAT}  `);
 	assert.deepEqual(goodPat, { ok: true, isFineGrained: true });
-	assert.equal(await service.getPatPresence(), true);
+	assert.equal(await service.getPatPresence(profile.profileId), true);
 	assert.equal(JSON.stringify(storedRaw).includes(VALID_PAT), false);
-	await service.clearPat();
-	assert.equal(await service.getPatPresence(), false);
+	await service.clearPat(profile.profileId);
+	assert.equal(await service.getPatPresence(profile.profileId), false);
 
 	// Corrupted envelope never fabricates default profile and refuses overwrite.
 	storedRaw = { schemaVersion: 99, corrupted: true };
 	assert.equal(await service.getActiveProfile(), null);
-	await assert.rejects(() => service.saveProfile(profile), /corrupted/i);
+	await assert.rejects(() => service.saveProfile(profile), /newer than this version|corrupted/i);
 });
 
 test('G4 regression: resolvePluginDataFromDisk and isSafeManifestId fail closed for malformed, empty, or unreadable data.json', async () => {
@@ -1092,12 +1094,12 @@ test('G4 regression: resolvePluginDataFromDisk and isSafeManifestId fail closed 
 	}, dataPath);
 	assert.equal(absentResult, null);
 
-	// Literal JSON null returns fresh-empty.
+	// Literal JSON null on disk fails closed as corrupted (never silently treated as fresh-empty).
 	const literalNullResult = await resolvePluginDataFromDisk({
 		exists: async () => true,
 		read: async () => 'null',
 	}, dataPath);
-	assert.equal(literalNullResult?.kind, 'fresh-empty');
+	assert.equal(literalNullResult?.kind, 'corrupted');
 
 	// Valid v3 JSON returns v3 envelope.
 	const validV3Json = JSON.stringify({

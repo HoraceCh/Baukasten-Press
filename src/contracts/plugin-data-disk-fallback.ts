@@ -7,6 +7,10 @@ import {
 	sanitizeErrorSummary,
 } from './v422-security';
 
+export const MAX_PLUGIN_DATA_BYTES = 5 * 1024 * 1024;
+
+const textEncoder = new TextEncoder();
+
 export interface PluginDataDiskIo {
 	exists(path: string): Promise<boolean>;
 	read(path: string): Promise<string>;
@@ -53,6 +57,14 @@ export async function resolvePluginDataFromDisk(
 		};
 	}
 
+	if (textEncoder.encode(rawText).byteLength > MAX_PLUGIN_DATA_BYTES) {
+		return {
+			kind: 'corrupted',
+			error: 'Plugin data.json exceeds the maximum supported size (5 MiB).',
+			rawData: '[oversized]',
+		};
+	}
+
 	if (rawText.trim().length === 0) {
 		return {
 			kind: 'corrupted',
@@ -73,7 +85,11 @@ export async function resolvePluginDataFromDisk(
 	}
 
 	if (parsed === null) {
-		return parsePluginDataEnvelope(null);
+		return {
+			kind: 'corrupted',
+			error: 'Plugin data.json exists on disk but contains null.',
+			rawData: rawText,
+		};
 	}
 	return parsePluginDataEnvelope(parsed);
 }
