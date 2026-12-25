@@ -1,9 +1,12 @@
 import {
+	deriveReusableRemoteAssetBlobs,
 	evaluateRemoteTreeMatch,
+	type AssetTransferSummary,
 	type GitHubPublishPayload,
 	type GitPublishAssetEntry,
 	type PendingCommitVerificationContext,
 	type PublishExecutionResult,
+	type PublishProgressEvent,
 	type RemoteSyncStatus,
 } from '../contracts/git-provider';
 import {
@@ -114,6 +117,7 @@ export interface PreparedReviewData {
 	readonly snapshot: PublishSnapshot;
 	readonly processedContent: ProcessedContentResult;
 	readonly processedAssets: readonly GitPublishAssetEntry[];
+	readonly reusableAssetPaths: readonly PosixRelativePath[];
 	readonly mediaDiagnostics: readonly MediaDiagnostic[];
 	readonly diagnostics: readonly PreflightDiagnosticItem[];
 	readonly remoteSync: RemoteSyncStatus;
@@ -154,6 +158,7 @@ export type CompletedPublishOutcome =
 		readonly remotePath: PosixRelativePath;
 		readonly updatedRecord: PublicationIndexRecordV1;
 		readonly deploymentTruthNotice: string;
+		readonly assetTransfer?: AssetTransferSummary;
 	}
 	| {
 		readonly outcome: 'committed-pr';
@@ -166,6 +171,7 @@ export type CompletedPublishOutcome =
 		readonly remotePath: PosixRelativePath;
 		readonly updatedRecord: PublicationIndexRecordV1;
 		readonly deploymentTruthNotice: string;
+		readonly assetTransfer?: AssetTransferSummary;
 	}
 	| {
 		readonly outcome: 'unchanged-noop';
@@ -173,6 +179,7 @@ export type CompletedPublishOutcome =
 		readonly matchedBlobSha: GitBlobSha1;
 		readonly updatedRecord: PublicationIndexRecordV1 | null;
 		readonly summary: string;
+		readonly assetTransfer?: AssetTransferSummary;
 	}
 	| {
 		readonly outcome: 'reconciled-success';
@@ -233,6 +240,7 @@ export type WorkflowViewState =
 		readonly context: WorkflowContextSummary;
 		readonly sourcePath: PosixRelativePath;
 		readonly review: PreparedReviewData;
+		readonly progress?: PublishProgressEvent;
 	}
 	| {
 		readonly kind: 'stale';
@@ -847,10 +855,17 @@ export class PublishWorkflowCoordinator {
 			const targetAdvancementNotice = (remoteSync.kind === 'ready-direct' || remoteSync.kind === 'ready-pr')
 				&& remoteSync.targetAdvancementNotice === true;
 
+			const reusableAssetPaths: readonly PosixRelativePath[] = (
+				remoteSync.kind === 'ready-direct' || remoteSync.kind === 'ready-pr'
+			)
+				? treeMatch.matchedAssetPaths
+				: [];
+
 			const review: PreparedReviewData = {
 				snapshot,
 				processedContent,
 				processedAssets,
+				reusableAssetPaths,
 				mediaDiagnostics,
 				diagnostics: allDiagnostics,
 				remoteSync,
@@ -1107,6 +1122,7 @@ export class PublishWorkflowCoordinator {
 		// P1-02: exact No-Op completes with zero WAL writes and zero GitHub write calls.
 		if (review.isNoOp) {
 			this.consumeSessionQuietly(sessionId, profile, review);
+			const totalAssets = review.processedAssets.length;
 			return this.emit({
 				kind: 'completed',
 				context,
@@ -1117,6 +1133,11 @@ export class PublishWorkflowCoordinator {
 					matchedBlobSha: review.processedContent.noteGitBlobSha1,
 					updatedRecord: context.existingRecord,
 					summary: 'Remote note and processed assets already match local output; no commit was created.',
+					assetTransfer: {
+						totalAssets,
+						uploadedAssets: 0,
+						reusedAssets: totalAssets,
+					},
 				},
 			});
 		}
@@ -1230,6 +1251,11 @@ export class PublishWorkflowCoordinator {
 			? prTitle.trim()
 			: confirmation.defaultPrTitle;
 
+		const reusableRemoteAssetBlobs = !review.hasConflict
+			&& (remoteSync.kind === 'ready-direct' || remoteSync.kind === 'ready-pr')
+			? deriveReusableRemoteAssetBlobs(remoteSync, review.processedAssets)
+			: undefined;
+
 		const payload: GitHubPublishPayload = {
 			profile,
 			localVaultPath: sourcePath,
@@ -1238,6 +1264,7 @@ export class PublishWorkflowCoordinator {
 			markdownSha256: review.processedContent.noteSha256,
 			markdownBlobSha1: review.processedContent.noteGitBlobSha1,
 			assets: review.processedAssets,
+			...(reusableRemoteAssetBlobs !== undefined ? { reusableRemoteAssetBlobs } : {}),
 			baseCommitSha,
 			...((remoteSync.kind === 'ready-direct' || remoteSync.kind === 'ready-pr')
 				&& remoteSync.baseTreeSha !== undefined
@@ -1256,7 +1283,27 @@ export class PublishWorkflowCoordinator {
 			confirmationSessionId: sessionId,
 		};
 
-		const publishResult = await this.deps.gitProvider.publish(payload, token);
+		let active = true;
+		let publishResult: PublishExecutionResult;
+		try {
+			publishResult = await this.deps.gitProvider.publish(payload, token, {
+				onProgress: (event: PublishProgressEvent) => {
+					if (
+						!active
+						|| this.state.kind !== 'publishing'
+						|| event.intentId !== intentId
+					) {
+						return;
+					}
+					this.emit({
+						...this.state,
+						progress: event,
+					});
+				},
+			});
+		} finally {
+			active = false;
+		}
 		return this.handlePublishExecutionResult(
 			sourcePath,
 			profile,
@@ -1947,6 +1994,7 @@ export class PublishWorkflowCoordinator {
 						remotePath: pendingIntent.remotePath,
 						updatedRecord: nextRecord,
 						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+						...(publishResult.assetTransfer !== undefined ? { assetTransfer: publishResult.assetTransfer } : {}),
 					},
 				});
 			}
@@ -1986,6 +2034,7 @@ export class PublishWorkflowCoordinator {
 						remotePath: pendingIntent.remotePath,
 						updatedRecord: nextRecord,
 						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+						...(publishResult.assetTransfer !== undefined ? { assetTransfer: publishResult.assetTransfer } : {}),
 					},
 				});
 			}

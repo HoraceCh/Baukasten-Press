@@ -1,6 +1,6 @@
 import { Notice, Plugin, TFile, normalizePath, type WorkspaceLeaf } from 'obsidian';
 
-import { GitHubProvider } from './adapters/github/github-provider';
+import { GitHubProvider, formatGitHubUserAgent } from './adapters/github/github-provider';
 import {
 	ObsidianConfigDirIndexStore,
 	createObsidianSleep,
@@ -79,7 +79,12 @@ export default class BaukastenPressPlugin extends Plugin {
 		const contentPipeline = new ContentPipeline(vault, yamlCodec, clock);
 		const mediaPipeline = new MediaPipeline(imageRotator);
 		const confirmationRegistry = new ConfirmationSessionRegistry(() => clock.nowIso());
-		const gitProvider = new GitHubProvider(httpTransport, clock, confirmationRegistry);
+		const gitProvider = new GitHubProvider(
+			httpTransport,
+			clock,
+			confirmationRegistry,
+			formatGitHubUserAgent(this.manifest.version),
+		);
 
 		const coordinator = new PublishWorkflowCoordinator({
 			vault,

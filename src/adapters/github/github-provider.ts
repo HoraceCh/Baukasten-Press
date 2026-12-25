@@ -1,19 +1,23 @@
 import { deriveBranchSlug } from '../../domain/astro-paths';
 import {
+	GIT_SHA1_PATTERN,
 	asGitBlobSha1,
 	asGitCommitSha1,
 	base64ToBytes,
 	bytesToBase64,
+	gitBlobSha1Bytes,
 	isContentSha256,
 	isGitBlobSha1,
 	isGitCommitSha1,
 	normalizeLfText,
+	sha256Bytes,
 	type GitBlobSha1,
 	type GitCommitSha1,
 	type PosixRelativePath,
 } from '../../domain/v422-types';
 import {
 	ConfirmationSessionRegistry,
+	hasControlCharacter,
 	hasForbiddenOAuthScopes,
 	hasUnsafeKeysDeep,
 	isPlainRecord,
@@ -33,6 +37,8 @@ import {
 	type ManualReconcileOutcome,
 	type PendingCommitVerificationContext,
 	type PublishExecutionResult,
+	type PublishProgressEvent,
+	type PublishProgressPhase,
 	type RecoveredBaselineCleanup,
 	type RemoteSyncStatus,
 	type RemoteTreeAssetCollision,
@@ -65,6 +71,59 @@ const RECONCILE_PER_PAGE = 30;
 const RECONCILE_LOOKBACK_GRACE_MS = 10 * 60 * 1000;
 const MAX_COMPARE_AHEAD_BY = 250;
 const textDecoder = new TextDecoder();
+
+export const DEFAULT_GITHUB_USER_AGENT = 'Baukasten-Press/unknown';
+
+const STRICT_USER_AGENT_VERSION_PATTERN = /^[0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?(?:\+[A-Za-z0-9][A-Za-z0-9.-]*)?$/;
+const SAFE_USER_AGENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/+()-]*(?: [A-Za-z0-9._/+()-]+)*$/;
+
+export function formatGitHubUserAgent(rawVersion: unknown): string {
+	if (
+		typeof rawVersion !== 'string'
+		|| rawVersion.length < 1
+		|| rawVersion.length > 64
+		|| rawVersion.trim() !== rawVersion
+		|| hasControlCharacter(rawVersion)
+		|| !STRICT_USER_AGENT_VERSION_PATTERN.test(rawVersion)
+	) {
+		return DEFAULT_GITHUB_USER_AGENT;
+	}
+	return `Baukasten-Press/${rawVersion}`;
+}
+
+export function sanitizeUserAgent(raw: unknown): string {
+	if (
+		typeof raw !== 'string'
+		|| raw.length < 1
+		|| raw.length > 128
+		|| raw.trim() !== raw
+		|| hasControlCharacter(raw)
+		|| !SAFE_USER_AGENT_PATTERN.test(raw)
+	) {
+		return DEFAULT_GITHUB_USER_AGENT;
+	}
+	return raw;
+}
+
+export function computeBlobUploadTimeoutMs(base64ByteLength: number): number {
+	if (
+		typeof base64ByteLength !== 'number'
+		|| !Number.isFinite(base64ByteLength)
+		|| base64ByteLength < 0
+	) {
+		throw new TypeError('base64ByteLength must be a non-negative finite number.');
+	}
+	if (base64ByteLength <= 1_048_576) {
+		return 30_000;
+	}
+	if (base64ByteLength <= 5_242_880) {
+		return 60_000;
+	}
+	if (base64ByteLength <= 10_485_760) {
+		return 90_000;
+	}
+	return 120_000;
+}
 
 export class GitHubProviderError extends Error {
 	public readonly code: GitProviderErrorCode;
@@ -336,12 +395,16 @@ function toProviderError(error: unknown): GitHubProviderError {
 }
 
 export class GitHubProvider implements GitProviderPort {
+	private readonly userAgent: string;
+
 	public constructor(
 		private readonly http: HttpTransportPort,
 		private readonly clock: ClockPort,
 		private readonly confirmationRegistry: ConfirmationSessionRegistry,
-		private readonly userAgent = 'Baukasten-Press/0.1.0',
-	) {}
+		userAgent: string = DEFAULT_GITHUB_USER_AGENT,
+	) {
+		this.userAgent = sanitizeUserAgent(userAgent);
+	}
 
 	public async checkAccess(profile: AstroSiteProfileV1, token: string): Promise<RepositoryAccessCheckResult> {
 		const validatedToken = validateGitHubPatInput(token);
@@ -700,7 +763,11 @@ export class GitHubProvider implements GitProviderPort {
 		}
 	}
 
-	public async publish(payload: GitHubPublishPayload, token: string): Promise<PublishExecutionResult> {
+	public async publish(
+		payload: GitHubPublishPayload,
+		token: string,
+		options?: { readonly onProgress?: (event: PublishProgressEvent) => void },
+	): Promise<PublishExecutionResult> {
 		const validatedToken = validateGitHubPatInput(token);
 		if (!validatedToken.ok) {
 			return {
@@ -730,6 +797,7 @@ export class GitHubProvider implements GitProviderPort {
 				retryable: false,
 			};
 		}
+		const assetByRepoPath = new Map<string, GitHubPublishPayload['assets'][number]>();
 		for (const asset of payload.assets) {
 			if (!safeRepoTargetPath(asset.targetRepoPath)) {
 				return {
@@ -739,6 +807,15 @@ export class GitHubProvider implements GitProviderPort {
 					retryable: false,
 				};
 			}
+			if (assetByRepoPath.has(asset.targetRepoPath)) {
+				return {
+					status: 'failed',
+					code: 'validation-error',
+					summary: `Duplicate asset target path "${asset.targetRepoPath}" in publish payload.`,
+					retryable: false,
+				};
+			}
+			assetByRepoPath.set(asset.targetRepoPath, asset);
 		}
 		if (
 			!isContentSha256(payload.markdownSha256)
@@ -761,6 +838,18 @@ export class GitHubProvider implements GitProviderPort {
 			};
 		}
 		if (
+			payload.baseTreeSha !== undefined
+			&& payload.baseTreeSha !== null
+			&& !GIT_SHA1_PATTERN.test(payload.baseTreeSha)
+		) {
+			return {
+				status: 'failed',
+				code: 'validation-error',
+				summary: 'Publish payload baseTreeSha is invalid.',
+				retryable: false,
+			};
+		}
+		if (
 			payload.existingPrBranch !== undefined
 			&& payload.existingPrBranch !== null
 			&& !isValidGitBranchName(payload.existingPrBranch)
@@ -771,6 +860,76 @@ export class GitHubProvider implements GitProviderPort {
 				summary: 'Publish payload existingPrBranch is invalid.',
 				retryable: false,
 			};
+		}
+
+		const candidateReusablePaths: PosixRelativePath[] = [];
+		const candidateReusableShas = new Map<PosixRelativePath, GitBlobSha1>();
+		if (payload.reusableRemoteAssetBlobs !== undefined) {
+			const rawMap: unknown = payload.reusableRemoteAssetBlobs;
+			if (!isPlainRecord(rawMap) || hasUnsafeKeysDeep(rawMap)) {
+				return {
+					status: 'failed',
+					code: 'validation-error',
+					summary: 'Publish payload reusableRemoteAssetBlobs must be a plain safe object.',
+					retryable: false,
+				};
+			}
+			const reusableEntries = Object.entries(rawMap);
+			if (reusableEntries.length > 0) {
+				if (payload.baseCommitSha === null) {
+					return {
+						status: 'failed',
+						code: 'validation-error',
+						summary: 'Cannot reuse remote asset blobs without a pinned baseCommitSha.',
+						retryable: false,
+					};
+				}
+				if (payload.forceOverwriteConflict !== false) {
+					return {
+						status: 'failed',
+						code: 'validation-error',
+						summary: 'Cannot reuse remote asset blobs during a conflict overwrite.',
+						retryable: false,
+					};
+				}
+				for (const [repoPath, sha] of reusableEntries) {
+					if (!isSafeCandidateAssetPath(repoPath)) {
+						return {
+							status: 'failed',
+							code: 'validation-error',
+							summary: 'Reusable remote asset path is invalid or targets a protected path.',
+							retryable: false,
+						};
+					}
+					if (repoPath === payload.remotePath) {
+						return {
+							status: 'failed',
+							code: 'validation-error',
+							summary: 'Note markdown path cannot be reused as a remote asset blob.',
+							retryable: false,
+						};
+					}
+					const matchingAsset = assetByRepoPath.get(repoPath);
+					if (!matchingAsset) {
+						return {
+							status: 'failed',
+							code: 'validation-error',
+							summary: `Reusable remote asset path "${repoPath}" is not present in payload assets.`,
+							retryable: false,
+						};
+					}
+					if (!isGitBlobSha1(sha) || sha !== matchingAsset.gitBlobSha1) {
+						return {
+							status: 'failed',
+							code: 'validation-error',
+							summary: `Reusable remote asset SHA for "${repoPath}" does not match payload asset digest.`,
+							retryable: false,
+						};
+					}
+					candidateReusablePaths.push(repoPath);
+					candidateReusableShas.set(repoPath, asGitBlobSha1(sha));
+				}
+			}
 		}
 
 		const slug = parseRepoSlug(profile.targetRepo);
@@ -806,7 +965,91 @@ export class GitHubProvider implements GitProviderPort {
 			};
 		}
 
+		const totalAssets = payload.assets.length;
+		let processedAssets = 0;
+		let uploadedAssets = 0;
+		let reusedAssets = 0;
+		const emitProgress = (
+			phase: PublishProgressPhase,
+			assetInfo?: {
+				readonly currentAssetPath: PosixRelativePath;
+				readonly currentAssetAction: 'upload' | 'reuse';
+				readonly currentAssetIndex: number;
+			},
+		): void => {
+			const onProgress = options?.onProgress;
+			if (!onProgress) {
+				return;
+			}
+			const event: PublishProgressEvent = {
+				intentId: payload.intentId,
+				phase,
+				totalAssets,
+				processedAssets,
+				uploadedAssets,
+				reusedAssets,
+				...(assetInfo !== undefined ? assetInfo : {}),
+			};
+			try {
+				onProgress(event);
+			} catch {
+				// Observer isolation: progress listener failures must never abort publishing.
+			}
+		};
+
 		try {
+			emitProgress('validating');
+
+			let baseTreeSha: string | null = payload.baseTreeSha ?? null;
+			const verifiedReusablePaths = new Set<PosixRelativePath>();
+
+			if (candidateReusablePaths.length > 0 && payload.baseCommitSha !== null) {
+				emitProgress('verifying-base-tree');
+				const verifiedBaseTreeSha = await this.getCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
+				if (!GIT_SHA1_PATTERN.test(verifiedBaseTreeSha)) {
+					return {
+						status: 'failed',
+						code: 'validation-error',
+						summary: 'Verified base commit tree SHA is invalid.',
+						retryable: false,
+					};
+				}
+				if (payload.baseTreeSha !== undefined && payload.baseTreeSha !== null && payload.baseTreeSha !== verifiedBaseTreeSha) {
+					return {
+						status: 'failed',
+						code: 'validation-error',
+						summary: 'Supplied baseTreeSha does not match the pinned base commit tree on GitHub.',
+						retryable: false,
+					};
+				}
+				baseTreeSha = verifiedBaseTreeSha;
+
+				const liveTreeBlobs = await this.getTreeBlobs(
+					slug,
+					verifiedBaseTreeSha,
+					payload.baseCommitSha,
+					validatedToken.token,
+					candidateReusablePaths,
+				);
+				for (const repoPath of candidateReusablePaths) {
+					const expectedSha = candidateReusableShas.get(repoPath);
+					const remoteSha = Object.prototype.hasOwnProperty.call(liveTreeBlobs, repoPath)
+						? liveTreeBlobs[repoPath]
+						: undefined;
+					if (expectedSha === undefined || remoteSha === undefined || remoteSha !== expectedSha) {
+						return {
+							status: 'failed',
+							code: 'validation-error',
+							summary: `Reusable remote asset "${repoPath}" could not be re-verified in the base commit tree.`,
+							retryable: false,
+						};
+					}
+					verifiedReusablePaths.add(repoPath);
+				}
+			} else if (baseTreeSha === null && payload.baseCommitSha !== null) {
+				baseTreeSha = await this.getCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
+			}
+
 			const existingOpenPrNumber = payload.existingPrNumber ?? null;
 			const existingOpenPrBranch = payload.existingPrBranch ?? null;
 			const isUpdatingOpenPr = profile.publishMode === 'pr'
@@ -827,11 +1070,33 @@ export class GitHubProvider implements GitProviderPort {
 				}
 			}
 
-			let baseTreeSha: string | null = payload.baseTreeSha ?? null;
-			if (baseTreeSha === null && payload.baseCommitSha !== null) {
-				baseTreeSha = await this.getCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
+			for (const asset of payload.assets) {
+				if (!verifiedReusablePaths.has(asset.targetRepoPath)) {
+					continue;
+				}
+				if (!(asset.outputBytes instanceof Uint8Array)) {
+					return {
+						status: 'failed',
+						code: 'validation-error',
+						summary: `Reusable asset "${asset.targetRepoPath}" is missing byte content for integrity verification.`,
+						retryable: false,
+					};
+				}
+				const [actualBlobSha, actualSha256] = await Promise.all([
+					gitBlobSha1Bytes(asset.outputBytes),
+					sha256Bytes(asset.outputBytes),
+				]);
+				if (actualBlobSha !== asset.gitBlobSha1 || actualSha256 !== asset.outputSha256) {
+					return {
+						status: 'failed',
+						code: 'validation-error',
+						summary: `Local integrity check failed for reusable asset "${asset.targetRepoPath}".`,
+						retryable: false,
+					};
+				}
 			}
 
+			emitProgress('uploading-note');
 			const noteContentBase64 = bytesToBase64(new TextEncoder().encode(payload.markdownContent));
 			const createdNoteBlobSha = await this.createGitBlob(
 				slug,
@@ -854,22 +1119,52 @@ export class GitHubProvider implements GitProviderPort {
 				},
 			];
 
-			for (const asset of payload.assets) {
-				const assetBlobSha = await this.createGitBlob(
-					slug,
-					bytesToBase64(asset.outputBytes),
-					asset.gitBlobSha1,
-					validatedToken.token,
-				);
-				treeEntries.push({
-					path: asset.targetRepoPath,
-					mode: '100644',
-					type: 'blob',
-					sha: assetBlobSha,
-				});
+			for (let index = 0; index < payload.assets.length; index += 1) {
+				const asset = payload.assets[index];
+				if (!asset) {
+					continue;
+				}
+				const currentAssetIndex = index + 1;
+				if (verifiedReusablePaths.has(asset.targetRepoPath)) {
+					emitProgress('transferring-assets', {
+						currentAssetPath: asset.targetRepoPath,
+						currentAssetAction: 'reuse',
+						currentAssetIndex,
+					});
+					treeEntries.push({
+						path: asset.targetRepoPath,
+						mode: '100644',
+						type: 'blob',
+						sha: asset.gitBlobSha1,
+					});
+					reusedAssets += 1;
+					processedAssets += 1;
+				} else {
+					emitProgress('transferring-assets', {
+						currentAssetPath: asset.targetRepoPath,
+						currentAssetAction: 'upload',
+						currentAssetIndex,
+					});
+					const assetBlobSha = await this.createGitBlob(
+						slug,
+						bytesToBase64(asset.outputBytes),
+						asset.gitBlobSha1,
+						validatedToken.token,
+					);
+					treeEntries.push({
+						path: asset.targetRepoPath,
+						mode: '100644',
+						type: 'blob',
+						sha: assetBlobSha,
+					});
+					uploadedAssets += 1;
+					processedAssets += 1;
+				}
 			}
 
+			emitProgress('creating-tree');
 			const createdTreeSha = await this.createGitTree(slug, baseTreeSha, treeEntries, validatedToken.token);
+			emitProgress('creating-commit');
 			const createdCommitSha = await this.createGitCommit(
 				slug,
 				formatCommitMessageWithIntent(payload.commitMessage, payload.intentId),
@@ -878,7 +1173,14 @@ export class GitHubProvider implements GitProviderPort {
 				validatedToken.token,
 			);
 
+			const assetTransfer = {
+				totalAssets,
+				uploadedAssets,
+				reusedAssets,
+			};
+
 			if (profile.publishMode === 'direct') {
+				emitProgress('updating-ref');
 				if (payload.baseCommitSha === null) {
 					const refOutcome = await this.createGitRefWithOutcome(
 						slug,
@@ -927,6 +1229,7 @@ export class GitHubProvider implements GitProviderPort {
 					publishedBlobSha: createdNoteBlobSha,
 					commitUrl: `https://github.com/${slug.owner}/${slug.repo}/commit/${createdCommitSha}`,
 					updatedAt: this.clock.nowIso(),
+					assetTransfer,
 				};
 			}
 
@@ -940,6 +1243,7 @@ export class GitHubProvider implements GitProviderPort {
 			}
 
 			if (isUpdatingOpenPr && existingOpenPrNumber !== null) {
+				emitProgress('updating-ref');
 				const patchOutcome = await this.patchGitRefWithOutcome(
 					slug,
 					prBranch,
@@ -960,7 +1264,20 @@ export class GitHubProvider implements GitProviderPort {
 					};
 				}
 
-				const verifiedHeadSha = await this.getBranchHeadSha(slug, prBranch, validatedToken.token);
+				emitProgress('verifying-pr-head');
+				let verifiedHeadSha: GitCommitSha1 | null;
+				try {
+					verifiedHeadSha = await this.getBranchHeadSha(slug, prBranch, validatedToken.token);
+				} catch (error: unknown) {
+					return {
+						status: 'reconciliation-required',
+						reason: toProviderError(error).message,
+						partialCommitSha: createdCommitSha,
+						prNumber: existingOpenPrNumber,
+						prBranch,
+						prHeadSha: createdCommitSha,
+					};
+				}
 				if (verifiedHeadSha === null || verifiedHeadSha !== createdCommitSha) {
 					return {
 						status: 'reconciliation-required',
@@ -981,9 +1298,11 @@ export class GitHubProvider implements GitProviderPort {
 					prHeadSha: verifiedHeadSha,
 					prUrl: `https://github.com/${slug.owner}/${slug.repo}/pull/${existingOpenPrNumber}`,
 					updatedAt: this.clock.nowIso(),
+					assetTransfer,
 				};
 			}
 
+			emitProgress('updating-ref');
 			const createRefOutcome = await this.createGitRefWithOutcome(
 				slug,
 				`refs/heads/${prBranch}`,
@@ -1005,6 +1324,7 @@ export class GitHubProvider implements GitProviderPort {
 			}
 
 			try {
+				emitProgress('creating-pr');
 				const createdPr = await this.createPullRequest(
 					slug,
 					{
@@ -1027,6 +1347,7 @@ export class GitHubProvider implements GitProviderPort {
 					prHeadSha: createdCommitSha,
 					prUrl: createdPr.prUrl,
 					updatedAt: this.clock.nowIso(),
+					assetTransfer,
 				};
 			} catch (error: unknown) {
 				const providerError = toProviderError(error);
@@ -1746,6 +2067,7 @@ export class GitHubProvider implements GitProviderPort {
 		path: string,
 		token: string,
 		bodyObj?: unknown,
+		timeoutMs?: number,
 	): Promise<{ readonly status: number; readonly headers: Readonly<Record<string, string>>; readonly body: unknown }> {
 		const url = `${GITHUB_API_BASE}${path}`;
 		if (!isSafeHttpsUrl(url, GITHUB_API_HOST)) {
@@ -1764,6 +2086,11 @@ export class GitHubProvider implements GitProviderPort {
 			bodyText = JSON.stringify(bodyObj);
 		}
 
+		const resolvedTimeoutMs = timeoutMs !== undefined
+			? timeoutMs
+			: method === 'GET'
+				? 15_000
+				: 30_000;
 		const maxAttempts = method === 'GET' ? 1 + MAX_GET_RETRIES : 1;
 		let lastResponse: { readonly status: number; readonly headers: Readonly<Record<string, string>>; readonly body: unknown } | null = null;
 
@@ -1774,6 +2101,7 @@ export class GitHubProvider implements GitProviderPort {
 				headers,
 				...(bodyText !== undefined ? { body: bodyText } : {}),
 				throwOnHttpError: false,
+				timeoutMs: resolvedTimeoutMs,
 			});
 
 			const scopesHeader = getHeaderCaseInsensitive(response.headers, 'x-oauth-scopes');
@@ -2030,12 +2358,26 @@ export class GitHubProvider implements GitProviderPort {
 			if (item.type !== 'tree') {
 				nonDirectoryPrefixPaths.add(item.path);
 			}
-			const isRegularBlobMode = item.mode === undefined || item.mode === '100644' || item.mode === '100755';
+			const isRegularBlobMode = item.mode === '100644' || item.mode === '100755';
 			if (item.type !== 'blob' || !isRegularBlobMode || !isGitBlobSha1(item.sha)) {
 				nonRegularPaths.add(item.path);
+				delete blobs[item.path];
 				continue;
 			}
-			blobs[item.path] = asGitBlobSha1(item.sha);
+			if (nonRegularPaths.has(item.path)) {
+				delete blobs[item.path];
+				continue;
+			}
+			const validatedSha = asGitBlobSha1(item.sha);
+			const existingSha = Object.prototype.hasOwnProperty.call(blobs, item.path)
+				? blobs[item.path]
+				: undefined;
+			if (existingSha !== undefined && existingSha !== validatedSha) {
+				nonRegularPaths.add(item.path);
+				delete blobs[item.path];
+				continue;
+			}
+			blobs[item.path] = validatedSha;
 		}
 
 		if (res.body.truncated !== true) {
@@ -2360,6 +2702,7 @@ export class GitHubProvider implements GitProviderPort {
 				content: base64Content,
 				encoding: 'base64',
 			},
+			computeBlobUploadTimeoutMs(base64Content.length),
 		);
 		if (res.status >= 400) {
 			const message = extractApiMessage(res.body, `Failed to create Git blob (HTTP ${res.status}).`);

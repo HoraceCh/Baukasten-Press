@@ -9,7 +9,7 @@ import type {
 	WorkflowViewState,
 } from '../application/publish-workflow';
 import { DEPLOYMENT_TRUTH_NOTICE } from '../application/publish-workflow';
-import type { GitPublishAssetEntry } from '../contracts/git-provider';
+import type { GitPublishAssetEntry, PublishProgressEvent } from '../contracts/git-provider';
 import { isSafeHttpsUrl, isValidGitHubRepoSlug, sanitizeErrorSummary } from '../contracts/v422-security';
 import type { DiffLine, PosixRelativePath } from '../domain/v422-types';
 import {
@@ -438,13 +438,23 @@ export class PublishingWorkspaceView extends ItemView {
 			case 'publishing':
 			case 'reconciling': {
 				const box = container.createDiv({ cls: 'bp-state-message' });
-				box.createEl('p', {
-					text: state.kind === 'preparing'
-						? 'Capturing snapshot, checking media, and reading remote repository status...'
-						: state.kind === 'publishing'
-							? 'Writing blobs, tree, and commit to GitHub...'
-							: 'Checking GitHub commit history to reconcile pending publish state...',
-				});
+				if (state.kind === 'publishing' && state.progress) {
+					box.createEl('p', { text: formatPublishProgressMessage(state.progress) });
+					if (state.progress.phase === 'transferring-assets' && state.progress.currentAssetPath) {
+						box.createEl('p', {
+							text: state.progress.currentAssetPath,
+							cls: 'bp-mono bp-muted',
+						});
+					}
+				} else {
+					box.createEl('p', {
+						text: state.kind === 'preparing'
+							? 'Capturing snapshot, checking media, and reading remote repository status...'
+							: state.kind === 'publishing'
+								? 'Writing blobs, tree, and commit to GitHub...'
+								: 'Checking GitHub commit history to reconcile pending publish state...',
+					});
+				}
 				return;
 			}
 			case 'preflight-blocked': {
@@ -472,6 +482,7 @@ export class PublishingWorkspaceView extends ItemView {
 						state.processedContent.derivedMarkdown,
 						state.processedContent.targetNotePath,
 						state.processedAssets,
+						[],
 						[],
 						false,
 					);
@@ -611,6 +622,7 @@ export class PublishingWorkspaceView extends ItemView {
 			review.processedContent.derivedMarkdown,
 			review.processedContent.targetNotePath,
 			review.processedAssets,
+			review.reusableAssetPaths,
 			review.remoteDiffLines,
 			review.hasConflict || showOpenPrDiff || review.remoteDiffLines.length > 0,
 		);
@@ -669,6 +681,7 @@ export class PublishingWorkspaceView extends ItemView {
 		derivedMarkdown: string,
 		targetNotePath: PosixRelativePath,
 		processedAssets: readonly GitPublishAssetEntry[],
+		reusableAssetPaths: readonly PosixRelativePath[],
 		diffLines: readonly DiffLine[],
 		showDiffPane: boolean,
 	): void {
@@ -702,11 +715,13 @@ export class PublishingWorkspaceView extends ItemView {
 			const tableWrap = assetPanel.createDiv({ cls: 'bp-table-wrap' });
 			const table = tableWrap.createEl('table', { cls: 'bp-table' });
 			const thead = table.createEl('thead');
+			const reusableSet = new Set<string>(reusableAssetPaths);
 			const headRow = thead.createEl('tr');
-			headRow.createEl('th', { text: 'Source asset' });
-			headRow.createEl('th', { text: 'Target path' });
-			headRow.createEl('th', { text: 'Transform' });
-			headRow.createEl('th', { text: 'Blob hash' });
+			headRow.createEl('th', { text: 'Source asset', attr: { scope: 'col' } });
+			headRow.createEl('th', { text: 'Target path', attr: { scope: 'col' } });
+			headRow.createEl('th', { text: 'Transform', attr: { scope: 'col' } });
+			headRow.createEl('th', { text: 'Delivery', attr: { scope: 'col' } });
+			headRow.createEl('th', { text: 'Blob hash', attr: { scope: 'col' } });
 
 			const tbody = table.createEl('tbody');
 			for (const asset of processedAssets) {
@@ -719,6 +734,12 @@ export class PublishingWorkspaceView extends ItemView {
 						: asset.iccRetained
 							? 'Oriented re-encode'
 							: 'Oriented standard RGB re-encode',
+				});
+				const isReusable = reusableSet.has(asset.targetRepoPath);
+				const deliveryCell = row.createEl('td');
+				deliveryCell.createSpan({
+					text: isReusable ? 'Reuse existing blob' : 'Upload new blob',
+					cls: isReusable ? 'bp-badge bp-badge--reuse' : 'bp-badge',
 				});
 				row.createEl('td', { text: asset.gitBlobSha1.slice(0, 10), cls: 'bp-mono' });
 			}
@@ -749,7 +770,15 @@ export class PublishingWorkspaceView extends ItemView {
 
 		if (result.outcome === 'unchanged-noop') {
 			body.createEl('p', { text: result.summary });
-			body.createDiv({ text: `Remote path: ${result.remotePath}`, cls: 'bp-mono' });
+			const kv = body.createEl('dl', { cls: 'bp-kv-list' });
+			appendKv(kv, 'Remote path', result.remotePath);
+			if (result.assetTransfer && result.assetTransfer.totalAssets > 0) {
+				appendKv(
+					kv,
+					'Asset transfer',
+					`Uploaded ${result.assetTransfer.uploadedAssets}, reused ${result.assetTransfer.reusedAssets} of ${result.assetTransfer.totalAssets}`,
+				);
+			}
 			return;
 		}
 
@@ -758,6 +787,13 @@ export class PublishingWorkspaceView extends ItemView {
 			appendKv(kv, 'Remote path', result.remotePath);
 			appendKv(kv, 'Commit hash', result.commitSha);
 			appendKv(kv, 'Blob hash', result.publishedBlobSha);
+			if (result.assetTransfer && result.assetTransfer.totalAssets > 0) {
+				appendKv(
+					kv,
+					'Asset transfer',
+					`Uploaded ${result.assetTransfer.uploadedAssets}, reused ${result.assetTransfer.reusedAssets} of ${result.assetTransfer.totalAssets}`,
+				);
+			}
 			if (result.commitUrl && isSafeHttpsUrl(result.commitUrl, 'github.com')) {
 				const link = body.createEl('a', { text: 'View commit on GitHub', cls: 'bp-link' });
 				link.href = result.commitUrl;
@@ -770,6 +806,13 @@ export class PublishingWorkspaceView extends ItemView {
 			appendKv(kv, 'Pull request', `#${result.prNumber}`);
 			appendKv(kv, 'Branch', result.prBranch);
 			appendKv(kv, 'Commit hash', result.commitSha);
+			if (result.assetTransfer && result.assetTransfer.totalAssets > 0) {
+				appendKv(
+					kv,
+					'Asset transfer',
+					`Uploaded ${result.assetTransfer.uploadedAssets}, reused ${result.assetTransfer.reusedAssets} of ${result.assetTransfer.totalAssets}`,
+				);
+			}
 			if (result.prUrl && isSafeHttpsUrl(result.prUrl, 'github.com')) {
 				const link = body.createEl('a', { text: 'View pull request on GitHub', cls: 'bp-link' });
 				link.href = result.prUrl;
@@ -989,7 +1032,9 @@ function resolveStatusDisplay(state: WorkflowViewState): {
 			return {
 				label: 'Publishing to GitHub',
 				dataState: 'producing',
-				detail: 'Sending blobs, tree, and commit.',
+				detail: state.progress
+					? formatPublishProgressMessage(state.progress)
+					: 'Sending blobs, tree, and commit.',
 			};
 		case 'stale':
 			return {
@@ -1053,6 +1098,40 @@ function resolveActiveTrailStep(state: WorkflowViewState): number {
 			return 3;
 		case 'completed':
 			return 4;
+	}
+}
+
+function formatPublishProgressMessage(progress: PublishProgressEvent): string {
+	const total = progress.totalAssets;
+	const reused = progress.reusedAssets;
+	switch (progress.phase) {
+		case 'validating':
+			return 'Validating publish payload and confirmation...';
+		case 'verifying-base-tree':
+			return 'Verifying reusable remote asset blobs in base commit tree...';
+		case 'uploading-note':
+			return 'Uploading derived Markdown note to GitHub...';
+		case 'transferring-assets': {
+			const index = progress.currentAssetIndex ?? Math.min(progress.processedAssets + 1, total);
+			if (progress.currentAssetAction === 'reuse') {
+				return reused > 0
+					? `Reusing unchanged image ${index} of ${total} (${reused} reused)...`
+					: `Reusing unchanged image ${index} of ${total}...`;
+			}
+			return reused > 0
+				? `Uploading image ${index} of ${total} (${reused} unchanged reused)...`
+				: `Uploading image ${index} of ${total}...`;
+		}
+		case 'creating-tree':
+			return 'Creating Git tree on GitHub...';
+		case 'creating-commit':
+			return 'Creating Git commit on GitHub...';
+		case 'updating-ref':
+			return 'Updating target branch reference on GitHub...';
+		case 'verifying-pr-head':
+			return 'Verifying pull request branch head on GitHub...';
+		case 'creating-pr':
+			return 'Opening pull request on GitHub...';
 	}
 }
 

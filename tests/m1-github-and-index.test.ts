@@ -3,10 +3,22 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 
 import {
+	DEFAULT_GITHUB_USER_AGENT,
 	GitHubProvider,
 	GitHubProviderError,
+	computeBlobUploadTimeoutMs,
 	evaluateRemoteTreeMatch,
+	formatGitHubUserAgent,
+	sanitizeUserAgent,
 } from '../src/adapters/github/github-provider';
+import {
+	GET_TIMEOUT_MS,
+	MAX_TIMEOUT_MS,
+	MIN_TIMEOUT_MS,
+	WRITE_TIMEOUT_MS,
+	executeGitHubHttpRequest,
+	resolveHttpRequestTimeoutMs,
+} from '../src/contracts/github-http-transport-core';
 import {
 	IndexCorruptedError,
 	PublicationIndexService,
@@ -21,7 +33,12 @@ import type {
 	SecretCredentialPort,
 	SiteProfileStorePort,
 } from '../src/application/ports';
-import type { GitHubPublishPayload, GitPublishAssetEntry } from '../src/contracts/git-provider';
+import {
+	deriveReusableRemoteAssetBlobs,
+	type GitHubPublishPayload,
+	type GitPublishAssetEntry,
+	type PublishProgressEvent,
+} from '../src/contracts/git-provider';
 import {
 	createEmptyPublicationIndexFile,
 	indexRecordKey,
@@ -48,6 +65,7 @@ import {
 	asIsoUtcTimestamp,
 	asPosixRelativePath,
 	bytesToBase64,
+	sha256Bytes,
 	type ContentSha256,
 	type GitBlobSha1,
 	type PosixRelativePath,
@@ -390,8 +408,8 @@ test('P1-02 & P1-03 checkRemoteSyncStatus handles NO_OP, C-07 asset collisions, 
 		if (req.url.includes('/git/trees/tree-1')) {
 			return makeResponse(200, {
 				tree: [
-					{ path: remotePath, type: 'blob', sha: noteSha },
-					{ path: assetPath, type: 'blob', sha: assetSha },
+					{ path: remotePath, type: 'blob', mode: '100644', sha: noteSha },
+					{ path: assetPath, type: 'blob', mode: '100644', sha: assetSha },
 				],
 			});
 		}
@@ -515,7 +533,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(200, { sha: COMMIT_PR_HEAD, tree: { sha: 'tree-pr-cur' } });
 		}
 		if (req.method === 'GET' && req.url.endsWith('/git/trees/tree-pr-cur?recursive=1')) {
-			return makeResponse(200, { tree: [{ path: remotePath, type: 'blob', sha: BLOB_OLD }] });
+			return makeResponse(200, { tree: [{ path: remotePath, type: 'blob', mode: '100644', sha: BLOB_OLD }] });
 		}
 		if (req.method === 'GET' && req.url.endsWith(`/compare/${COMMIT_PR_HEAD}...${COMMIT_TARGET_ADV}`)) {
 			return makeResponse(200, { status: 'ahead', ahead_by: 2, commits: [] });
@@ -606,7 +624,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 		if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_TARGET_ADV } });
 		if (req.url.endsWith(`/git/commits/${COMMIT_TARGET_ADV}`)) return makeResponse(200, { sha: COMMIT_TARGET_ADV, tree: { sha: 'tree-main-2' } });
 		if (req.url.endsWith('/git/trees/tree-main-2?recursive=1')) {
-			return makeResponse(200, { tree: [{ path: remotePath, type: 'blob', sha: targetBlobAtMain }] });
+			return makeResponse(200, { tree: [{ path: remotePath, type: 'blob', mode: '100644', sha: targetBlobAtMain }] });
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_TARGET_ADV}`)) {
 			return makeResponse(200, { type: 'file', path: remotePath, sha: targetBlobAtMain, content: bytesToBase64(new TextEncoder().encode('# Merged')) });
@@ -1974,4 +1992,1019 @@ test('Section 9: symlink/submodule contents & tree ancestor guards, 404 disambig
 		registry,
 	).reconcilePending(profile, VALID_PAT, crlfTrailerRecord);
 	assert.equal(crlfTrailerOutcome.status, 'not-found-cleared');
+});
+
+test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusableRemoteAssetBlobs, and PR/direct reuse flows', async () => {
+	const directProfile = makeProfile({ publishMode: 'direct' });
+	const prProfile = makeProfile({ publishMode: 'pr' });
+	const registry = new ConfirmationSessionRegistry(() => T0);
+	const remotePath = asPosixRelativePath('src/content/blog/media.md');
+	const markdownContent = '# Updated note\n';
+	const markdownBlobSha1 = computeGitBlobSha1Sync(new TextEncoder().encode(markdownContent));
+	const markdownSha256 = await sha256Bytes(new TextEncoder().encode(markdownContent));
+	const baseTreeSha = asGitCommitSha1('f'.repeat(40));
+
+	const reusedBytes = new Uint8Array([10, 20, 30, 40]);
+	const reusedSha256 = await sha256Bytes(reusedBytes);
+	const reusedBlobSha1 = computeGitBlobSha1Sync(reusedBytes);
+	const reusedAsset: GitPublishAssetEntry = {
+		sourceVaultPath: asPosixRelativePath('Assets/reused.png'),
+		targetRepoPath: asPosixRelativePath('src/assets/blog/media/reused-11111111.png'),
+		outputBytes: reusedBytes,
+		outputSha256: reusedSha256,
+		gitBlobSha1: reusedBlobSha1,
+		transformKind: 'lossless-strip',
+		iccRetained: true,
+	};
+
+	const newBytes = new Uint8Array([50, 60, 70, 80]);
+	const newSha256 = await sha256Bytes(newBytes);
+	const newBlobSha1 = computeGitBlobSha1Sync(newBytes);
+	const newAsset: GitPublishAssetEntry = {
+		sourceVaultPath: asPosixRelativePath('Assets/new.png'),
+		targetRepoPath: asPosixRelativePath('src/assets/blog/media/new-22222222.png'),
+		outputBytes: newBytes,
+		outputSha256: newSha256,
+		gitBlobSha1: newBlobSha1,
+		transformKind: 'lossless-strip',
+		iccRetained: true,
+	};
+
+	// evaluateRemoteTreeMatch populates matchedAssetPaths only for ready-direct / ready-pr.
+	const inheritedProto = { [reusedAsset.targetRepoPath]: reusedBlobSha1 };
+	const pollutedTreeMap = Object.create(inheritedProto) as Record<string, GitBlobSha1>;
+	pollutedTreeMap[newAsset.targetRepoPath] = newBlobSha1;
+	const readyDirectSync = {
+		kind: 'ready-direct' as const,
+		baseCommitSha: COMMIT_BASE,
+		baseTreeSha,
+		remoteBlobSha: BLOB_OLD,
+		remoteContent: '# Old note\n',
+		remoteTreeBlobs: pollutedTreeMap,
+	};
+	const matchResult = evaluateRemoteTreeMatch(readyDirectSync, markdownBlobSha1, [reusedAsset, newAsset]);
+	assert.deepEqual(matchResult.matchedAssetPaths, [newAsset.targetRepoPath]);
+	assert.deepEqual(matchResult.missingOrChangedAssetPaths, [reusedAsset.targetRepoPath]);
+
+	// deriveReusableRemoteAssetBlobs returns null-prototype object and ignores inherited props and non-ready states.
+	const derivedPolluted = deriveReusableRemoteAssetBlobs(readyDirectSync, [reusedAsset, newAsset]);
+	assert.equal(Object.getPrototypeOf(derivedPolluted), null);
+	assert.deepEqual(Object.keys(derivedPolluted), [newAsset.targetRepoPath]);
+	assert.equal(derivedPolluted[newAsset.targetRepoPath], newBlobSha1);
+	assert.equal(Object.keys(deriveReusableRemoteAssetBlobs({ kind: 'empty-repository', targetBranch: 'main' }, [reusedAsset])).length, 0);
+	assert.equal(
+		Object.keys(deriveReusableRemoteAssetBlobs({
+			kind: 'conflict',
+			baseCommitSha: COMMIT_BASE,
+			remoteBlobSha: BLOB_OLD,
+			remoteContent: '# Old\n',
+			expectedBaselineBlobSha: BLOB_DRIFT,
+		}, [reusedAsset])).length,
+		0,
+	);
+	assert.equal(
+		evaluateRemoteTreeMatch({
+			kind: 'conflict',
+			baseCommitSha: COMMIT_BASE,
+			remoteBlobSha: BLOB_OLD,
+			remoteContent: '# Old\n',
+			expectedBaselineBlobSha: BLOB_DRIFT,
+		}, markdownBlobSha1, [reusedAsset]).matchedAssetPaths.length,
+		0,
+	);
+
+	// Unsafe key in asset path is skipped by deriveReusableRemoteAssetBlobs.
+	const protoAsset: GitPublishAssetEntry = {
+		...reusedAsset,
+		targetRepoPath: '__proto__' as PosixRelativePath,
+	};
+	const protoTree = Object.create(null) as Record<string, GitBlobSha1>;
+	protoTree['__proto__'] = reusedBlobSha1;
+	assert.equal(
+		Object.keys(deriveReusableRemoteAssetBlobs({
+			...readyDirectSync,
+			remoteTreeBlobs: protoTree,
+		}, [protoAsset])).length,
+		0,
+	);
+
+	// Direct publish with mixed reused + new asset skips POST /git/blobs for reused asset and emits monotonic progress.
+	const blobUploads: string[] = [];
+	let capturedTreeEntries: Array<{ path: string; sha: string }> = [];
+	const directTransport = new FakeHttpTransport((req) => {
+		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: baseTreeSha } });
+		}
+		if (req.method === 'GET' && req.url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+			return makeResponse(200, {
+				truncated: false,
+				tree: [
+					{ path: remotePath, type: 'blob', mode: '100644', sha: BLOB_OLD },
+					{ path: reusedAsset.targetRepoPath, type: 'blob', mode: '100644', sha: reusedBlobSha1 },
+				],
+			});
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/blobs')) {
+			const parsed = JSON.parse(String(req.body)) as { content: string };
+			blobUploads.push(parsed.content);
+			if (parsed.content === bytesToBase64(newBytes)) {
+				return makeResponse(201, { sha: newBlobSha1 });
+			}
+			if (parsed.content === bytesToBase64(new TextEncoder().encode(markdownContent))) {
+				return makeResponse(201, { sha: markdownBlobSha1 });
+			}
+			throw new Error('Must not upload reused asset blob!');
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
+			const parsed = JSON.parse(String(req.body)) as { tree: Array<{ path: string; sha: string }> };
+			capturedTreeEntries = parsed.tree;
+			return makeResponse(201, { sha: 'tree-mixed-next' });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
+			return makeResponse(201, { sha: COMMIT_NEXT });
+		}
+		if (req.method === 'PATCH' && req.url.endsWith('/git/refs/heads/main')) {
+			return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+		}
+		throw new Error(`Unexpected direct request: ${req.method} ${req.url}`);
+	});
+
+	const progressEvents: PublishProgressEvent[] = [];
+	const reusableMap = Object.create(null) as Record<string, GitBlobSha1>;
+	reusableMap[reusedAsset.targetRepoPath] = reusedBlobSha1;
+	const directResult = await new GitHubProvider(directTransport, makeFixedClock(), registry).publish(
+		makePayload(directProfile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [reusedAsset, newAsset],
+			reusableRemoteAssetBlobs: reusableMap,
+			baseTreeSha,
+			intentId: 'intent-dedup-direct',
+		}),
+		VALID_PAT,
+		{
+			onProgress: (event) => {
+				progressEvents.push(event);
+			},
+		},
+	);
+	assert.equal(directResult.status, 'succeeded-direct');
+	if (directResult.status === 'succeeded-direct') {
+		assert.deepEqual(directResult.assetTransfer, {
+			totalAssets: 2,
+			uploadedAssets: 1,
+			reusedAssets: 1,
+		});
+	}
+	assert.equal(blobUploads.length, 2);
+	assert.equal(capturedTreeEntries.length, 3);
+	assert.equal(capturedTreeEntries.find((entry) => entry.path === reusedAsset.targetRepoPath)?.sha, reusedBlobSha1);
+	assert.equal(capturedTreeEntries.find((entry) => entry.path === newAsset.targetRepoPath)?.sha, newBlobSha1);
+	assert.deepEqual(
+		progressEvents.map((event) => event.phase),
+		['validating', 'verifying-base-tree', 'uploading-note', 'transferring-assets', 'transferring-assets', 'creating-tree', 'creating-commit', 'updating-ref'],
+	);
+	assert.equal(progressEvents.every((event) => !('sourceVaultPath' in event)), true);
+	assert.equal(progressEvents.every((event) => !JSON.stringify(event).includes(VALID_PAT)), true);
+	assert.equal(progressEvents[3]?.currentAssetAction, 'reuse');
+	assert.equal(progressEvents[3]?.currentAssetIndex, 1);
+	assert.equal(progressEvents[3]?.currentAssetPath, reusedAsset.targetRepoPath);
+	assert.equal(progressEvents[4]?.currentAssetAction, 'upload');
+	assert.equal(progressEvents[4]?.currentAssetIndex, 2);
+	assert.equal(progressEvents[4]?.currentAssetPath, newAsset.targetRepoPath);
+	for (let i = 1; i < progressEvents.length; i += 1) {
+		const prev = progressEvents[i - 1]!;
+		const curr = progressEvents[i]!;
+		assert.ok(curr.processedAssets >= prev.processedAssets);
+		assert.ok(curr.uploadedAssets >= prev.uploadedAssets);
+		assert.ok(curr.reusedAssets >= prev.reusedAssets);
+		assert.equal(curr.uploadedAssets + curr.reusedAssets, curr.processedAssets);
+	}
+
+	// Throwing onProgress observer must not abort publish.
+	blobUploads.length = 0;
+	const isolatedResult = await new GitHubProvider(directTransport, makeFixedClock(), registry).publish(
+		makePayload(directProfile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [reusedAsset, newAsset],
+			reusableRemoteAssetBlobs: reusableMap,
+			baseTreeSha,
+			intentId: 'intent-observer-throw',
+		}),
+		VALID_PAT,
+		{
+			onProgress: () => {
+				throw new Error('Observer crashed');
+			},
+		},
+	);
+	assert.equal(isolatedResult.status, 'succeeded-direct');
+
+	// All-reused assets + changed note markdown uploads only the note blob (0 asset blob uploads).
+	const allReusedUploads: string[] = [];
+	const allReusedTransport = new FakeHttpTransport((req) => {
+		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: baseTreeSha } });
+		}
+		if (req.method === 'GET' && req.url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+			return makeResponse(200, {
+				truncated: false,
+				tree: [{ path: reusedAsset.targetRepoPath, type: 'blob', mode: '100644', sha: reusedBlobSha1 }],
+			});
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/blobs')) {
+			allReusedUploads.push(String(req.body));
+			return makeResponse(201, { sha: markdownBlobSha1 });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
+			return makeResponse(201, { sha: 'tree-all-reused' });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
+			return makeResponse(201, { sha: COMMIT_NEXT });
+		}
+		if (req.method === 'PATCH' && req.url.endsWith('/git/refs/heads/main')) {
+			return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+		}
+		throw new Error(`Unexpected all-reused request: ${req.method} ${req.url}`);
+	});
+	const allReusedRes = await new GitHubProvider(allReusedTransport, makeFixedClock(), registry).publish(
+		makePayload(directProfile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [reusedAsset],
+			reusableRemoteAssetBlobs: reusableMap,
+			baseTreeSha,
+		}),
+		VALID_PAT,
+	);
+	assert.equal(allReusedRes.status, 'succeeded-direct');
+	assert.equal(allReusedUploads.length, 1);
+	if (allReusedRes.status === 'succeeded-direct') {
+		assert.deepEqual(allReusedRes.assetTransfer, {
+			totalAssets: 1,
+			uploadedAssets: 0,
+			reusedAssets: 1,
+		});
+	}
+
+	// PR create & PR update reuse flow emit creating-pr / verifying-pr-head and return assetTransfer.
+	let prHeadSha = COMMIT_BASE;
+	const prEvents: PublishProgressEvent[] = [];
+	const prTransport = new FakeHttpTransport((req) => {
+		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: baseTreeSha } });
+		}
+		if (req.method === 'GET' && req.url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+			return makeResponse(200, {
+				truncated: false,
+				tree: [{ path: reusedAsset.targetRepoPath, type: 'blob', mode: '100644', sha: reusedBlobSha1 }],
+			});
+		}
+		if (req.method === 'GET' && req.url.endsWith('/git/ref/heads/baukasten/media')) {
+			return prHeadSha === COMMIT_BASE
+				? makeResponse(404, { message: 'Not Found' })
+				: makeResponse(200, { object: { sha: prHeadSha } });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/blobs')) {
+			return makeResponse(201, { sha: markdownBlobSha1 });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
+			return makeResponse(201, { sha: 'tree-pr-reused' });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
+			return makeResponse(201, { sha: COMMIT_NEXT });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/refs')) {
+			prHeadSha = COMMIT_NEXT;
+			return makeResponse(201, { ref: 'refs/heads/baukasten/media' });
+		}
+		if (req.method === 'PATCH' && req.url.endsWith('/git/refs/heads/baukasten/media')) {
+			prHeadSha = COMMIT_NEXT;
+			return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/pulls')) {
+			return makeResponse(201, { number: 55, html_url: 'https://github.com/horace/astro-blog/pull/55' });
+		}
+		throw new Error(`Unexpected PR request: ${req.method} ${req.url}`);
+	});
+	const prCreateRes = await new GitHubProvider(prTransport, makeFixedClock(), registry).publish(
+		makePayload(prProfile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [reusedAsset],
+			reusableRemoteAssetBlobs: reusableMap,
+			baseTreeSha,
+		}),
+		VALID_PAT,
+		{ onProgress: (event) => { prEvents.push(event); } },
+	);
+	assert.equal(prCreateRes.status, 'succeeded-pr');
+	assert.equal(prEvents[prEvents.length - 1]?.phase, 'creating-pr');
+	if (prCreateRes.status === 'succeeded-pr') {
+		assert.deepEqual(prCreateRes.assetTransfer, { totalAssets: 1, uploadedAssets: 0, reusedAssets: 1 });
+	}
+
+	const prUpdateEvents: PublishProgressEvent[] = [];
+	const prUpdateRes = await new GitHubProvider(prTransport, makeFixedClock(), registry).publish(
+		makePayload(prProfile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [reusedAsset],
+			reusableRemoteAssetBlobs: reusableMap,
+			baseTreeSha,
+			existingPrBranch: 'baukasten/media',
+			existingPrNumber: 55,
+		}),
+		VALID_PAT,
+		{ onProgress: (event) => { prUpdateEvents.push(event); } },
+	);
+	assert.equal(prUpdateRes.status, 'succeeded-pr');
+	assert.equal(prUpdateEvents[prUpdateEvents.length - 1]?.phase, 'verifying-pr-head');
+	if (prUpdateRes.status === 'succeeded-pr') {
+		assert.deepEqual(prUpdateRes.assetTransfer, { totalAssets: 1, uploadedAssets: 0, reusedAssets: 1 });
+	}
+
+	// MEDIUM-1: post-PATCH getBranchHeadSha throw (timeout or 5xx) on PR update returns reconciliation-required.
+	for (const failureMode of ['timeout', 'http-503'] as const) {
+		const postPatchFailTransport = new FakeHttpTransport((req) => {
+			if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+				return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: baseTreeSha } });
+			}
+			if (req.method === 'GET' && req.url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+				return makeResponse(200, {
+					truncated: false,
+					tree: [{ path: reusedAsset.targetRepoPath, type: 'blob', mode: '100644', sha: reusedBlobSha1 }],
+				});
+			}
+			if (req.method === 'POST' && req.url.endsWith('/git/blobs')) {
+				return makeResponse(201, { sha: markdownBlobSha1 });
+			}
+			if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
+				return makeResponse(201, { sha: 'tree-pr-post-patch' });
+			}
+			if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
+				return makeResponse(201, { sha: COMMIT_NEXT });
+			}
+			if (req.method === 'PATCH' && req.url.endsWith('/git/refs/heads/baukasten/media')) {
+				return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+			}
+			if (req.method === 'GET' && req.url.endsWith('/git/ref/heads/baukasten/media')) {
+				if (failureMode === 'timeout') {
+					throw new Error('GitHub API request timed out after 15000 ms.');
+				}
+				return makeResponse(503, { message: 'Service unavailable' });
+			}
+			throw new Error(`Unexpected post-PATCH failure request (${failureMode}): ${req.method} ${req.url}`);
+		});
+		const postPatchRes = await new GitHubProvider(postPatchFailTransport, makeFixedClock(), registry).publish(
+			makePayload(prProfile, registry, {
+				remotePath,
+				markdownContent,
+				markdownSha256,
+				markdownBlobSha1,
+				assets: [reusedAsset],
+				reusableRemoteAssetBlobs: reusableMap,
+				baseTreeSha,
+				existingPrBranch: 'baukasten/media',
+				existingPrNumber: 55,
+			}),
+			VALID_PAT,
+		);
+		assert.equal(postPatchRes.status, 'reconciliation-required', failureMode);
+		if (postPatchRes.status === 'reconciliation-required') {
+			assert.equal(postPatchRes.partialCommitSha, COMMIT_NEXT, failureMode);
+			assert.equal(postPatchRes.prNumber, 55, failureMode);
+			assert.equal(postPatchRes.prBranch, 'baukasten/media', failureMode);
+			assert.equal(postPatchRes.prHeadSha, COMMIT_NEXT, failureMode);
+		}
+		assert.equal(
+			postPatchFailTransport.calls.filter((call) => call.method === 'PATCH').length,
+			1,
+			failureMode,
+		);
+	}
+
+	// Truncated tree exact-path /contents verification succeeds during publish when regular file SHA matches.
+	const truncatedVerifyUrls: string[] = [];
+	const truncatedPublishTransport = new FakeHttpTransport((req) => {
+		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: baseTreeSha } });
+		}
+		if (req.method === 'GET' && req.url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+			return makeResponse(200, { truncated: true, tree: [] });
+		}
+		if (req.method === 'GET' && req.url.includes(`/contents/${reusedAsset.targetRepoPath}?ref=${COMMIT_BASE}`)) {
+			truncatedVerifyUrls.push(req.url);
+			return makeResponse(200, { type: 'file', path: reusedAsset.targetRepoPath, sha: reusedBlobSha1 });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/blobs')) {
+			return makeResponse(201, { sha: markdownBlobSha1 });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
+			return makeResponse(201, { sha: 'tree-trunc-ok' });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
+			return makeResponse(201, { sha: COMMIT_NEXT });
+		}
+		if (req.method === 'PATCH' && req.url.endsWith('/git/refs/heads/main')) {
+			return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+		}
+		throw new Error(`Unexpected truncated publish request: ${req.method} ${req.url}`);
+	});
+	const truncPublishRes = await new GitHubProvider(truncatedPublishTransport, makeFixedClock(), registry).publish(
+		makePayload(directProfile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [reusedAsset],
+			reusableRemoteAssetBlobs: reusableMap,
+			baseTreeSha,
+		}),
+		VALID_PAT,
+	);
+	assert.equal(truncPublishRes.status, 'succeeded-direct');
+	assert.equal(truncatedVerifyUrls.length, 1);
+});
+
+test('BAP-106 security negative matrix: tree mode/duplicate poisoning, pre-consume reuse validation, pin bypass, live mismatch, and local digest tampering', async () => {
+	const profile = makeProfile({ publishMode: 'direct' });
+	const registry = new ConfirmationSessionRegistry(() => T0);
+	const remotePath = asPosixRelativePath('src/content/blog/sec.md');
+	const markdownContent = '# Security\n';
+	const markdownBlobSha1 = computeGitBlobSha1Sync(new TextEncoder().encode(markdownContent));
+	const markdownSha256 = await sha256Bytes(new TextEncoder().encode(markdownContent));
+	const baseTreeSha = asGitCommitSha1('a'.repeat(40));
+	const altTreeSha = asGitCommitSha1('b'.repeat(40));
+	const assetBytes = new Uint8Array([1, 3, 5, 7]);
+	const assetSha256 = await sha256Bytes(assetBytes);
+	const assetBlobSha1 = computeGitBlobSha1Sync(assetBytes);
+	const asset: GitPublishAssetEntry = {
+		sourceVaultPath: asPosixRelativePath('Assets/sec.png'),
+		targetRepoPath: asPosixRelativePath('src/assets/blog/sec/sec-11111111.png'),
+		outputBytes: assetBytes,
+		outputSha256: assetSha256,
+		gitBlobSha1: assetBlobSha1,
+		transformKind: 'lossless-strip',
+		iccRetained: true,
+	};
+	const validReuse = Object.create(null) as Record<string, GitBlobSha1>;
+	validReuse[asset.targetRepoPath] = assetBlobSha1;
+	const existing = makeFakeRecord({ remotePath, lastMergedBlobSha: markdownBlobSha1, lastSubmittedBlobSha: markdownBlobSha1 });
+
+	// 1-7: getTreeBlobs rejects missing mode, 120000, 160000, 040000, and duplicate poisoning (regular+non-regular, non-regular+regular, conflicting SHAs).
+	const badTrees: Array<{ readonly label: string; readonly truncated: boolean; readonly tree: readonly unknown[] }> = [
+		{ label: 'missing-mode-non-truncated', truncated: false, tree: [{ path: asset.targetRepoPath, type: 'blob', sha: assetBlobSha1 }] },
+		{ label: 'missing-mode-truncated', truncated: true, tree: [{ path: asset.targetRepoPath, type: 'blob', sha: assetBlobSha1 }] },
+		{ label: 'symlink-mode-120000', truncated: false, tree: [{ path: asset.targetRepoPath, type: 'blob', mode: '120000', sha: assetBlobSha1 }] },
+		{ label: 'submodule-mode-160000', truncated: false, tree: [{ path: asset.targetRepoPath, type: 'commit', mode: '160000', sha: COMMIT_BASE }] },
+		{ label: 'tree-mode-040000', truncated: false, tree: [{ path: asset.targetRepoPath, type: 'tree', mode: '040000', sha: COMMIT_BASE }] },
+		{
+			label: 'dup-regular-then-symlink',
+			truncated: true,
+			tree: [
+				{ path: asset.targetRepoPath, type: 'blob', mode: '100644', sha: assetBlobSha1 },
+				{ path: asset.targetRepoPath, type: 'blob', mode: '120000', sha: BLOB_DRIFT },
+			],
+		},
+		{
+			label: 'dup-symlink-then-regular',
+			truncated: false,
+			tree: [
+				{ path: asset.targetRepoPath, type: 'blob', mode: '120000', sha: BLOB_DRIFT },
+				{ path: asset.targetRepoPath, type: 'blob', mode: '100644', sha: assetBlobSha1 },
+			],
+		},
+		{
+			label: 'dup-regular-then-missing-mode',
+			truncated: false,
+			tree: [
+				{ path: asset.targetRepoPath, type: 'blob', mode: '100644', sha: assetBlobSha1 },
+				{ path: asset.targetRepoPath, type: 'blob', sha: assetBlobSha1 },
+			],
+		},
+		{
+			label: 'dup-conflicting-sha',
+			truncated: false,
+			tree: [
+				{ path: asset.targetRepoPath, type: 'blob', mode: '100644', sha: assetBlobSha1 },
+				{ path: asset.targetRepoPath, type: 'blob', mode: '100644', sha: BLOB_DRIFT },
+			],
+		},
+	];
+	for (const tc of badTrees) {
+		const treeTransport = new FakeHttpTransport((req) => {
+			if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_BASE } });
+			if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: baseTreeSha } });
+			if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_BASE}`)) {
+				return makeResponse(200, { type: 'file', path: remotePath, sha: markdownBlobSha1, content: bytesToBase64(new TextEncoder().encode(markdownContent)) });
+			}
+			if (req.url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+				return makeResponse(200, { truncated: tc.truncated, tree: tc.tree });
+			}
+			throw new Error(`Unexpected request for ${tc.label}: ${req.url}`);
+		});
+		await assert.rejects(
+			() => new GitHubProvider(treeTransport, makeFixedClock(), registry)
+				.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, [asset.targetRepoPath]),
+			(err: unknown) => err instanceof GitHubProviderError && err.code === 'api-error',
+			tc.label,
+		);
+	}
+
+	// 8-16: Pre-consume validation rejects malformed reusableRemoteAssetBlobs, unsafe keys, base/overwrite conflicts, invalid baseTreeSha, duplicate assets with 0 HTTP calls and unconsumed sessions.
+	const zeroTransport = new FakeHttpTransport(() => {
+		throw new Error('Zero HTTP calls permitted on pre-consume validation failure');
+	});
+	const zeroProvider = new GitHubProvider(zeroTransport, makeFixedClock(), registry);
+
+	class CustomMap {}
+	const getterMap: Record<string, GitBlobSha1> = {};
+	Object.defineProperty(getterMap, asset.targetRepoPath, {
+		enumerable: true,
+		get: () => assetBlobSha1,
+	});
+	const symMap: Record<PropertyKey, unknown> = { [asset.targetRepoPath]: assetBlobSha1, [Symbol('bad')]: 'x' };
+	const protoOwnMap = JSON.parse(`{"__proto__":"${assetBlobSha1}"}`) as Record<string, GitBlobSha1>;
+	const ctorMap = Object.create(null) as Record<string, GitBlobSha1>;
+	ctorMap['constructor'] = assetBlobSha1;
+	const prototypeKeyMap = Object.create(null) as Record<string, GitBlobSha1>;
+	prototypeKeyMap['prototype'] = assetBlobSha1;
+
+	const preConsumeCases: Array<{ readonly label: string; readonly overrides: Partial<GitHubPublishPayload> }> = [
+		{ label: 'array', overrides: { reusableRemoteAssetBlobs: [] as unknown as Record<string, GitBlobSha1> } },
+		{ label: 'map-instance', overrides: { reusableRemoteAssetBlobs: new Map() as unknown as Record<string, GitBlobSha1> } },
+		{ label: 'class-instance', overrides: { reusableRemoteAssetBlobs: new CustomMap() as unknown as Record<string, GitBlobSha1> } },
+		{ label: 'null', overrides: { reusableRemoteAssetBlobs: null as unknown as Record<string, GitBlobSha1> } },
+		{ label: 'getter-accessor', overrides: { reusableRemoteAssetBlobs: getterMap } },
+		{ label: 'symbol-key', overrides: { reusableRemoteAssetBlobs: symMap as Record<string, GitBlobSha1> } },
+		{ label: 'proto-own-key', overrides: { reusableRemoteAssetBlobs: protoOwnMap } },
+		{ label: 'constructor-key', overrides: { reusableRemoteAssetBlobs: ctorMap } },
+		{ label: 'prototype-key', overrides: { reusableRemoteAssetBlobs: prototypeKeyMap } },
+		{ label: 'empty-repo-null-base', overrides: { baseCommitSha: null, reusableRemoteAssetBlobs: validReuse } },
+		{ label: 'force-overwrite-conflict', overrides: { forceOverwriteConflict: true, reusableRemoteAssetBlobs: validReuse } },
+		{ label: 'note-path-in-reuse', overrides: { reusableRemoteAssetBlobs: { [remotePath]: markdownBlobSha1 } } },
+		{ label: 'traversal-path', overrides: { reusableRemoteAssetBlobs: { '../escape.png': assetBlobSha1 } } },
+		{ label: 'protected-github-path', overrides: { reusableRemoteAssetBlobs: { '.github/workflows/ci.yml': assetBlobSha1 } } },
+		{ label: 'encoded-traversal-path', overrides: { reusableRemoteAssetBlobs: { 'src/assets/%2e%2e/x.png': assetBlobSha1 } } },
+		{ label: 'path-not-in-assets', overrides: { reusableRemoteAssetBlobs: { 'src/assets/blog/sec/other.png': assetBlobSha1 } } },
+		{ label: 'invalid-sha-format', overrides: { reusableRemoteAssetBlobs: { [asset.targetRepoPath]: 'NOT_A_SHA' as GitBlobSha1 } } },
+		{ label: 'mismatched-sha', overrides: { reusableRemoteAssetBlobs: { [asset.targetRepoPath]: BLOB_DRIFT } } },
+		{ label: 'invalid-base-tree-sha', overrides: { baseTreeSha: 'not-a-hex-tree-sha', reusableRemoteAssetBlobs: validReuse } },
+		{ label: 'duplicate-asset-path', overrides: { assets: [asset, asset] } },
+	];
+
+	for (const tc of preConsumeCases) {
+		const sessionId = `pre-consume-${tc.label}`;
+		const payloadAssets = tc.overrides.assets ?? [asset];
+		if (tc.label !== 'duplicate-asset-path') {
+			issueSessionForPayload(registry, profile, remotePath, markdownSha256, markdownBlobSha1, SHA_SNAP, payloadAssets, sessionId);
+		}
+		const res = await zeroProvider.publish(
+			{
+				...makePayload(profile, registry, {
+					remotePath,
+					markdownContent,
+					markdownSha256,
+					markdownBlobSha1,
+					assets: payloadAssets,
+					confirmationSessionId: tc.label === 'duplicate-asset-path' ? 'unused-dup-session' : sessionId,
+					...tc.overrides,
+				}),
+			},
+			VALID_PAT,
+		);
+		assert.equal(res.status, 'failed', tc.label);
+		if (res.status === 'failed') {
+			assert.equal(res.code, 'validation-error', tc.label);
+			assert.equal(res.retryable, false, tc.label);
+			assert.equal('assetTransfer' in res, false, tc.label);
+		}
+		if (tc.label !== 'duplicate-asset-path') {
+			// Verify confirmation session remained unconsumed.
+			const replay = registry.consume(sessionId, {
+				now: T0,
+				profileId: profile.profileId,
+				destination: {
+					owner: 'horace',
+					repo: 'astro-blog',
+					targetBranch: 'main',
+					publishMode: 'direct',
+					contentDir: profile.contentDir,
+					assetsDir: profile.assetsDir,
+				},
+				snapshotHash: SHA_SNAP,
+				artifactPins: [
+					{ repoPath: remotePath, contentSha256: markdownSha256, gitBlobSha1: markdownBlobSha1 },
+					{ repoPath: asset.targetRepoPath, contentSha256: assetSha256, gitBlobSha1: assetBlobSha1 },
+				],
+			});
+			assert.equal(replay.ok, true, `${tc.label}: session should stay unconsumed`);
+		}
+	}
+	assert.equal(zeroTransport.calls.length, 0);
+
+	// 17: Pin bypass — omitting reused asset from confirmation session artifactPins fails with 0 HTTP calls.
+	const missingPinSession = issueSessionForPayload(registry, profile, remotePath, markdownSha256, markdownBlobSha1, SHA_SNAP, [], 'missing-reused-pin');
+	const pinBypassRes = await zeroProvider.publish(
+		makePayload(profile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [asset],
+			reusableRemoteAssetBlobs: validReuse,
+			confirmationSessionId: missingPinSession,
+		}),
+		VALID_PAT,
+	);
+	assert.equal(pinBypassRes.status, 'failed');
+	assert.equal(zeroTransport.calls.length, 0);
+
+	// 18: Supplied baseTreeSha mismatch & invalid live base tree SHA fail closed with 0 writes.
+	const mismatchTreeTransport = new FakeHttpTransport((req) => {
+		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: altTreeSha } });
+		}
+		throw new Error(`Must not write after baseTreeSha mismatch: ${req.method} ${req.url}`);
+	});
+	const treeMismatchRes = await new GitHubProvider(mismatchTreeTransport, makeFixedClock(), registry).publish(
+		makePayload(profile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [asset],
+			reusableRemoteAssetBlobs: validReuse,
+			baseTreeSha,
+		}),
+		VALID_PAT,
+	);
+	assert.equal(treeMismatchRes.status, 'failed');
+	if (treeMismatchRes.status === 'failed') {
+		assert.equal(treeMismatchRes.code, 'validation-error');
+	}
+
+	const invalidLiveTreeTransport = new FakeHttpTransport((req) => {
+		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'non-hex-tree-id' } });
+		}
+		throw new Error(`Must not proceed on invalid live tree SHA: ${req.method} ${req.url}`);
+	});
+	const invalidLiveTreeRes = await new GitHubProvider(invalidLiveTreeTransport, makeFixedClock(), registry).publish(
+		makePayload(profile, registry, {
+			remotePath,
+			markdownContent,
+			markdownSha256,
+			markdownBlobSha1,
+			assets: [asset],
+			reusableRemoteAssetBlobs: validReuse,
+		}),
+		VALID_PAT,
+	);
+	assert.equal(invalidLiveTreeRes.status, 'failed');
+
+	// 19: Live base tree missing/changed/symlinked asset fails closed before any POST/PATCH writes.
+	for (const liveEntry of [
+		[],
+		[{ path: asset.targetRepoPath, type: 'blob', mode: '100644', sha: BLOB_DRIFT }],
+		[{ path: asset.targetRepoPath, type: 'blob', mode: '120000', sha: assetBlobSha1 }],
+	]) {
+		const driftedLiveTransport = new FakeHttpTransport((req) => {
+			if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+				return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: baseTreeSha } });
+			}
+			if (req.method === 'GET' && req.url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+				return makeResponse(200, { truncated: false, tree: liveEntry });
+			}
+			throw new Error(`Must not write when live tree verification fails: ${req.method} ${req.url}`);
+		});
+		const driftedRes = await new GitHubProvider(driftedLiveTransport, makeFixedClock(), registry).publish(
+			makePayload(profile, registry, {
+				remotePath,
+				markdownContent,
+				markdownSha256,
+				markdownBlobSha1,
+				assets: [asset],
+				reusableRemoteAssetBlobs: validReuse,
+				baseTreeSha,
+			}),
+			VALID_PAT,
+		);
+		assert.equal(driftedRes.status, 'failed');
+		assert.equal(driftedLiveTransport.calls.every((call) => call.method === 'GET'), true);
+	}
+
+	// 20: Local byte tampering on reused asset (mutated bytes or non-Uint8Array) fails closed with ZERO POST calls (no orphan note blob).
+	for (const tamperedBytes of [new Uint8Array([9, 9, 9, 9]), 'not-bytes' as unknown as Uint8Array]) {
+		const tamperAsset: GitPublishAssetEntry = { ...asset, outputBytes: tamperedBytes };
+		const tamperTransport = new FakeHttpTransport((req) => {
+			if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+				return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: baseTreeSha } });
+			}
+			if (req.method === 'GET' && req.url.endsWith(`/git/trees/${baseTreeSha}?recursive=1`)) {
+				return makeResponse(200, {
+					truncated: false,
+					tree: [{ path: asset.targetRepoPath, type: 'blob', mode: '100644', sha: assetBlobSha1 }],
+				});
+			}
+			throw new Error(`Must not perform any write/blob upload on local tamper: ${req.method} ${req.url}`);
+		});
+		const tamperRes = await new GitHubProvider(tamperTransport, makeFixedClock(), registry).publish(
+			makePayload(profile, registry, {
+				remotePath,
+				markdownContent,
+				markdownSha256,
+				markdownBlobSha1,
+				assets: [tamperAsset],
+				reusableRemoteAssetBlobs: validReuse,
+				baseTreeSha,
+			}),
+			VALID_PAT,
+		);
+		assert.equal(tamperRes.status, 'failed');
+		if (tamperRes.status === 'failed') {
+			assert.equal(tamperRes.code, 'validation-error');
+		}
+		assert.equal(tamperTransport.calls.every((call) => call.method === 'GET'), true);
+		assert.equal(tamperTransport.calls.filter((call) => call.method === 'POST').length, 0);
+	}
+});
+
+test('BAP-106 F1 & F3: tiered blob timeouts, zero write retries, transport clamping/CRLF guards, and User-Agent sanitization', async () => {
+	// F1 timeout tier boundaries and invalid-input guards (LOW-5).
+	assert.equal(computeBlobUploadTimeoutMs(0), 30_000);
+	assert.equal(computeBlobUploadTimeoutMs(1_048_576), 30_000);
+	assert.equal(computeBlobUploadTimeoutMs(1_048_577), 60_000);
+	assert.equal(computeBlobUploadTimeoutMs(5_242_880), 60_000);
+	assert.equal(computeBlobUploadTimeoutMs(5_242_881), 90_000);
+	assert.equal(computeBlobUploadTimeoutMs(10_485_760), 90_000);
+	assert.equal(computeBlobUploadTimeoutMs(10_485_761), 120_000);
+	assert.equal(computeBlobUploadTimeoutMs(20_000_000), 120_000);
+	for (const badLength of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, '100' as unknown as number]) {
+		assert.throws(() => computeBlobUploadTimeoutMs(badLength), TypeError, `bad length: ${String(badLength)}`);
+	}
+
+	// F3 User-Agent formatting and sanitization.
+	assert.equal(DEFAULT_GITHUB_USER_AGENT, 'Baukasten-Press/unknown');
+	assert.equal(formatGitHubUserAgent('0.1.1'), 'Baukasten-Press/0.1.1');
+	assert.equal(formatGitHubUserAgent('1.2'), 'Baukasten-Press/1.2');
+	assert.equal(formatGitHubUserAgent('1.2.3.4'), 'Baukasten-Press/1.2.3.4');
+	assert.equal(formatGitHubUserAgent('1.2.3-beta.1+build.42'), 'Baukasten-Press/1.2.3-beta.1+build.42');
+	for (const badVersion of ['', ' 0.1.1', '0.1.1 ', '0.1.1\r\nX: y', 'v0.1.1', '0', '0.1.1;evil', '1'.repeat(65), null, undefined, 42]) {
+		assert.equal(formatGitHubUserAgent(badVersion), DEFAULT_GITHUB_USER_AGENT, `version: ${String(badVersion)}`);
+	}
+	assert.equal(sanitizeUserAgent('Baukasten-Press/0.1.1'), 'Baukasten-Press/0.1.1');
+	assert.equal(sanitizeUserAgent('Baukasten-Press/1.0 (desktop)'), 'Baukasten-Press/1.0 (desktop)');
+	for (const badUa of ['', ' Leading', 'Trailing ', 'Double  space', 'Bad\r\nHeader: 1', 'Bad\n', 'x'.repeat(129), null, undefined, {}]) {
+		assert.equal(sanitizeUserAgent(badUa), DEFAULT_GITHUB_USER_AGENT, `ua: ${String(badUa)}`);
+	}
+
+	// Constructor default & sanitization + request timeoutMs propagation + zero retry on POST /git/blobs.
+	const profile = makeProfile({ publishMode: 'direct' });
+	const registry = new ConfirmationSessionRegistry(() => T0);
+	const largeBytes = new Uint8Array(800_000); // base64 > 1_048_576 bytes -> 60_000 ms tier.
+	const largeBlobSha1 = computeGitBlobSha1Sync(largeBytes);
+	const largeSha256 = await sha256Bytes(largeBytes);
+	const largeAsset: GitPublishAssetEntry = {
+		sourceVaultPath: asPosixRelativePath('Assets/large.png'),
+		targetRepoPath: asPosixRelativePath('src/assets/blog/t/large-11111111.png'),
+		outputBytes: largeBytes,
+		outputSha256: largeSha256,
+		gitBlobSha1: largeBlobSha1,
+		transformKind: 'lossless-strip',
+		iccRetained: true,
+	};
+	const noteText = '# Timeout test\n';
+	const noteBlobSha1 = computeGitBlobSha1Sync(new TextEncoder().encode(noteText));
+
+	const observedTimeouts: Array<{ method: string; url: string; timeoutMs?: number; userAgent?: string }> = [];
+	const timeoutTransport = new FakeHttpTransport((req) => {
+		observedTimeouts.push({
+			method: req.method,
+			url: req.url,
+			timeoutMs: req.timeoutMs,
+			userAgent: req.headers?.['User-Agent'],
+		});
+		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-t' } });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/blobs')) {
+			const parsed = JSON.parse(String(req.body)) as { content: string };
+			if (parsed.content.length > 1_048_576) {
+				return makeResponse(201, { sha: largeBlobSha1 });
+			}
+			return makeResponse(201, { sha: noteBlobSha1 });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
+			return makeResponse(201, { sha: 'tree-t2' });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
+			return makeResponse(201, { sha: COMMIT_NEXT });
+		}
+		if (req.method === 'PATCH' && req.url.endsWith('/git/refs/heads/main')) {
+			return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+		}
+		throw new Error(`Unexpected timeout test request: ${req.method} ${req.url}`);
+	});
+
+	const defaultUaProvider = new GitHubProvider(timeoutTransport, makeFixedClock(), registry);
+	const res1 = await defaultUaProvider.publish(
+		makePayload(profile, registry, {
+			markdownContent: noteText,
+			markdownBlobSha1: noteBlobSha1,
+			assets: [largeAsset],
+		}),
+		VALID_PAT,
+	);
+	assert.equal(res1.status, 'succeeded-direct');
+	assert.equal(observedTimeouts.every((entry) => entry.userAgent === DEFAULT_GITHUB_USER_AGENT), true);
+	assert.equal(observedTimeouts.find((entry) => entry.method === 'GET')?.timeoutMs, 15_000);
+	const blobCalls = observedTimeouts.filter((entry) => entry.url.endsWith('/git/blobs'));
+	assert.equal(blobCalls[0]?.timeoutMs, 30_000);
+	assert.equal(blobCalls[1]?.timeoutMs, 60_000);
+	assert.equal(observedTimeouts.find((entry) => entry.url.endsWith('/git/trees'))?.timeoutMs, 30_000);
+	assert.equal(observedTimeouts.find((entry) => entry.url.endsWith('/git/commits') && entry.method === 'POST')?.timeoutMs, 30_000);
+	assert.equal(observedTimeouts.find((entry) => entry.method === 'PATCH')?.timeoutMs, 30_000);
+
+	// Poisoned constructor User-Agent is sanitized; POST /git/blobs never retries on 503.
+	let blobAttempts = 0;
+	let sawUserAgent = '';
+	const noRetryBlobTransport = new FakeHttpTransport((req) => {
+		sawUserAgent = req.headers?.['User-Agent'] ?? '';
+		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-t' } });
+		}
+		if (req.method === 'POST' && req.url.endsWith('/git/blobs')) {
+			blobAttempts += 1;
+			return makeResponse(503, { message: 'Temporary overload' });
+		}
+		throw new Error(`Unexpected: ${req.method} ${req.url}`);
+	});
+	const poisonedProvider = new GitHubProvider(
+		noRetryBlobTransport,
+		makeFixedClock(),
+		registry,
+		'Baukasten-Press/1.0\r\nX-Injected: bad',
+	);
+	const failedBlob = await poisonedProvider.publish(
+		makePayload(profile, registry, {
+			markdownContent: noteText,
+			markdownBlobSha1: noteBlobSha1,
+		}),
+		VALID_PAT,
+	);
+	assert.equal(failedBlob.status, 'failed');
+	assert.equal('assetTransfer' in failedBlob, false);
+	assert.equal(blobAttempts, 1);
+	assert.equal(sawUserAgent, DEFAULT_GITHUB_USER_AGENT);
+
+	// MEDIUM-2: Real executed tests against pure Obsidian-free github-http-transport-core.
+	assert.equal(MIN_TIMEOUT_MS, 1_000);
+	assert.equal(GET_TIMEOUT_MS, 15_000);
+	assert.equal(WRITE_TIMEOUT_MS, 30_000);
+	assert.equal(MAX_TIMEOUT_MS, 120_000);
+	assert.equal(resolveHttpRequestTimeoutMs('GET'), 15_000);
+	assert.equal(resolveHttpRequestTimeoutMs('POST'), 30_000);
+	assert.equal(resolveHttpRequestTimeoutMs('PATCH'), 30_000);
+	assert.equal(resolveHttpRequestTimeoutMs('PUT'), 30_000);
+	assert.equal(resolveHttpRequestTimeoutMs('DELETE'), 30_000);
+	assert.equal(resolveHttpRequestTimeoutMs('GET', 0.1), 1_000);
+	assert.equal(resolveHttpRequestTimeoutMs('GET', 1), 1_000);
+	assert.equal(resolveHttpRequestTimeoutMs('POST', 500), 1_000);
+	assert.equal(resolveHttpRequestTimeoutMs('POST', 1_500.2), 1_501);
+	assert.equal(resolveHttpRequestTimeoutMs('POST', 120_000), 120_000);
+	assert.equal(resolveHttpRequestTimeoutMs('POST', 999_999_999), 120_000);
+	assert.equal(resolveHttpRequestTimeoutMs('POST', 2 ** 32), 120_000);
+	for (const badTimeout of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -1, '5000' as unknown as number, null as unknown as number]) {
+		assert.throws(() => resolveHttpRequestTimeoutMs('GET', badTimeout), TypeError, `bad timeoutMs: ${String(badTimeout)}`);
+	}
+
+	let requestCalls = 0;
+	let timeoutCalls = 0;
+	const neverDeps = {
+		requestFn: async () => {
+			requestCalls += 1;
+			return { status: 200, headers: {}, text: '' };
+		},
+		setTimeoutFn: () => {
+			timeoutCalls += 1;
+			return 1;
+		},
+		clearTimeoutFn: () => {},
+	};
+
+	// Non-https://api.github.com URLs rejected even when custom timeoutMs is supplied.
+	for (const badUrl of ['https://evil.example/repos/a/b', 'http://api.github.com/repos/a/b', 'https://api.github.com.evil/x']) {
+		await assert.rejects(
+			() => executeGitHubHttpRequest({ url: badUrl, method: 'GET', timeoutMs: 45_000 }, neverDeps),
+			TypeError,
+			badUrl,
+		);
+	}
+	// CRLF / control-character header keys and values rejected without echoing secret values.
+	await assert.rejects(
+		() => executeGitHubHttpRequest({
+			url: 'https://api.github.com/repos/a/b',
+			method: 'GET',
+			headers: { 'X-Bad\r\nKey': 'value' },
+		}, neverDeps),
+		(err: unknown) => err instanceof TypeError && !err.message.includes('value'),
+	);
+	await assert.rejects(
+		() => executeGitHubHttpRequest({
+			url: 'https://api.github.com/repos/a/b',
+			method: 'GET',
+			headers: { Authorization: 'Bearer secret_pat\r\nInjected: 1' },
+		}, neverDeps),
+		(err: unknown) => err instanceof TypeError && !err.message.includes('secret_pat'),
+	);
+	assert.equal(requestCalls, 0);
+	assert.equal(timeoutCalls, 0);
+
+	// Success path: Content-Type extraction, Uint8Array buffer copy, header lowercasing, safe JSON parsing, clearTimeout called with timerId 0.
+	const sourceBytes = new Uint8Array([1, 2, 3, 4]);
+	let capturedParams: { contentType?: string; headers: Record<string, string>; body?: string | ArrayBuffer; throw: false } | null = null;
+	let clearedIds: number[] = [];
+	let scheduledMs = -1;
+	const okResponse = await executeGitHubHttpRequest<number>(
+		{
+			url: 'https://api.github.com/repos/horace/astro-blog/git/blobs',
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/octet-stream',
+				'User-Agent': 'Baukasten-Press/0.1.1',
+			},
+			body: sourceBytes,
+			timeoutMs: 45_000.2,
+		},
+		{
+			requestFn: async (params) => {
+				capturedParams = params;
+				sourceBytes[0] = 99;
+				return {
+					status: 201,
+					headers: { 'X-RateLimit-Remaining': '4999' },
+					text: '{"ok":true}',
+				};
+			},
+			setTimeoutFn: (_fn, ms) => {
+				scheduledMs = ms;
+				return 0;
+			},
+			clearTimeoutFn: (id) => {
+				clearedIds.push(id);
+			},
+		},
+	);
+	assert.equal(scheduledMs, 45_001);
+	assert.deepEqual(clearedIds, [0]);
+	assert.equal(capturedParams?.throw, false);
+	assert.equal(capturedParams?.contentType, 'application/octet-stream');
+	assert.equal(capturedParams?.headers['Content-Type'], undefined);
+	assert.equal(capturedParams?.headers['User-Agent'], 'Baukasten-Press/0.1.1');
+	assert.ok(capturedParams?.body instanceof ArrayBuffer);
+	assert.deepEqual(Array.from(new Uint8Array(capturedParams.body)), [1, 2, 3, 4]);
+	assert.equal(okResponse.status, 201);
+	assert.deepEqual(okResponse.headers, { 'x-ratelimit-remaining': '4999' });
+	assert.deepEqual(okResponse.json, { ok: true });
+
+	// Timeout path: rejects with sanitized timeout message and always clears timer in finally.
+	clearedIds = [];
+	await assert.rejects(
+		() => executeGitHubHttpRequest<number>(
+			{
+				url: 'https://api.github.com/repos/horace/astro-blog/git/blobs',
+				method: 'POST',
+				timeoutMs: 250,
+			},
+			{
+				requestFn: () => new Promise(() => {
+					// intentionally unresolved to exercise timeout race
+				}),
+				setTimeoutFn: (fn, ms) => {
+					scheduledMs = ms;
+					queueMicrotask(fn);
+					return 77;
+				},
+				clearTimeoutFn: (id) => {
+					clearedIds.push(id);
+				},
+			},
+		),
+		(err: unknown) => err instanceof Error && err.message === 'GitHub API request timed out after 1000 ms.',
+	);
+	assert.equal(scheduledMs, 1_000);
+	assert.deepEqual(clearedIds, [77]);
 });

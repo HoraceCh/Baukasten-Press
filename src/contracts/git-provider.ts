@@ -1,9 +1,10 @@
-import type {
-	ContentSha256,
-	GitBlobSha1,
-	GitCommitSha1,
-	IsoUtcTimestamp,
-	PosixRelativePath,
+import {
+	isGitBlobSha1,
+	type ContentSha256,
+	type GitBlobSha1,
+	type GitCommitSha1,
+	type IsoUtcTimestamp,
+	type PosixRelativePath,
 } from '../domain/v422-types';
 import type {
 	PendingPublishIntentV1,
@@ -93,6 +94,35 @@ export type RemoteSyncStatus =
 		readonly openPrNumber: number | null;
 	};
 
+export type PublishProgressPhase =
+	| 'validating'
+	| 'verifying-base-tree'
+	| 'uploading-note'
+	| 'transferring-assets'
+	| 'creating-tree'
+	| 'creating-commit'
+	| 'updating-ref'
+	| 'verifying-pr-head'
+	| 'creating-pr';
+
+export interface PublishProgressEvent {
+	readonly intentId: string;
+	readonly phase: PublishProgressPhase;
+	readonly totalAssets: number;
+	readonly processedAssets: number;
+	readonly uploadedAssets: number;
+	readonly reusedAssets: number;
+	readonly currentAssetPath?: PosixRelativePath;
+	readonly currentAssetAction?: 'upload' | 'reuse';
+	readonly currentAssetIndex?: number;
+}
+
+export interface AssetTransferSummary {
+	readonly totalAssets: number;
+	readonly uploadedAssets: number;
+	readonly reusedAssets: number;
+}
+
 export interface GitHubPublishPayload {
 	readonly profile: AstroSiteProfileV1;
 	readonly localVaultPath: PosixRelativePath;
@@ -101,6 +131,7 @@ export interface GitHubPublishPayload {
 	readonly markdownSha256: ContentSha256;
 	readonly markdownBlobSha1: GitBlobSha1;
 	readonly assets: readonly GitPublishAssetEntry[];
+	readonly reusableRemoteAssetBlobs?: Readonly<Record<string, GitBlobSha1>>;
 	readonly baseCommitSha: GitCommitSha1 | null;
 	readonly baseTreeSha?: string | null;
 	readonly expectedRemoteBlobSha: GitBlobSha1 | null;
@@ -133,6 +164,7 @@ export type PublishExecutionResult =
 		readonly publishedBlobSha: GitBlobSha1;
 		readonly commitUrl: string | null;
 		readonly updatedAt: IsoUtcTimestamp;
+		readonly assetTransfer?: AssetTransferSummary;
 	}
 	| {
 		readonly status: 'succeeded-pr';
@@ -143,6 +175,7 @@ export type PublishExecutionResult =
 		readonly prHeadSha: GitCommitSha1;
 		readonly prUrl: string | null;
 		readonly updatedAt: IsoUtcTimestamp;
+		readonly assetTransfer?: AssetTransferSummary;
 	}
 	| {
 		readonly status: 'reconciliation-required';
@@ -272,6 +305,7 @@ export interface RemoteTreeMatchResult {
 	readonly noteMatches: boolean;
 	readonly assetCollisions: readonly RemoteTreeAssetCollision[];
 	readonly missingOrChangedAssetPaths: readonly PosixRelativePath[];
+	readonly matchedAssetPaths: readonly PosixRelativePath[];
 }
 
 export function evaluateRemoteTreeMatch(
@@ -285,6 +319,7 @@ export function evaluateRemoteTreeMatch(
 			noteMatches: false,
 			assetCollisions: [],
 			missingOrChangedAssetPaths: assets.map((asset) => asset.targetRepoPath),
+			matchedAssetPaths: [],
 		};
 	}
 
@@ -292,6 +327,7 @@ export function evaluateRemoteTreeMatch(
 	const remoteTree = syncStatus.remoteTreeBlobs ?? {};
 	const assetCollisions: RemoteTreeAssetCollision[] = [];
 	const missingOrChangedAssetPaths: PosixRelativePath[] = [];
+	const matchedAssetPaths: PosixRelativePath[] = [];
 
 	for (const asset of assets) {
 		const remoteSha = Object.prototype.hasOwnProperty.call(remoteTree, asset.targetRepoPath)
@@ -301,14 +337,16 @@ export function evaluateRemoteTreeMatch(
 			missingOrChangedAssetPaths.push(asset.targetRepoPath);
 			continue;
 		}
-		if (remoteSha !== asset.gitBlobSha1) {
-			assetCollisions.push({
-				sourceVaultPath: asset.sourceVaultPath,
-				targetRepoPath: asset.targetRepoPath,
-				expectedBlobSha: asset.gitBlobSha1,
-				remoteBlobSha: remoteSha,
-			});
+		if (remoteSha === asset.gitBlobSha1) {
+			matchedAssetPaths.push(asset.targetRepoPath);
+			continue;
 		}
+		assetCollisions.push({
+			sourceVaultPath: asset.sourceVaultPath,
+			targetRepoPath: asset.targetRepoPath,
+			expectedBlobSha: asset.gitBlobSha1,
+			remoteBlobSha: remoteSha,
+		});
 	}
 
 	return {
@@ -316,5 +354,38 @@ export function evaluateRemoteTreeMatch(
 		noteMatches,
 		assetCollisions,
 		missingOrChangedAssetPaths,
+		matchedAssetPaths,
 	};
+}
+
+const UNSAFE_REUSE_MAP_KEYS: ReadonlySet<string> = new Set([
+	'__proto__',
+	'constructor',
+	'prototype',
+]);
+
+export function deriveReusableRemoteAssetBlobs(
+	syncStatus: RemoteSyncStatus,
+	assets: readonly GitPublishAssetEntry[],
+): Readonly<Record<string, GitBlobSha1>> {
+	const reusable = Object.create(null) as Record<string, GitBlobSha1>;
+	if (syncStatus.kind !== 'ready-direct' && syncStatus.kind !== 'ready-pr') {
+		return reusable;
+	}
+	const remoteTree = syncStatus.remoteTreeBlobs;
+	if (!remoteTree) {
+		return reusable;
+	}
+	for (const asset of assets) {
+		if (UNSAFE_REUSE_MAP_KEYS.has(asset.targetRepoPath)) {
+			continue;
+		}
+		const remoteSha = Object.prototype.hasOwnProperty.call(remoteTree, asset.targetRepoPath)
+			? remoteTree[asset.targetRepoPath]
+			: undefined;
+		if (remoteSha !== undefined && isGitBlobSha1(remoteSha) && remoteSha === asset.gitBlobSha1) {
+			reusable[asset.targetRepoPath] = remoteSha;
+		}
+	}
+	return reusable;
 }

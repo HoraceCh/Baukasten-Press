@@ -457,6 +457,11 @@
 	font-weight: 500;
 }
 
+.baukasten-press .bp-badge--reuse {
+	border-color: var(--bp-success);
+	color: var(--bp-text);
+}
+
 .baukasten-press .bp-link {
 	color: var(--bp-accent);
 	text-decoration: underline;
@@ -865,6 +870,8 @@
 	.baukasten-press .bp-input,
 	.baukasten-press .bp-select,
 	.baukasten-press .bp-modal-section,
+	.baukasten-press .bp-badge,
+	.baukasten-press .bp-badge--reuse,
 	.baukasten-press .bp-advisory-box,
 	.baukasten-press .bp-resolution-row {
 		border-color: CanvasText;
