@@ -43,7 +43,7 @@ import {
 	createEmptyPublicationIndexFile,
 	indexRecordKey,
 	type PendingPublishIntentV1,
-	type PublicationIndexRecordV1,
+	type PublicationIndexRecordV2,
 } from '../src/contracts/publication-index';
 import {
 	isSafeManifestId,
@@ -223,7 +223,7 @@ function makePayload(
 	};
 }
 
-function makeFakeRecord(overrides: Partial<PublicationIndexRecordV1> = {}): PublicationIndexRecordV1 {
+function makeFakeRecord(overrides: Partial<PublicationIndexRecordV2> = {}): PublicationIndexRecordV2 {
 	return {
 		localPath: asPosixRelativePath('Notes/Hello.md'),
 		profileId: 'default-astro',
@@ -237,6 +237,8 @@ function makeFakeRecord(overrides: Partial<PublicationIndexRecordV1> = {}): Publ
 		prBranch: null,
 		prHeadSha: null,
 		updatedAt: T0,
+		lastVerifiedLive: null,
+		history: [],
 		...overrides,
 	};
 }
@@ -953,7 +955,7 @@ test('ERRATA-02 PublicationIndexService manages backups, EBUSY retries, failover
 
 	// Fresh start returns empty index.
 	const initial = await service.loadWithStatus();
-	assert.deepEqual(initial, { index: createEmptyPublicationIndexFile(), recoveredFromBackup: false });
+	assert.deepEqual(initial, { index: createEmptyPublicationIndexFile(), recoveredFromBackup: false, migratedFromV1: false });
 
 	// Upsert #1 writes primary; Upsert #2 backs up valid primary to .bak first and retries 3x EBUSY [100, 300, 800].
 	const noteA = asPosixRelativePath('Notes/Public/Alpha.md');
@@ -1361,6 +1363,9 @@ test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallb
 		if (idx >= 0) {
 			queriedBranches.push(req.url.slice(idx + prefix.length));
 			return makeResponse(404, { message: 'Not Found' });
+		}
+		if (req.url.includes('/pulls?head=')) {
+			return makeResponse(200, []);
 		}
 		if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
 			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-base' } });

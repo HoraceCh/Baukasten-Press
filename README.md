@@ -6,14 +6,13 @@ This repository is deliberately separate from the vault. The vault's `.obsidian/
 
 ## Current status
 
-The M1-Slice-1 (Architecture B) implementation provides:
+The M2 (`v0.2.0`, Architecture B) implementation provides:
 
 - a desktop Obsidian plugin (`minAppVersion: "1.11.5"`, `isDesktopOnly: true`) with an explicit publishing workspace view (`baukasten-press-workspace`), ribbon action, commands, and plugin settings tab;
-- fail-closed local intake of read-only source notes (`ObsidianVaultSourceAdapter`) with unsaved editor detection, `C-03` snapshot freshness checks, Markdown/frontmatter/callout/wikilink transformation (`ContentPipeline`), and serial PNG/JPEG privacy metadata stripping (`MediaPipeline`);
-- schema-v3 Astro site profile storage (`data.json`) that preserves archived legacy `schemaVersion` 1/2 data non-destructively, paired with fine-grained GitHub token storage in Obsidian SecretStorage (`github_pat` validation, never written to `data.json`);
-- atomic local publication index persistence under `<configDir>/plugins/baukasten-press/publication-index.json` with `.bak` single-generation failover, `EBUSY` backoff retries, rename rekeying, and fail-closed lock on dual corruption;
-- `GitHubProvider` publishing over HTTPS (`api.github.com`) supporting direct commits, pull-request creation/updates, `C-01` post-merge baseline recovery, `C-07` remote-tree asset collision checks, and `C-06` pending-intent reconciliation;
-- `.baukasten-press`-scoped Horace Linear-style workspace, settings, and confirmation modals (`src/ui/`), with historical Phase 0–1 modules (`publication-queue`, `durable-ledger`, `processing-orchestrator`, `publication-state-machine`, `domain/publication`) left isolated in place and excluded from the active bundle.
+- M1 core publishing: fail-closed local intake of read-only source notes (`ObsidianVaultSourceAdapter`) with unsaved editor detection, `C-03` snapshot freshness checks, Markdown/frontmatter/callout/wikilink transformation (`ContentPipeline`), serial PNG/JPEG privacy metadata stripping (`MediaPipeline`), schema-v3 Astro site profile storage (`data.json`) preserving archived legacy `schemaVersion` 1/2 data non-destructively paired with fine-grained GitHub token storage in Obsidian SecretStorage (`github_pat` validation, never written to `data.json`), `GitHubProvider` direct/PR delivery over HTTPS (`api.github.com`) with `C-01` post-merge baseline recovery, `C-07` remote-tree asset collision checks, and `C-06` pending-intent reconciliation, plus `.baukasten-press`-scoped Horace Linear-style UI (`src/ui/`), with historical Phase 0–1 modules (`publication-queue`, `durable-ledger`, `processing-orchestrator`, `publication-state-machine`, `domain/publication`) left isolated in place and excluded from the active bundle;
+- M2-Slice-1 (`BAP-106`): remote media blob SHA deduplication, size-tiered blob upload timeouts (`30s`–`120s`), live transfer progress and `Delivery` column, dynamic `Baukasten-Press/<version>` `User-Agent`, and pure `github-http-transport-core.ts`;
+- M2-Slice-2 (`BAP-107`): read-only GitHub CI observation (`/check-runs` and `/status`, zero `workflow` scope and zero `/actions/runs`), optional ADR-0007 two-layer GitHub Pages live verification (Layer A Deployments API and Layer B zero-credential `ReleaseBeaconTransport` fetching `__baukasten/release.json` or `baukasten/release.json`), out-of-band setup guide `docs/guides/GITHUB_PAGES_RELEASE_BEACON.md`, and the two-tier `Delivery & live truth` rail;
+- M2-Slice-3 (`BAP-108`): single-file `publication-index.json` Schema v2 (`schemaVersion: 2`) under `<configDir>/plugins/baukasten-press/publication-index.json` with bounded newest-first `history[]` (max 20 entries), durable `lastVerifiedLive` surviving restarts, lazy non-destructive `v1 -> v2` migration preserving raw `v1` in `.bak`, `EBUSY` backoff retries, rename rekeying, fail-closed `schemaVersion > 2` locking (plus dual-corruption locking), squash/rebase/closed-unmerged PR and deleted-branch crash recovery hardening, and the compact native `<details>` `Recent publication history` panel.
 
 ## Publishing workflow and safety boundaries
 
@@ -21,18 +20,19 @@ The M1-Slice-1 (Architecture B) implementation provides:
 - Local index writes are restricted exclusively to `<configDir>/plugins/baukasten-press/publication-index.json` and `.bak`.
 - Unpublished `[[wikilinks]]` block preparation until the user explicitly chooses to redact or render plain text per reference.
 - Pre-submit drift (`C-03`) aborts before any WAL or GitHub write, and single-use `ConfirmationSessionRegistry` pins guard every remote write.
-- Previewing derived Markdown or opening a pull request/commit confirms GitHub state only; deployment truth notices explicitly clarify that live website hosting is not verified.
+- Previewing derived Markdown, committing, or opening a pull request confirms GitHub state only. The `Delivery & live truth` rail explicitly separates `Merged in Git` / `PR check (not merged)` states from optional `Verified live · GitHub Pages` verification, using zero `workflow` scope and zero reads or edits to `.github/workflows/*`.
 - This project must not modify `Baukasten_Nexus`, its `.obsidian` configuration, `98 Publish`, or user notes during development.
 
 ## Source layout
 
 - `src/main.ts`: Obsidian plugin entrypoint registering commands, settings tab, workspace view, active-note sync, and note-rename index rekeying (zero historical imports).
 - `src/domain/`: pure value brands, `computeLineDiff`, Astro path derivation (`astro-paths.ts`), and strict PNG/JPEG binary parsers (`png-chunks.ts`).
-- `src/contracts/`: `v422-security.ts`, `site-profile.ts`, `publication-index.ts`, and `git-provider.ts`.
+- `src/contracts/`: `v422-security.ts`, `site-profile.ts`, `publication-index.ts`, `git-provider.ts`, `github-http-transport-core.ts`, `deployment-verification.ts`, and `release-beacon-transport-core.ts`.
 - `src/application/`: `ports.ts`, `content-pipeline.ts`, `media-pipeline.ts`, `site-profile-service.ts`, `publication-index-service.ts`, and `publish-workflow.ts`.
-- `src/adapters/`: `github/github-provider.ts` and `obsidian/*` (`vault-intake-adapter.ts`, `plugin-data-store.ts`, `config-dir-index-store.ts`, `obsidian-http-transport.ts`, `obsidian-canvas-rotator.ts`, `obsidian-yaml-codec.ts`).
+- `src/adapters/`: `github/github-provider.ts` and `obsidian/*` (`vault-intake-adapter.ts`, `plugin-data-store.ts`, `config-dir-index-store.ts`, `obsidian-http-transport.ts`, `obsidian-release-beacon-transport.ts`, `obsidian-canvas-rotator.ts`, `obsidian-yaml-codec.ts`).
 - `src/ui/`: `workspace-view.ts`, `settings-tab.ts`, and `modals.ts`.
 - `styles.css`: `.baukasten-press`-scoped Obsidian semantic styles and responsive rules.
+- `docs/guides/GITHUB_PAGES_RELEASE_BEACON.md`: out-of-band GitHub Pages release beacon template and minimal read-only PAT guide.
 - `docs/design/UI_DESIGN.md`, `docs/TEST_STRATEGY.md`, `docs/FOUNDATION_ARCHITECTURE.md`: canonical UI, test, and architecture specifications.
 - Agent & Skill governance: `docs/ADAPTIVE_AGENT_GOVERNANCE.md` (BP-GOV-03), `docs/AGENT_ROUTING.md`, and `npm run validate:skills`.
 
@@ -69,12 +69,13 @@ On the scaffold machine, the system npm cache was not writable, so the initial i
 
 For a later manual test, copy `manifest.json`, the generated `main.js`, and `styles.css` into a test vault at `.obsidian/plugins/baukasten-press/`. Do not use the production `Baukasten_Nexus` vault as the development vault.
 
-## Deferred interfaces (post-M1)
+## Deferred interfaces (post-M2)
 
-The following capabilities remain intentionally out of M1-Slice-1 scope until their interfaces are approved:
+The following capabilities remain intentionally out of M2 (`v0.2.0`) scope until their interfaces are approved:
 
-- live Astro build/deploy verification and website rollback hooks beyond GitHub branch commits and pull requests;
-- editable intermediate public-copy revision storage beyond the M1 derived-Markdown preview;
+- non-GitHub-Pages hosting adapters and website rollback hooks beyond GitHub delivery and GitHub Pages release beacon verification;
+- multi-profile and batch publishing beyond the active single-note Astro site profile;
+- editable intermediate public-copy revision storage beyond the derived-Markdown preview;
 - credential storage and transport for OpenAI, Anthropic, DeepSeek, and compatible model endpoints;
 - a provider-neutral local agent execution adapter contract (OpenCode active harness integration was retired under BP-GOV-03), model-profile schema, and repair/regeneration runtime wiring;
 - release author attribution and repository license.

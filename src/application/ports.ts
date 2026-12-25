@@ -14,8 +14,10 @@ import type {
 } from '../contracts/git-provider';
 import type {
 	PendingPublishIntentV1,
-	PublicationIndexFileV1,
+	PublicationIndexFileV2,
 	PublicationIndexRecordV1,
+	PublicationIndexRecordV2,
+	VerifiedLiveEvidenceV2,
 } from '../contracts/publication-index';
 import type {
 	ReleaseBeaconFetchInput,
@@ -61,25 +63,50 @@ export interface SecretCredentialPort {
 	clearGitHubPat(): Promise<void>;
 }
 
+export interface PersistVerifiedLiveInput {
+	readonly localPath: PosixRelativePath;
+	readonly profileId: string;
+	readonly expectedCommitSha: GitCommitSha1;
+	readonly expectedTargetRepo: string;
+	readonly expectedTargetBranch: string;
+	readonly expectedRemotePath: PosixRelativePath;
+	readonly evidence: VerifiedLiveEvidenceV2;
+	readonly historyEntryId: string;
+	readonly isStillCurrent: () => boolean;
+}
+
+export type PersistVerifiedLiveResult =
+	| {
+		readonly status: 'persisted';
+		readonly record: PublicationIndexRecordV2;
+		readonly appendedHistory: boolean;
+	}
+	| { readonly status: 'skipped-stale' };
+
 export interface LocalPublicationIndexPort {
-	load(): Promise<PublicationIndexFileV1>;
-	loadWithStatus(): Promise<{ readonly index: PublicationIndexFileV1; readonly recoveredFromBackup: boolean }>;
-	getRecord(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV1 | null>;
-	upsertRecord(record: PublicationIndexRecordV1): Promise<void>;
+	load(): Promise<PublicationIndexFileV2>;
+	loadWithStatus(): Promise<{
+		readonly index: PublicationIndexFileV2;
+		readonly recoveredFromBackup: boolean;
+		readonly migratedFromV1: boolean;
+	}>;
+	getRecord(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV2 | null>;
+	upsertRecord(record: PublicationIndexRecordV2): Promise<void>;
 	setPendingPublish(
 		localPath: PosixRelativePath,
 		profileId: string,
-		baseline: PublicationIndexRecordV1,
+		baseline: PublicationIndexRecordV2,
 		pending: PendingPublishIntentV1,
-	): Promise<PublicationIndexRecordV1>;
-	clearPendingPublish(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV1 | null>;
+	): Promise<PublicationIndexRecordV2>;
+	clearPendingPublish(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV2 | null>;
 	rekeyOnRename(oldPath: PosixRelativePath, newPath: PosixRelativePath): Promise<boolean>;
 	manualRelink(input: {
 		readonly localPath: PosixRelativePath;
 		readonly remotePath: PosixRelativePath;
 		readonly profile: AstroSiteProfileV1;
 		readonly recoveredMergedBlobSha?: GitBlobSha1 | null;
-	}): Promise<PublicationIndexRecordV1>;
+	}): Promise<PublicationIndexRecordV2>;
+	persistVerifiedLiveIfCurrent(input: PersistVerifiedLiveInput): Promise<PersistVerifiedLiveResult>;
 	buildPublishedSlugMap(profile: AstroSiteProfileV1): Promise<ReadonlyMap<string, string>>;
 }
 
@@ -109,7 +136,7 @@ export interface GitProviderPort {
 		profile: AstroSiteProfileV1,
 		token: string,
 		remotePath: PosixRelativePath,
-		existingRecord: PublicationIndexRecordV1 | null,
+		existingRecord: PublicationIndexRecordV1 | PublicationIndexRecordV2 | null,
 		candidateAssetPaths?: readonly PosixRelativePath[],
 	): Promise<RemoteSyncStatus>;
 	publish(
@@ -120,7 +147,7 @@ export interface GitProviderPort {
 	reconcilePending(
 		profile: AstroSiteProfileV1,
 		token: string,
-		record: PublicationIndexRecordV1,
+		record: PublicationIndexRecordV1 | PublicationIndexRecordV2,
 	): Promise<ManualReconcileOutcome>;
 	verifyCommitBySha(
 		profile: AstroSiteProfileV1,

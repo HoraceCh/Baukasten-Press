@@ -22,9 +22,15 @@ import {
 	type RemoteSyncStatus,
 } from '../contracts/git-provider';
 import {
+	appendHistoryEntry,
 	indexRecordKey,
+	isSafeHistoryIntentId,
+	isVerifiedLiveFresh,
+	toVerifiedLiveEvidence,
 	type PendingPublishIntentV1,
-	type PublicationIndexRecordV1,
+	type PublicationHistoryEntryV2,
+	type PublicationIndexRecordV2,
+	type VerifiedLiveEvidenceV2,
 } from '../contracts/publication-index';
 import {
 	parsePluginDataEnvelope,
@@ -121,11 +127,12 @@ export interface WorkflowContextSummary {
 	readonly protectedNoteReason: string | null;
 	readonly profile: AstroSiteProfileV1 | null;
 	readonly hasPat: boolean;
-	readonly existingRecord: PublicationIndexRecordV1 | null;
+	readonly existingRecord: PublicationIndexRecordV2 | null;
 	readonly legacyQueueWarning: string | null;
 	readonly recoveredFromBackup: boolean;
 	readonly sourceChangedFromBaseline: boolean;
 	readonly baselineShaShort: string | null;
+	readonly syncAdvisory: string | null;
 }
 
 export interface PreparedReviewData {
@@ -171,7 +178,7 @@ export type CompletedPublishOutcome =
 		readonly publishedBlobSha: GitBlobSha1;
 		readonly commitUrl: string | null;
 		readonly remotePath: PosixRelativePath;
-		readonly updatedRecord: PublicationIndexRecordV1;
+		readonly updatedRecord: PublicationIndexRecordV2;
 		readonly deploymentTruthNotice: string;
 		readonly assetTransfer?: AssetTransferSummary;
 	}
@@ -184,7 +191,7 @@ export type CompletedPublishOutcome =
 		readonly prHeadSha: GitCommitSha1;
 		readonly prUrl: string | null;
 		readonly remotePath: PosixRelativePath;
-		readonly updatedRecord: PublicationIndexRecordV1;
+		readonly updatedRecord: PublicationIndexRecordV2;
 		readonly deploymentTruthNotice: string;
 		readonly assetTransfer?: AssetTransferSummary;
 	}
@@ -192,7 +199,7 @@ export type CompletedPublishOutcome =
 		readonly outcome: 'unchanged-noop';
 		readonly remotePath: PosixRelativePath;
 		readonly matchedBlobSha: GitBlobSha1;
-		readonly updatedRecord: PublicationIndexRecordV1 | null;
+		readonly updatedRecord: PublicationIndexRecordV2 | null;
 		readonly summary: string;
 		readonly assetTransfer?: AssetTransferSummary;
 	}
@@ -200,7 +207,7 @@ export type CompletedPublishOutcome =
 		readonly outcome: 'reconciled-success';
 		readonly summary: string;
 		readonly remotePath: PosixRelativePath;
-		readonly updatedRecord: PublicationIndexRecordV1 | null;
+		readonly updatedRecord: PublicationIndexRecordV2 | null;
 		readonly deploymentTruthNotice: string;
 	};
 
@@ -331,6 +338,9 @@ interface DeploymentObservationEntry {
 	readonly ciBySha: Map<string, CiObservationResult>;
 	readonly liveBySha: Map<string, LiveVerificationResult>;
 	lastVerifiedInSession?: StoredSessionVerifiedEntry;
+	lastVerifiedEvidence?: VerifiedLiveEvidenceV2;
+	persistenceStatus: 'idle' | 'persisted' | 'failed';
+	persistenceWarning: string | null;
 }
 
 interface ObservationPin {
@@ -415,6 +425,7 @@ function buildEmptyContext(): WorkflowContextSummary {
 		recoveredFromBackup: false,
 		sourceChangedFromBaseline: false,
 		baselineShaShort: null,
+		syncAdvisory: null,
 	};
 }
 
@@ -610,8 +621,22 @@ export class PublishWorkflowCoordinator {
 		const recordKey = this.currentObservationRecordKey();
 		const entry = recordKey !== null ? this.observationMap.get(recordKey) : undefined;
 		const lastVerified = entry?.lastVerifiedInSession;
+		const persistedEvidence = ctx.existingRecord?.lastVerifiedLive ?? null;
+		const sessionEvidence = entry?.lastVerifiedEvidence ?? null;
+		const failedSessionFallback = entry?.persistenceStatus === 'failed' && sessionEvidence !== null;
+		const effectiveEvidence = failedSessionFallback ? sessionEvidence : (persistedEvidence ?? sessionEvidence);
+		const verifiedSource: DeploymentObservationSnapshot['verifiedSource'] = failedSessionFallback
+			? 'session-only'
+			: persistedEvidence !== null
+				? 'persisted'
+				: sessionEvidence !== null
+					? 'session-only'
+					: 'none';
+		const verifiedFresh = isVerifiedLiveFresh(effectiveEvidence, ctx.existingRecord, ctx.profile);
 
-		const isSessionVerificationStale = lastVerified !== undefined && this.isStoredVerificationStale(lastVerified, target);
+		const isSessionVerificationStale = lastVerified !== undefined
+			? this.isStoredVerificationStale(lastVerified, target)
+			: (effectiveEvidence !== null && !verifiedFresh);
 
 		const ciPinKey = this.currentInFlightPinKey('ci', target);
 		const ciLoading = ciPinKey !== null && this.activeCiInFlight?.pinKey === ciPinKey;
@@ -635,6 +660,11 @@ export class PublishWorkflowCoordinator {
 				: liveResult !== undefined
 					? { state: 'loaded', result: liveResult }
 					: { state: 'not-checked' },
+			lastVerifiedLive: effectiveEvidence,
+			isVerifiedLiveFresh: verifiedFresh,
+			verifiedSource,
+			persistenceStatus: entry?.persistenceStatus ?? 'idle',
+			persistenceWarning: entry?.persistenceWarning ?? null,
 			...(publicLastVerified !== undefined ? { lastVerifiedInSession: publicLastVerified } : {}),
 			isSessionVerificationStale,
 			sourceChangedFromBaseline: ctx.sourceChangedFromBaseline,
@@ -763,6 +793,8 @@ export class PublishWorkflowCoordinator {
 		}
 
 		if (target.kind === 'pr-head') {
+			entry.persistenceStatus = 'idle';
+			entry.persistenceWarning = null;
 			entry.liveBySha.set(target.commitSha, {
 				status: 'not-eligible',
 				reasonCode: 'NOT_ELIGIBLE_OPEN_PR',
@@ -786,6 +818,8 @@ export class PublishWorkflowCoordinator {
 			|| !isValidSiteBase(profile.siteBase)
 			|| !isValidGitHubEnvironment(dv.githubEnvironment)
 		) {
+			entry.persistenceStatus = 'idle';
+			entry.persistenceWarning = null;
 			entry.liveBySha.set(target.commitSha, {
 				status: 'not-eligible',
 				reasonCode: 'NOT_ELIGIBLE_UNCONFIGURED',
@@ -800,6 +834,8 @@ export class PublishWorkflowCoordinator {
 		}
 
 		if (options?.expectedReleaseId !== undefined && !isValidReleaseId(options.expectedReleaseId)) {
+			entry.persistenceStatus = 'idle';
+			entry.persistenceWarning = null;
 			entry.liveBySha.set(target.commitSha, {
 				status: 'verification-mismatch',
 				reasonCode: 'VERIFICATION_MISMATCH',
@@ -814,6 +850,8 @@ export class PublishWorkflowCoordinator {
 		}
 
 		if (!this.deps.gitObserver || !this.deps.beaconTransport) {
+			entry.persistenceStatus = 'idle';
+			entry.persistenceWarning = null;
 			entry.liveBySha.set(target.commitSha, {
 				status: 'unavailable',
 				reasonCode: 'UNAVAILABLE',
@@ -847,12 +885,19 @@ export class PublishWorkflowCoordinator {
 					return this.emitObservation();
 				};
 
+				const finishNonVerified = (result: LiveVerificationResult): DeploymentObservationSnapshot => {
+					entry.persistenceStatus = 'idle';
+					entry.persistenceWarning = null;
+					entry.liveBySha.set(pin.commitSha, result);
+					return finishLive();
+				};
+
 				const token = await this.deps.secretStore.getGitHubPat();
 				if (!this.isObservationPinValid(pin)) {
 					return this.getDeploymentObservation();
 				}
 				if (token === null) {
-					entry.liveBySha.set(pin.commitSha, {
+					return finishNonVerified({
 						status: 'unavailable',
 						reasonCode: 'UNAVAILABLE',
 						targetRepo: pin.targetRepo,
@@ -862,7 +907,6 @@ export class PublishWorkflowCoordinator {
 						verifiedAt: this.deps.clock.nowIso(),
 						message: 'Save a GitHub personal access token in plugin settings to verify live deployment.',
 					});
-					return finishLive();
 				}
 
 				const layerA = await observer.observeLatestDeployment({
@@ -878,7 +922,7 @@ export class PublishWorkflowCoordinator {
 				}
 
 				if (layerA.status !== 'ready') {
-					entry.liveBySha.set(pin.commitSha, {
+					return finishNonVerified({
 						status: layerA.status,
 						reasonCode: layerA.reasonCode,
 						targetRepo: pin.targetRepo,
@@ -891,7 +935,6 @@ export class PublishWorkflowCoordinator {
 						verifiedAt: this.deps.clock.nowIso(),
 						...(layerA.message !== undefined ? { message: layerA.message } : {}),
 					});
-					return finishLive();
 				}
 
 				const beaconRes = await beaconTransport.fetchBeacon({
@@ -907,7 +950,7 @@ export class PublishWorkflowCoordinator {
 					const isTransientUnavailable = beaconRes.code === 'timeout'
 						|| beaconRes.code === 'network-error'
 						|| (beaconRes.code === 'http-error' && typeof beaconRes.httpStatus === 'number' && beaconRes.httpStatus >= 500);
-					entry.liveBySha.set(pin.commitSha, {
+					return finishNonVerified({
 						status: isTransientUnavailable ? 'unavailable' : 'verification-mismatch',
 						reasonCode: isTransientUnavailable ? 'UNAVAILABLE' : 'VERIFICATION_MISMATCH',
 						targetRepo: pin.targetRepo,
@@ -920,12 +963,11 @@ export class PublishWorkflowCoordinator {
 						verifiedAt: this.deps.clock.nowIso(),
 						message: sanitizeErrorSummary(beaconRes.message),
 					});
-					return finishLive();
 				}
 
 				const beacon = beaconRes.beacon;
 				if (beacon.commitSha !== pin.commitSha) {
-					entry.liveBySha.set(pin.commitSha, {
+					return finishNonVerified({
 						status: 'verification-mismatch',
 						reasonCode: 'VERIFICATION_MISMATCH',
 						targetRepo: pin.targetRepo,
@@ -944,7 +986,6 @@ export class PublishWorkflowCoordinator {
 						verifiedAt: this.deps.clock.nowIso(),
 						message: `Live release beacon reports commit ${beacon.commitSha.slice(0, 8)}, expected ${pin.commitSha.slice(0, 8)}.`,
 					});
-					return finishLive();
 				}
 
 				let treeShaVerified = false;
@@ -960,7 +1001,7 @@ export class PublishWorkflowCoordinator {
 							return this.getDeploymentObservation();
 						}
 						if (remoteTreeSha !== beacon.treeSha) {
-							entry.liveBySha.set(pin.commitSha, {
+							return finishNonVerified({
 								status: 'verification-mismatch',
 								reasonCode: 'VERIFICATION_MISMATCH',
 								targetRepo: pin.targetRepo,
@@ -980,7 +1021,6 @@ export class PublishWorkflowCoordinator {
 								verifiedAt: this.deps.clock.nowIso(),
 								message: `Live release beacon tree hash ${beacon.treeSha.slice(0, 8)} does not match Git commit tree ${remoteTreeSha.slice(0, 8)}.`,
 							});
-							return finishLive();
 						}
 						expectedTreeSha = remoteTreeSha;
 						treeShaVerified = true;
@@ -988,7 +1028,7 @@ export class PublishWorkflowCoordinator {
 						if (!this.isObservationPinValid(pin)) {
 							return this.getDeploymentObservation();
 						}
-						entry.liveBySha.set(pin.commitSha, {
+						return finishNonVerified({
 							status: 'verification-mismatch',
 							reasonCode: 'VERIFICATION_MISMATCH',
 							targetRepo: pin.targetRepo,
@@ -1007,12 +1047,11 @@ export class PublishWorkflowCoordinator {
 							verifiedAt: this.deps.clock.nowIso(),
 							message: `Could not verify commit tree SHA against GitHub: ${sanitizeErrorSummary(error)}`,
 						});
-						return finishLive();
 					}
 				}
 
 				if (options?.expectedReleaseId !== undefined && beacon.releaseId !== options.expectedReleaseId) {
-					entry.liveBySha.set(pin.commitSha, {
+					return finishNonVerified({
 						status: 'verification-mismatch',
 						reasonCode: 'VERIFICATION_MISMATCH',
 						targetRepo: pin.targetRepo,
@@ -1032,7 +1071,6 @@ export class PublishWorkflowCoordinator {
 						verifiedAt: this.deps.clock.nowIso(),
 						message: 'Live release beacon releaseId did not match the expected release identifier.',
 					});
-					return finishLive();
 				}
 
 				if (!this.isObservationPinValid(pin) || layerA.environmentUrl === undefined) {
@@ -1060,29 +1098,116 @@ export class PublishWorkflowCoordinator {
 					verifiedAt,
 				};
 
-				entry.liveBySha.set(pin.commitSha, verifiedResult);
-				entry.lastVerifiedInSession = {
-					commitSha: pin.commitSha,
-					targetRepo: pin.targetRepo,
-					targetBranch: pin.targetBranch,
-					remotePath: pin.remotePath,
-					environment: layerA.environment,
-					siteOriginUrl: pin.siteOriginUrl,
-					siteBase: pin.siteBase,
-					beaconRelativePath,
-					environmentUrl: layerA.environmentUrl,
-					beaconUrl: beaconRes.beaconUrl,
-					verifiedAt,
-					...(beacon.releaseId !== undefined ? { releaseId: beacon.releaseId } : {}),
-					...(beacon.builtAt !== undefined ? { builtAt: beacon.builtAt } : {}),
-					treeShaVerified,
-				};
+				const currentRecord = this.state.context.existingRecord;
+				const currentProfile = this.state.context.profile;
+				const evidence = currentRecord !== null && currentProfile !== null
+					? toVerifiedLiveEvidence(verifiedResult, currentRecord, currentProfile)
+					: null;
 
-				return finishLive();
+				if (currentRecord === null || evidence === null) {
+					return finishNonVerified({
+						status: 'verification-mismatch',
+						reasonCode: 'VERIFICATION_MISMATCH',
+						targetRepo: pin.targetRepo,
+						expectedCommitSha: pin.commitSha,
+						environment: layerA.environment,
+						...(layerA.deploymentId !== undefined ? { deploymentId: layerA.deploymentId } : {}),
+						...(layerA.deploymentState !== undefined ? { deploymentState: layerA.deploymentState } : {}),
+						treeShaVerified: false,
+						verifiedAt,
+						message: 'Verified live result did not match local record or profile invariants.',
+					});
+				}
+
+				try {
+					const persistOutcome = await this.deps.indexService.persistVerifiedLiveIfCurrent({
+						localPath: currentRecord.localPath,
+						profileId: currentRecord.profileId,
+						expectedCommitSha: pin.commitSha,
+						expectedTargetRepo: currentRecord.targetRepo,
+						expectedTargetBranch: currentRecord.targetBranch,
+						expectedRemotePath: currentRecord.remotePath,
+						evidence,
+						historyEntryId: this.nextHistoryEntryId(currentRecord.history),
+						isStillCurrent: () => this.isObservationPinValid(pin),
+					});
+					if (persistOutcome.status === 'skipped-stale' || !this.isObservationPinValid(pin)) {
+						if (this.activeLiveInFlight?.pinKey === pinKey) {
+							this.activeLiveInFlight = null;
+						}
+						return this.getDeploymentObservation();
+					}
+
+					const persistedEvidence = persistOutcome.record.lastVerifiedLive ?? evidence;
+					// Silently patch existingRecord without emitting workflow state (avoids full view re-render / scroll reset).
+					this.state = {
+						...this.state,
+						context: {
+							...this.state.context,
+							existingRecord: persistOutcome.record,
+						},
+					};
+					this.lastObservationFingerprint = computeObservationFingerprint(this.state);
+
+					entry.liveBySha.set(pin.commitSha, {
+						...verifiedResult,
+						verifiedAt: persistedEvidence.verifiedAt,
+					});
+					entry.lastVerifiedEvidence = persistedEvidence;
+					entry.lastVerifiedInSession = {
+						commitSha: pin.commitSha,
+						targetRepo: pin.targetRepo,
+						targetBranch: pin.targetBranch,
+						remotePath: pin.remotePath,
+						environment: layerA.environment,
+						siteOriginUrl: pin.siteOriginUrl,
+						siteBase: pin.siteBase,
+						beaconRelativePath,
+						environmentUrl: layerA.environmentUrl,
+						beaconUrl: beaconRes.beaconUrl,
+						verifiedAt: persistedEvidence.verifiedAt,
+						...(beacon.releaseId !== undefined ? { releaseId: beacon.releaseId } : {}),
+						...(beacon.builtAt !== undefined ? { builtAt: beacon.builtAt } : {}),
+						treeShaVerified,
+					};
+					entry.persistenceStatus = 'persisted';
+					entry.persistenceWarning = null;
+					return finishLive();
+				} catch (error: unknown) {
+					if (!this.isObservationPinValid(pin)) {
+						if (this.activeLiveInFlight?.pinKey === pinKey) {
+							this.activeLiveInFlight = null;
+						}
+						return this.getDeploymentObservation();
+					}
+					entry.liveBySha.set(pin.commitSha, verifiedResult);
+					entry.lastVerifiedEvidence = evidence;
+					entry.lastVerifiedInSession = {
+						commitSha: pin.commitSha,
+						targetRepo: pin.targetRepo,
+						targetBranch: pin.targetBranch,
+						remotePath: pin.remotePath,
+						environment: layerA.environment,
+						siteOriginUrl: pin.siteOriginUrl,
+						siteBase: pin.siteBase,
+						beaconRelativePath,
+						environmentUrl: layerA.environmentUrl,
+						beaconUrl: beaconRes.beaconUrl,
+						verifiedAt,
+						...(beacon.releaseId !== undefined ? { releaseId: beacon.releaseId } : {}),
+						...(beacon.builtAt !== undefined ? { builtAt: beacon.builtAt } : {}),
+						treeShaVerified,
+					};
+					entry.persistenceStatus = 'failed';
+					entry.persistenceWarning = sanitizeErrorSummary(error);
+					return finishLive();
+				}
 			} catch (error: unknown) {
 				if (!this.isObservationPinValid(pin)) {
 					return this.getDeploymentObservation();
 				}
+				entry.persistenceStatus = 'idle';
+				entry.persistenceWarning = null;
 				entry.liveBySha.set(pin.commitSha, {
 					status: 'unavailable',
 					reasonCode: 'UNAVAILABLE',
@@ -1388,14 +1513,53 @@ export class PublishWorkflowCoordinator {
 			);
 
 			if ('recoveredBaseline' in remoteSync && remoteSync.recoveredBaseline !== undefined) {
-				await this.deps.indexService.upsertRecord(remoteSync.recoveredBaseline.updatedRecord);
-				effectiveRecord = remoteSync.recoveredBaseline.updatedRecord;
+				const rb = remoteSync.recoveredBaseline;
+				const historyEntry: PublicationHistoryEntryV2 = rb.kind === 'pr-merged'
+					? {
+						entryId: this.nextHistoryEntryId(rb.updatedRecord.history),
+						kind: 'pr-merged',
+						source: 'sync-check',
+						recordedAt: rb.updatedRecord.updatedAt,
+						targetRepo: rb.updatedRecord.targetRepo,
+						targetBranch: rb.updatedRecord.targetBranch,
+						remotePath: rb.updatedRecord.remotePath,
+						commitSha: rb.mergedCommitSha,
+						blobSha: rb.promotedMergedBlobSha,
+						snapshotHash: null,
+						prNumber: rb.prNumber,
+						prBranch: rb.prBranch,
+						intentId: null,
+						postMergeDrift: rb.postMergeDrift,
+						submittedMismatch: rb.submittedMismatch,
+					}
+					: {
+						entryId: this.nextHistoryEntryId(rb.updatedRecord.history),
+						kind: 'pr-closed',
+						source: 'sync-check',
+						recordedAt: rb.updatedRecord.updatedAt,
+						targetRepo: rb.updatedRecord.targetRepo,
+						targetBranch: rb.updatedRecord.targetBranch,
+						remotePath: rb.updatedRecord.remotePath,
+						commitSha: rb.prHeadSha,
+						blobSha: null,
+						snapshotHash: null,
+						prNumber: rb.prNumber,
+						prBranch: rb.prBranch,
+						intentId: null,
+					};
+				const recordWithHistory: PublicationIndexRecordV2 = {
+					...rb.updatedRecord,
+					history: appendHistoryEntry(rb.updatedRecord.history, historyEntry),
+				};
+				await this.deps.indexService.upsertRecord(recordWithHistory);
+				effectiveRecord = recordWithHistory;
 				const refreshedBaseline = effectiveRecord.lastSubmittedBlobSha ?? effectiveRecord.lastMergedBlobSha ?? null;
 				context = {
 					...context,
 					existingRecord: effectiveRecord,
 					sourceChangedFromBaseline: refreshedBaseline !== null && processedContent.noteGitBlobSha1 !== refreshedBaseline,
 					baselineShaShort: refreshedBaseline ? refreshedBaseline.slice(0, 8) : null,
+					syncAdvisory: rb.advisoryMessage,
 				};
 			}
 
@@ -1643,7 +1807,15 @@ export class PublishWorkflowCoordinator {
 			review.processedContent.targetNotePath,
 			...review.processedAssets.map((asset) => asset.targetRepoPath),
 		];
-		const advisories = review.diagnostics.filter((diag) => diag.severity === 'advisory');
+		const advisories: PreflightDiagnosticItem[] = review.diagnostics.filter((diag) => diag.severity === 'advisory');
+		if (review.remoteSync.kind === 'ready-direct' && review.remoteSync.openPrAdvisory !== undefined) {
+			advisories.push({
+				source: 'sync',
+				code: 'OPEN_PR_ADVISORY',
+				severity: 'advisory',
+				message: review.remoteSync.openPrAdvisory,
+			});
+		}
 		const summary: PublishConfirmationSummary = {
 			session,
 			actionLabel,
@@ -1821,7 +1993,7 @@ export class PublishWorkflowCoordinator {
 			baseCommitSha,
 		};
 
-		const baselineRecord: PublicationIndexRecordV1 = context.existingRecord ?? {
+		const baselineRecord: PublicationIndexRecordV2 = context.existingRecord ?? {
 			localPath: sourcePath,
 			profileId: profile.profileId,
 			targetRepo: profile.targetRepo,
@@ -1834,9 +2006,11 @@ export class PublishWorkflowCoordinator {
 			prBranch: null,
 			prHeadSha: null,
 			updatedAt: this.deps.clock.nowIso(),
+			lastVerifiedLive: null,
+			history: [],
 		};
 
-		let persistedWithWal: PublicationIndexRecordV1;
+		let persistedWithWal: PublicationIndexRecordV2;
 		try {
 			persistedWithWal = await this.deps.indexService.setPendingPublish(
 				sourcePath,
@@ -1932,6 +2106,7 @@ export class PublishWorkflowCoordinator {
 			persistedWithWal,
 			pendingIntent,
 			publishResult,
+			existingOpenPr !== null,
 		);
 	}
 
@@ -2004,7 +2179,7 @@ export class PublishWorkflowCoordinator {
 			pendingPublish,
 		});
 
-		const baseRecord: PublicationIndexRecordV1 = context.existingRecord ?? {
+		const baseRecord: PublicationIndexRecordV2 = context.existingRecord ?? {
 			localPath: sourcePath,
 			profileId: profile.profileId,
 			targetRepo: pendingPublish.targetRepo,
@@ -2017,10 +2192,12 @@ export class PublishWorkflowCoordinator {
 			prBranch: pendingPublish.prBranch,
 			prHeadSha: null,
 			updatedAt: this.deps.clock.nowIso(),
+			lastVerifiedLive: null,
+			history: [],
 			pendingPublish,
 		};
 
-		const recordWithPending: PublicationIndexRecordV1 = {
+		const recordWithPending: PublicationIndexRecordV2 = {
 			...baseRecord,
 			pendingPublish,
 		};
@@ -2046,6 +2223,7 @@ export class PublishWorkflowCoordinator {
 			outcome.status === 'committed-and-merged'
 			|| outcome.status === 'pr-open'
 			|| outcome.status === 'pr-merged'
+			|| outcome.status === 'pr-closed-unmerged'
 			|| outcome.status === 'not-found-cleared'
 		) {
 			const postMismatch = await this.verifyLiveProfileMatchesPending(
@@ -2069,8 +2247,27 @@ export class PublishWorkflowCoordinator {
 			}
 		}
 
+		const safePendingIntentId = isSafeHistoryIntentId(pendingPublish.intentId)
+			? pendingPublish.intentId
+			: null;
+
 		switch (outcome.status) {
 			case 'committed-and-merged': {
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(recordWithPending.history),
+					kind: 'committed-direct',
+					source: 'auto-reconcile',
+					recordedAt: outcome.updatedAt,
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+					remotePath: pendingPublish.remotePath,
+					commitSha: outcome.commitSha,
+					blobSha: outcome.blobSha,
+					snapshotHash: pendingPublish.snapshotHash,
+					prNumber: null,
+					prBranch: null,
+					intentId: safePendingIntentId,
+				};
 				const nextRecord = buildRecordWithoutPending(recordWithPending, {
 					remotePath: pendingPublish.remotePath,
 					lastMergedBlobSha: outcome.blobSha,
@@ -2080,6 +2277,7 @@ export class PublishWorkflowCoordinator {
 					prBranch: null,
 					prHeadSha: null,
 					updatedAt: outcome.updatedAt,
+					history: appendHistoryEntry(recordWithPending.history, historyEntry),
 				});
 				const persisted = await this.persistReconciledRecord(
 					nextRecord,
@@ -2105,6 +2303,21 @@ export class PublishWorkflowCoordinator {
 				});
 			}
 			case 'pr-open': {
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(recordWithPending.history),
+					kind: recordWithPending.lastPrNumber === outcome.prNumber ? 'pr-updated' : 'pr-opened',
+					source: 'auto-reconcile',
+					recordedAt: outcome.updatedAt,
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+					remotePath: pendingPublish.remotePath,
+					commitSha: outcome.prHeadSha,
+					blobSha: outcome.blobSha,
+					snapshotHash: pendingPublish.snapshotHash,
+					prNumber: outcome.prNumber,
+					prBranch: outcome.prBranch,
+					intentId: safePendingIntentId,
+				};
 				const nextRecord = buildRecordWithoutPending(recordWithPending, {
 					remotePath: pendingPublish.remotePath,
 					lastSubmittedBlobSha: outcome.blobSha,
@@ -2113,6 +2326,7 @@ export class PublishWorkflowCoordinator {
 					prBranch: outcome.prBranch,
 					prHeadSha: outcome.prHeadSha,
 					updatedAt: outcome.updatedAt,
+					history: appendHistoryEntry(recordWithPending.history, historyEntry),
 				});
 				const persisted = await this.persistReconciledRecord(
 					nextRecord,
@@ -2138,6 +2352,22 @@ export class PublishWorkflowCoordinator {
 				});
 			}
 			case 'pr-merged': {
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(recordWithPending.history),
+					kind: 'pr-merged',
+					source: 'auto-reconcile',
+					recordedAt: outcome.updatedAt,
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+					remotePath: pendingPublish.remotePath,
+					commitSha: outcome.commitSha,
+					blobSha: outcome.blobSha,
+					snapshotHash: pendingPublish.snapshotHash,
+					prNumber: outcome.prNumber,
+					prBranch: outcome.prBranch ?? pendingPublish.prBranch,
+					intentId: safePendingIntentId,
+					submittedMismatch: outcome.blobSha !== pendingPublish.expectedBlobSha,
+				};
 				const nextRecord = buildRecordWithoutPending(recordWithPending, {
 					remotePath: pendingPublish.remotePath,
 					lastMergedBlobSha: outcome.blobSha,
@@ -2147,6 +2377,7 @@ export class PublishWorkflowCoordinator {
 					prBranch: null,
 					prHeadSha: null,
 					updatedAt: outcome.updatedAt,
+					history: appendHistoryEntry(recordWithPending.history, historyEntry),
 				});
 				const persisted = await this.persistReconciledRecord(
 					nextRecord,
@@ -2171,7 +2402,97 @@ export class PublishWorkflowCoordinator {
 					},
 				});
 			}
+			case 'pr-closed-unmerged': {
+				const shouldClearLastCommitSha = recordWithPending.lastMergedBlobSha === null
+					|| recordWithPending.lastCommitSha === recordWithPending.prHeadSha
+					|| (outcome.prHeadSha !== null && recordWithPending.lastCommitSha === outcome.prHeadSha)
+					|| recordWithPending.prHeadSha === null;
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(recordWithPending.history),
+					kind: 'pr-closed',
+					source: 'auto-reconcile',
+					recordedAt: outcome.updatedAt,
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+					remotePath: pendingPublish.remotePath,
+					commitSha: outcome.prHeadSha,
+					blobSha: null,
+					snapshotHash: pendingPublish.snapshotHash,
+					prNumber: outcome.prNumber,
+					prBranch: outcome.prBranch ?? pendingPublish.prBranch,
+					intentId: safePendingIntentId,
+				};
+				const nextRecord = buildRecordWithoutPending(recordWithPending, {
+					remotePath: pendingPublish.remotePath,
+					lastSubmittedBlobSha: recordWithPending.lastMergedBlobSha,
+					lastCommitSha: shouldClearLastCommitSha ? null : recordWithPending.lastCommitSha,
+					lastPrNumber: null,
+					prBranch: null,
+					prHeadSha: null,
+					updatedAt: outcome.updatedAt,
+					history: appendHistoryEntry(recordWithPending.history, historyEntry),
+				});
+				const persisted = await this.persistReconciledRecord(
+					nextRecord,
+					context,
+					sourcePath,
+					pendingPublish,
+					`Pull request #${outcome.prNumber} was closed without merging on GitHub`,
+				);
+				if (!persisted.ok) {
+					return persisted.state;
+				}
+				const advisory = `Pull request #${outcome.prNumber} was closed without merging. Pending publish lock and stale pull request tracking were cleared; refresh pre-flight before publishing again.`;
+				return this.emit({
+					kind: 'error',
+					context: withUpdatedRecord({ ...context, syncAdvisory: advisory }, nextRecord),
+					sourcePath,
+					summary: outcome.reason,
+					unchangedMessage: advisory,
+					retryable: true,
+				});
+			}
 			case 'not-found-cleared': {
+				if (safePendingIntentId !== null) {
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(recordWithPending.history),
+						kind: 'reconciled-not-landed',
+						source: 'auto-reconcile',
+						recordedAt: outcome.updatedAt,
+						targetRepo: pendingPublish.targetRepo,
+						targetBranch: pendingPublish.targetBranch,
+						remotePath: pendingPublish.remotePath,
+						commitSha: null,
+						blobSha: null,
+						snapshotHash: pendingPublish.snapshotHash,
+						prNumber: recordWithPending.lastPrNumber,
+						prBranch: pendingPublish.prBranch,
+						intentId: safePendingIntentId,
+					};
+					const nextRecord = buildRecordWithoutPending(recordWithPending, {
+						remotePath: recordWithPending.remotePath,
+						updatedAt: outcome.updatedAt,
+						history: appendHistoryEntry(recordWithPending.history, historyEntry),
+					});
+					const persisted = await this.persistReconciledRecord(
+						nextRecord,
+						context,
+						sourcePath,
+						pendingPublish,
+						'No matching commit landed on GitHub',
+					);
+					if (!persisted.ok) {
+						return persisted.state;
+					}
+					return this.emit({
+						kind: 'error',
+						context: withUpdatedRecord(context, nextRecord),
+						sourcePath,
+						summary: outcome.reason,
+						unchangedMessage: 'Pending publish lock was cleared safely because no matching remote commit landed.',
+						retryable: true,
+					});
+				}
 				try {
 					const cleared = await this.deps.indexService.clearPendingPublish(sourcePath, profile.profileId);
 					return this.emit({
@@ -2320,7 +2641,10 @@ export class PublishWorkflowCoordinator {
 		}
 
 		const verifiedBlobSha = verification.blobSha;
-		const existingBase: PublicationIndexRecordV1 = context.existingRecord ?? {
+		const safePendingIntentId = isSafeHistoryIntentId(pendingPublish.intentId)
+			? pendingPublish.intentId
+			: null;
+		const existingBase: PublicationIndexRecordV2 = context.existingRecord ?? {
 			localPath: sourcePath,
 			profileId: profile.profileId,
 			targetRepo: pendingPublish.targetRepo,
@@ -2333,10 +2657,28 @@ export class PublishWorkflowCoordinator {
 			prBranch: pendingPublish.prBranch,
 			prHeadSha: null,
 			updatedAt: this.deps.clock.nowIso(),
+			lastVerifiedLive: null,
+			history: [],
 		};
 
-		let nextRecord: PublicationIndexRecordV1;
+		let nextRecord: PublicationIndexRecordV2;
 		if (pendingPublish.publishMode === 'direct') {
+			const nowIso = this.deps.clock.nowIso();
+			const historyEntry: PublicationHistoryEntryV2 = {
+				entryId: this.nextHistoryEntryId(existingBase.history),
+				kind: 'committed-direct',
+				source: 'manual-bind',
+				recordedAt: nowIso,
+				targetRepo: pendingPublish.targetRepo,
+				targetBranch: pendingPublish.targetBranch,
+				remotePath: pendingPublish.remotePath,
+				commitSha: verification.commitSha,
+				blobSha: verifiedBlobSha,
+				snapshotHash: pendingPublish.snapshotHash,
+				prNumber: null,
+				prBranch: null,
+				intentId: safePendingIntentId,
+			};
 			nextRecord = {
 				...buildRecordWithoutPending(existingBase, {
 					remotePath: pendingPublish.remotePath,
@@ -2346,7 +2688,8 @@ export class PublishWorkflowCoordinator {
 					lastPrNumber: null,
 					prBranch: null,
 					prHeadSha: null,
-					updatedAt: this.deps.clock.nowIso(),
+					updatedAt: nowIso,
+					history: appendHistoryEntry(existingBase.history, historyEntry),
 				}),
 				targetRepo: pendingPublish.targetRepo,
 				targetBranch: pendingPublish.targetBranch,
@@ -2366,6 +2709,23 @@ export class PublishWorkflowCoordinator {
 						actionError: `Merged pull request #${associatedPr.prNumber} did not provide a verifiable merge commit and blob SHA.`,
 					});
 				}
+				const nowIso = this.deps.clock.nowIso();
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(existingBase.history),
+					kind: 'pr-merged',
+					source: 'manual-bind',
+					recordedAt: nowIso,
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+					remotePath: pendingPublish.remotePath,
+					commitSha: associatedPr.mergeCommitSha,
+					blobSha: associatedPr.mergedBlobSha,
+					snapshotHash: pendingPublish.snapshotHash,
+					prNumber: associatedPr.prNumber,
+					prBranch: associatedPr.headRef,
+					intentId: safePendingIntentId,
+					submittedMismatch: associatedPr.mergedBlobSha !== pendingPublish.expectedBlobSha,
+				};
 				nextRecord = {
 					...buildRecordWithoutPending(existingBase, {
 						remotePath: pendingPublish.remotePath,
@@ -2375,12 +2735,29 @@ export class PublishWorkflowCoordinator {
 						lastPrNumber: null,
 						prBranch: null,
 						prHeadSha: null,
-						updatedAt: this.deps.clock.nowIso(),
+						updatedAt: nowIso,
+						history: appendHistoryEntry(existingBase.history, historyEntry),
 					}),
 					targetRepo: pendingPublish.targetRepo,
 					targetBranch: pendingPublish.targetBranch,
 				};
 			} else if (associatedPr.state === 'open') {
+				const nowIso = this.deps.clock.nowIso();
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(existingBase.history),
+					kind: existingBase.lastPrNumber === associatedPr.prNumber ? 'pr-updated' : 'pr-opened',
+					source: 'manual-bind',
+					recordedAt: nowIso,
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+					remotePath: pendingPublish.remotePath,
+					commitSha: verification.commitSha,
+					blobSha: verifiedBlobSha,
+					snapshotHash: pendingPublish.snapshotHash,
+					prNumber: associatedPr.prNumber,
+					prBranch: associatedPr.headRef,
+					intentId: safePendingIntentId,
+				};
 				nextRecord = {
 					...buildRecordWithoutPending(existingBase, {
 						remotePath: pendingPublish.remotePath,
@@ -2389,7 +2766,8 @@ export class PublishWorkflowCoordinator {
 						lastPrNumber: associatedPr.prNumber,
 						prBranch: associatedPr.headRef,
 						prHeadSha: verification.commitSha,
-						updatedAt: this.deps.clock.nowIso(),
+						updatedAt: nowIso,
+						history: appendHistoryEntry(existingBase.history, historyEntry),
 					}),
 					targetRepo: pendingPublish.targetRepo,
 					targetBranch: pendingPublish.targetBranch,
@@ -2470,7 +2848,36 @@ export class PublishWorkflowCoordinator {
 		}
 
 		try {
-			const updated = await this.deps.indexService.clearPendingPublish(sourcePath, profile.profileId);
+			const safePendingIntentId = isSafeHistoryIntentId(pendingPublish.intentId)
+				? pendingPublish.intentId
+				: null;
+			let updated: PublicationIndexRecordV2 | null;
+			if (context.existingRecord !== null && safePendingIntentId !== null) {
+				const nowIso = this.deps.clock.nowIso();
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(context.existingRecord.history),
+					kind: 'reconciled-not-landed',
+					source: 'manual-not-landed',
+					recordedAt: nowIso,
+					targetRepo: context.existingRecord.targetRepo,
+					targetBranch: context.existingRecord.targetBranch,
+					remotePath: context.existingRecord.remotePath,
+					commitSha: null,
+					blobSha: null,
+					snapshotHash: pendingPublish.snapshotHash,
+					prNumber: context.existingRecord.lastPrNumber,
+					prBranch: context.existingRecord.prBranch,
+					intentId: safePendingIntentId,
+				};
+				updated = buildRecordWithoutPending(context.existingRecord, {
+					remotePath: context.existingRecord.remotePath,
+					updatedAt: nowIso,
+					history: appendHistoryEntry(context.existingRecord.history, historyEntry),
+				});
+				await this.deps.indexService.upsertRecord(updated);
+			} else {
+				updated = await this.deps.indexService.clearPendingPublish(sourcePath, profile.profileId);
+			}
 			return this.emit({
 				kind: 'idle',
 				context: withUpdatedRecord(context, updated),
@@ -2577,12 +2984,31 @@ export class PublishWorkflowCoordinator {
 		sourcePath: PosixRelativePath,
 		profile: AstroSiteProfileV1,
 		context: WorkflowContextSummary,
-		recordWithWal: PublicationIndexRecordV1,
+		recordWithWal: PublicationIndexRecordV2,
 		pendingIntent: PendingPublishIntentV1,
 		publishResult: PublishExecutionResult,
+		isUpdatingExistingPr: boolean,
 	): Promise<WorkflowViewState> {
+		const safePendingIntentId = isSafeHistoryIntentId(pendingIntent.intentId)
+			? pendingIntent.intentId
+			: null;
 		switch (publishResult.status) {
 			case 'succeeded-direct': {
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(recordWithWal.history),
+					kind: 'committed-direct',
+					source: 'publish',
+					recordedAt: publishResult.updatedAt,
+					targetRepo: pendingIntent.targetRepo,
+					targetBranch: pendingIntent.targetBranch,
+					remotePath: pendingIntent.remotePath,
+					commitSha: publishResult.commitSha,
+					blobSha: publishResult.publishedBlobSha,
+					snapshotHash: pendingIntent.snapshotHash,
+					prNumber: null,
+					prBranch: null,
+					intentId: safePendingIntentId,
+				};
 				const nextRecord = buildRecordWithoutPending(recordWithWal, {
 					remotePath: pendingIntent.remotePath,
 					lastMergedBlobSha: publishResult.publishedBlobSha,
@@ -2592,6 +3018,7 @@ export class PublishWorkflowCoordinator {
 					prBranch: null,
 					prHeadSha: null,
 					updatedAt: publishResult.updatedAt,
+					history: appendHistoryEntry(recordWithWal.history, historyEntry),
 				});
 				try {
 					await this.deps.indexService.upsertRecord(nextRecord);
@@ -2600,6 +3027,8 @@ export class PublishWorkflowCoordinator {
 						error,
 						context,
 						sourcePath,
+						recordWithWal,
+						pendingIntent,
 						`GitHub direct commit ${publishResult.commitSha.slice(0, 8)} succeeded, but saving the updated publication index failed.`,
 					);
 				}
@@ -2621,6 +3050,21 @@ export class PublishWorkflowCoordinator {
 			}
 			case 'succeeded-pr': {
 				// PR submission must NEVER advance lastMergedBlobSha before merge is verified.
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(recordWithWal.history),
+					kind: isUpdatingExistingPr ? 'pr-updated' : 'pr-opened',
+					source: 'publish',
+					recordedAt: publishResult.updatedAt,
+					targetRepo: pendingIntent.targetRepo,
+					targetBranch: pendingIntent.targetBranch,
+					remotePath: pendingIntent.remotePath,
+					commitSha: publishResult.commitSha,
+					blobSha: publishResult.publishedBlobSha,
+					snapshotHash: pendingIntent.snapshotHash,
+					prNumber: publishResult.prNumber,
+					prBranch: publishResult.prBranch,
+					intentId: safePendingIntentId,
+				};
 				const nextRecord = buildRecordWithoutPending(recordWithWal, {
 					remotePath: pendingIntent.remotePath,
 					lastSubmittedBlobSha: publishResult.publishedBlobSha,
@@ -2629,6 +3073,7 @@ export class PublishWorkflowCoordinator {
 					prBranch: publishResult.prBranch,
 					prHeadSha: publishResult.prHeadSha,
 					updatedAt: publishResult.updatedAt,
+					history: appendHistoryEntry(recordWithWal.history, historyEntry),
 				});
 				try {
 					await this.deps.indexService.upsertRecord(nextRecord);
@@ -2637,6 +3082,8 @@ export class PublishWorkflowCoordinator {
 						error,
 						context,
 						sourcePath,
+						recordWithWal,
+						pendingIntent,
 						`GitHub pull request #${publishResult.prNumber} succeeded, but saving the updated publication index failed.`,
 					);
 				}
@@ -2715,6 +3162,8 @@ export class PublishWorkflowCoordinator {
 						error,
 						context,
 						sourcePath,
+						recordWithWal,
+						pendingIntent,
 						`Remote ref conflict occurred (${publishResult.reason}) and clearing the local pending lock failed.`,
 					);
 				}
@@ -2735,6 +3184,8 @@ export class PublishWorkflowCoordinator {
 						error,
 						context,
 						sourcePath,
+						recordWithWal,
+						pendingIntent,
 						`Publish failed (${publishResult.summary}) and clearing the local pending lock failed.`,
 					);
 				}
@@ -2751,7 +3202,7 @@ export class PublishWorkflowCoordinator {
 	private async verifyLiveProfileMatchesPending(
 		loadedProfile: AstroSiteProfileV1,
 		pendingPublish: PendingPublishIntentV1,
-		existingRecord: PublicationIndexRecordV1 | null,
+		existingRecord: PublicationIndexRecordV2 | null,
 		actionLabel: string,
 	): Promise<string | null> {
 		let liveProfile: AstroSiteProfileV1 | null;
@@ -2791,7 +3242,7 @@ export class PublishWorkflowCoordinator {
 	}
 
 	private async persistReconciledRecord(
-		nextRecord: PublicationIndexRecordV1,
+		nextRecord: PublicationIndexRecordV2,
 		context: WorkflowContextSummary,
 		sourcePath: PosixRelativePath,
 		pendingPublish: PendingPublishIntentV1,
@@ -2847,24 +3298,31 @@ export class PublishWorkflowCoordinator {
 		error: unknown,
 		context: WorkflowContextSummary,
 		sourcePath: PosixRelativePath,
+		recordWithWal: PublicationIndexRecordV2,
+		pendingIntent: PendingPublishIntentV1,
 		remoteOutcomeHint: string,
 	): WorkflowViewState {
+		const walContext = withUpdatedRecord(context, recordWithWal);
+		const pending = recordWithWal.pendingPublish ?? pendingIntent;
 		if (error instanceof IndexCorruptedError) {
 			return this.emit({
 				kind: 'index-corrupted',
-				context,
+				context: walContext,
 				primaryError: error.primaryError,
 				backupError: error.backupError,
 				actionError: remoteOutcomeHint,
 			});
 		}
 		return this.emit({
-			kind: 'error',
-			context,
+			kind: 'reconciliation-required',
+			context: walContext,
 			sourcePath,
-			summary: sanitizeErrorSummary(error),
-			unchangedMessage: remoteOutcomeHint,
-			retryable: true,
+			pendingPublish: pending,
+			reason: remoteOutcomeHint,
+			historyUrl: buildHistoryUrl(pending),
+			pagesFetched: 0,
+			commitsScanned: 0,
+			actionError: `${remoteOutcomeHint} ${sanitizeErrorSummary(error)}`,
 		});
 	}
 
@@ -2900,7 +3358,7 @@ export class PublishWorkflowCoordinator {
 
 		try {
 			const indexStatus = await this.deps.indexService.loadWithStatus();
-			let existingRecord: PublicationIndexRecordV1 | null = null;
+			let existingRecord: PublicationIndexRecordV2 | null = null;
 			if (sourcePath !== null && profile !== null) {
 				existingRecord = await this.deps.indexService.getRecord(sourcePath, profile.profileId);
 			}
@@ -2928,6 +3386,7 @@ export class PublishWorkflowCoordinator {
 					recoveredFromBackup: indexStatus.recoveredFromBackup,
 					sourceChangedFromBaseline,
 					baselineShaShort: baselineSha ? baselineSha.slice(0, 8) : null,
+					syncAdvisory: null,
 				},
 			};
 		} catch (error: unknown) {
@@ -2944,6 +3403,7 @@ export class PublishWorkflowCoordinator {
 						recoveredFromBackup: false,
 						sourceChangedFromBaseline: false,
 						baselineShaShort: null,
+						syncAdvisory: null,
 					},
 				};
 			}
@@ -2954,7 +3414,7 @@ export class PublishWorkflowCoordinator {
 	private async detectFastSourceChange(
 		sourcePath: PosixRelativePath,
 		profile: AstroSiteProfileV1,
-		existingRecord: PublicationIndexRecordV1,
+		existingRecord: PublicationIndexRecordV2,
 		baselineSha: GitBlobSha1,
 	): Promise<boolean> {
 		try {
@@ -3030,10 +3490,20 @@ export class PublishWorkflowCoordinator {
 			entry = {
 				ciBySha: new Map(),
 				liveBySha: new Map(),
+				persistenceStatus: 'idle',
+				persistenceWarning: null,
 			};
 			this.observationMap.set(recordKey, entry);
 		}
 		return entry;
+	}
+
+	private nextHistoryEntryId(existingHistory: readonly PublicationHistoryEntryV2[]): string {
+		const candidate = this.uuidFactory();
+		if (isValidReleaseId(candidate) && !existingHistory.some((item) => item.entryId === candidate)) {
+			return candidate;
+		}
+		return crypto.randomUUID();
 	}
 
 	private currentInFlightPinKey(
@@ -3071,6 +3541,8 @@ export class PublishWorkflowCoordinator {
 			|| rec.targetBranch !== lastVerified.targetBranch
 			|| rec.remotePath !== lastVerified.remotePath
 			|| profile === null
+			|| profile.targetRepo !== lastVerified.targetRepo
+			|| profile.targetBranch !== lastVerified.targetBranch
 			|| profile.siteBase !== lastVerified.siteBase
 			|| dv?.enabled !== true
 			|| dv.siteOriginUrl !== lastVerified.siteOriginUrl
@@ -3081,7 +3553,7 @@ export class PublishWorkflowCoordinator {
 
 	private captureObservationPin(
 		profile: AstroSiteProfileV1,
-		record: PublicationIndexRecordV1,
+		record: PublicationIndexRecordV2,
 		target: { readonly kind: 'merged-commit' | 'pr-head'; readonly commitSha: GitCommitSha1 },
 	): ObservationPin {
 		const dv = profile.deploymentVerification;
@@ -3164,7 +3636,7 @@ export class PublishWorkflowCoordinator {
 }
 
 function buildRecordWithoutPending(
-	base: PublicationIndexRecordV1,
+	base: PublicationIndexRecordV2,
 	updates: {
 		readonly remotePath: PosixRelativePath;
 		readonly lastMergedBlobSha?: GitBlobSha1 | null;
@@ -3173,9 +3645,11 @@ function buildRecordWithoutPending(
 		readonly lastPrNumber?: number | null;
 		readonly prBranch?: string | null;
 		readonly prHeadSha?: GitCommitSha1 | null;
-		readonly updatedAt: PublicationIndexRecordV1['updatedAt'];
+		readonly updatedAt: PublicationIndexRecordV2['updatedAt'];
+		readonly lastVerifiedLive?: VerifiedLiveEvidenceV2 | null;
+		readonly history?: readonly PublicationHistoryEntryV2[];
 	},
-): PublicationIndexRecordV1 {
+): PublicationIndexRecordV2 {
 	return {
 		localPath: base.localPath,
 		profileId: base.profileId,
@@ -3194,12 +3668,14 @@ function buildRecordWithoutPending(
 		...(Object.prototype.hasOwnProperty.call(base, 'optionalAnchorId')
 			? { optionalAnchorId: base.optionalAnchorId }
 			: {}),
+		lastVerifiedLive: updates.lastVerifiedLive !== undefined ? updates.lastVerifiedLive : base.lastVerifiedLive,
+		history: updates.history !== undefined ? updates.history : base.history,
 	};
 }
 
 function withUpdatedRecord(
 	context: WorkflowContextSummary,
-	record: PublicationIndexRecordV1 | null,
+	record: PublicationIndexRecordV2 | null,
 ): WorkflowContextSummary {
 	return {
 		...context,

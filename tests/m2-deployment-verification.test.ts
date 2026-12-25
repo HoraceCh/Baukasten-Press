@@ -51,8 +51,8 @@ import {
 	indexRecordKey,
 	parsePublicationIndexFileV1,
 	type PendingPublishIntentV1,
-	type PublicationIndexFileV1,
-	type PublicationIndexRecordV1,
+	type PublicationIndexFileV2,
+	type PublicationIndexRecordV2,
 } from '../src/contracts/publication-index';
 import {
 	BEACON_MAX_RESPONSE_BYTES,
@@ -167,7 +167,7 @@ function makeProfile(overrides: Partial<AstroSiteProfileV1> = {}): AstroSiteProf
 	return parsed.value;
 }
 
-function makeRecord(overrides: Partial<PublicationIndexRecordV1> = {}): PublicationIndexRecordV1 {
+function makeRecord(overrides: Partial<PublicationIndexRecordV2> = {}): PublicationIndexRecordV2 {
 	return {
 		localPath: asPosixRelativePath('Notes/Post.md'),
 		profileId: 'default-astro',
@@ -181,6 +181,8 @@ function makeRecord(overrides: Partial<PublicationIndexRecordV1> = {}): Publicat
 		prBranch: null,
 		prHeadSha: null,
 		updatedAt: T0,
+		lastVerifiedLive: null,
+		history: [],
 		...overrides,
 	};
 }
@@ -287,7 +289,7 @@ class MemoryIndexStorage implements IndexStoragePort {
 
 function makeCoordinatorHarness(options: {
 	profile: AstroSiteProfileV1;
-	record?: PublicationIndexRecordV1 | null;
+	record?: PublicationIndexRecordV2 | null;
 	noteText?: string;
 	httpHandler?: (req: HttpRequestOptions) => Promise<HttpResponseData> | HttpResponseData;
 	beaconHandler?: ReleaseBeaconTransportPort['fetchBeacon'];
@@ -303,9 +305,9 @@ function makeCoordinatorHarness(options: {
 	const siteProfileService = new SiteProfileService(profileStore, secretStore);
 
 	const storage = new MemoryIndexStorage();
-	const indexFile: PublicationIndexFileV1 = options.record
+	const indexFile: PublicationIndexFileV2 = options.record
 		? {
-			schemaVersion: 1,
+			schemaVersion: 2,
 			records: {
 				[indexRecordKey(options.record.localPath, options.record.profileId)]: options.record,
 			},
@@ -1166,15 +1168,23 @@ test('Coordinator: Layer A + Layer B minimal/full verification, tree/commit/rele
 	await harness.coordinator.selectNote(harness.notePath);
 	const initialWrites = harness.storage.writeCount;
 
-	// Minimal beacon passes with treeShaVerified: false and zero publication-index writes.
+	// Minimal beacon passes with treeShaVerified: false and persists durable v2 evidence + history entry.
 	const minimalSnap = await harness.coordinator.verifyLiveDeployment();
 	assert.equal(minimalSnap.live.state, 'loaded');
 	assert.equal(minimalSnap.live.result?.status, 'verified-live');
 	assert.equal(minimalSnap.live.result?.treeShaVerified, false);
 	assert.equal(minimalSnap.lastVerifiedInSession?.commitSha, SHA_A);
+	assert.equal(minimalSnap.lastVerifiedLive?.commitSha, SHA_A);
+	assert.equal(minimalSnap.verifiedSource, 'persisted');
+	assert.equal(minimalSnap.persistenceStatus, 'persisted');
 	assert.equal(minimalSnap.lastVerifiedInSession?.beaconUrl.includes('bp_nonce'), false);
-	assert.equal(harness.storage.writeCount, initialWrites);
+	assert.equal(harness.storage.writeCount, initialWrites + 1);
 	assert.equal(JSON.stringify(minimalSnap).includes(VALID_PAT), false);
+
+	// Re-verifying the exact same evidence tuple deduplicates with 0 additional disk writes (ADR-0003).
+	const dedupedMinimalSnap = await harness.coordinator.verifyLiveDeployment();
+	assert.equal(dedupedMinimalSnap.live.result?.status, 'verified-live');
+	assert.equal(harness.storage.writeCount, initialWrites + 1);
 
 	// Full beacon with matching treeSha & releaseId passes with treeShaVerified: true.
 	beaconOutcome = {
@@ -1421,7 +1431,20 @@ test('Legacy 12-key AstroSiteProfileV1 & PublicationIndexFileV1 parse cleanly; d
 	const idx = parsePublicationIndexFileV1({
 		schemaVersion: 1,
 		records: {
-			[indexRecordKey(asPosixRelativePath('Notes/Post.md'), 'default-astro')]: makeRecord(),
+			[indexRecordKey(asPosixRelativePath('Notes/Post.md'), 'default-astro')]: {
+				localPath: asPosixRelativePath('Notes/Post.md'),
+				profileId: 'default-astro',
+				targetRepo: 'horace/astro-blog',
+				targetBranch: 'main',
+				remotePath: asPosixRelativePath('src/content/blog/post.md'),
+				lastMergedBlobSha: BLOB_A,
+				lastSubmittedBlobSha: BLOB_A,
+				lastCommitSha: SHA_A,
+				lastPrNumber: null,
+				prBranch: null,
+				prHeadSha: null,
+				updatedAt: T0,
+			},
 		},
 	});
 	assert.equal(idx.ok, true);

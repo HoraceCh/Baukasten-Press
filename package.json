@@ -1,6 +1,6 @@
 {
 	"name": "baukasten-press",
-	"version": "0.1.1",
+	"version": "0.2.0",
 	"description": "Controlled public-copy publishing for a Baukasten_Nexus Obsidian vault.",
 	"main": "main.js",
 	"type": "module",

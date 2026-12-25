@@ -1121,15 +1121,17 @@ test('Post-commit and manual SHA-bind index write errors recover cleanly without
 	const notePath = asPosixRelativePath('Notes/PersistFail.md');
 	harness.vault.notes.set(notePath, '---\ntitle: Persist Fail\n---\n\nBody.\n');
 
-	// 1. Transient write error on post-commit upsertRecord exits publishing -> error.
+	// 1. Transient write error on post-commit upsertRecord exits publishing -> reconciliation-required keeping WAL context.
 	await harness.coordinator.prepareCurrentNote(notePath);
 	const c1 = harness.coordinator.requestConfirmation();
 	harness.failPrimaryWriteAfterCalls(1, () => new Error('Transient disk write error'));
 	const afterTransient = await harness.coordinator.executeConfirmedPublish(c1.session.sessionId);
-	assert.equal(afterTransient.kind, 'error');
-	if (afterTransient.kind === 'error') {
-		assert.match(afterTransient.summary, /Transient disk write error/);
-		assert.match(afterTransient.unchangedMessage, /direct commit .* succeeded/i);
+	assert.equal(afterTransient.kind, 'reconciliation-required');
+	if (afterTransient.kind === 'reconciliation-required') {
+		assert.ok(afterTransient.pendingPublish);
+		assert.equal(afterTransient.context.existingRecord?.pendingPublish?.intentId, afterTransient.pendingPublish.intentId);
+		assert.match(afterTransient.actionError ?? '', /Transient disk write error/);
+		assert.match(afterTransient.actionError ?? '', /direct commit .* succeeded/i);
 	}
 
 	// 2. IndexCorruptedError on post-commit upsertRecord exits publishing -> index-corrupted with actionError.
@@ -1345,6 +1347,8 @@ test('G1.3: manualBindCommitSha enforces profile/record/base guards and uses pen
 		prBranch,
 		prHeadSha: baseMainSha,
 		updatedAt: asIsoUtcTimestamp(T0_ISO),
+		lastVerifiedLive: null,
+		history: [],
 		pendingPublish: pendingPrIntent,
 	});
 
@@ -1402,6 +1406,8 @@ test('G1.3: manualBindCommitSha enforces profile/record/base guards and uses pen
 		prBranch: null,
 		prHeadSha: null,
 		updatedAt: asIsoUtcTimestamp(T0_ISO),
+		lastVerifiedLive: null,
+		history: [],
 		pendingPublish: {
 			intentId: 'intent-mismatch-1',
 			publishMode: 'direct' as const,
@@ -1453,6 +1459,8 @@ test('G1.3: manualBindCommitSha enforces profile/record/base guards and uses pen
 		prBranch,
 		prHeadSha: mergeBaseSha,
 		updatedAt: asIsoUtcTimestamp(T0_ISO),
+		lastVerifiedLive: null,
+		history: [],
 		pendingPublish: {
 			intentId: 'intent-pr-merge-9',
 			publishMode: 'pr',
@@ -1566,6 +1574,8 @@ test('Section 9: reconcilePending, manualConfirmNotLanded, and post-await TOCTOU
 		prBranch: null,
 		prHeadSha: null,
 		updatedAt: asIsoUtcTimestamp(T0_ISO),
+		lastVerifiedLive: null,
+		history: [],
 		pendingPublish: {
 			intentId: 'intent-drift-guard',
 			publishMode: 'direct',
