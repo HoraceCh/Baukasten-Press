@@ -4,6 +4,7 @@ import type {
 	ManualReconcileOutcome,
 	PendingCommitVerificationContext,
 	PublishExecutionResult,
+	PublishProgressEvent,
 	RemoteSyncStatus,
 	RepositoryAccessCheckResult,
 } from '../contracts/git-provider';
@@ -80,6 +81,7 @@ export interface HttpRequestOptions {
 	readonly headers?: Readonly<Record<string, string>>;
 	readonly body?: string | Uint8Array;
 	readonly throwOnHttpError?: boolean;
+	readonly timeoutMs?: number;
 }
 
 export interface HttpResponseData {
@@ -102,7 +104,11 @@ export interface GitProviderPort {
 		existingRecord: PublicationIndexRecordV1 | null,
 		candidateAssetPaths?: readonly PosixRelativePath[],
 	): Promise<RemoteSyncStatus>;
-	publish(payload: GitHubPublishPayload, token: string): Promise<PublishExecutionResult>;
+	publish(
+		payload: GitHubPublishPayload,
+		token: string,
+		options?: { readonly onProgress?: (event: PublishProgressEvent) => void },
+	): Promise<PublishExecutionResult>;
 	reconcilePending(
 		profile: AstroSiteProfileV1,
 		token: string,

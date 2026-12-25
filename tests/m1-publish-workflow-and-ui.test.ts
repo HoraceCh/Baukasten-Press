@@ -32,6 +32,10 @@ import {
 	indexRecordKey,
 	type PublicationIndexFileV1,
 } from '../src/contracts/publication-index';
+import type {
+	PublishExecutionResult,
+	PublishProgressEvent,
+} from '../src/contracts/git-provider';
 import {
 	DEFAULT_ASTRO_SITE_PROFILE,
 	parseAstroSiteProfileV1,
@@ -262,6 +266,7 @@ class FakeGitHubRemote implements HttpTransportPort {
 				tree: Object.entries(files).map(([filePath, entry]) => ({
 					path: filePath,
 					type: 'blob',
+					mode: '100644',
 					sha: entry.sha,
 				})),
 			});
@@ -1636,4 +1641,295 @@ test('Section 9: reconcilePending, manualConfirmNotLanded, and post-await TOCTOU
 	} finally {
 		harness.siteProfileService.getActiveProfile = originalGetActiveProfile;
 	}
+});
+
+test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conflict disables reuse, stale callback guard, and UI contracts', async () => {
+	const harness = createHarness();
+	const notePath = asPosixRelativePath('Notes/Gallery.md');
+	const imgAPath = asPosixRelativePath('Assets/one.png');
+	const imgBPath = asPosixRelativePath('Assets/two.png');
+	const imgABytes = buildMinimalValidPng([10, 20, 30]);
+	const imgBBytes = buildMinimalValidPng([40, 50, 60]);
+	harness.vault.assets.set(imgAPath, imgABytes);
+	harness.vault.assets.set(imgBPath, imgBBytes);
+	harness.vault.notes.set(
+		notePath,
+		'---\ntitle: Gallery Post\n---\n\n![[Assets/one.png]]\n\n![[Assets/two.png]]\n\nVersion 1.\n',
+	);
+
+	// First publish: 0 reusable assets; note + 2 assets uploaded (3 POST /git/blobs calls).
+	const firstReady = await harness.coordinator.prepareCurrentNote(notePath);
+	assert.equal(firstReady.kind, 'review-ready');
+	if (firstReady.kind === 'review-ready') {
+		assert.equal(firstReady.review.processedAssets.length, 2);
+		assert.deepEqual(firstReady.review.reusableAssetPaths, []);
+	}
+	const c1 = harness.coordinator.requestConfirmation();
+	const firstDone = await harness.coordinator.executeConfirmedPublish(c1.session.sessionId);
+	assert.equal(firstDone.kind, 'completed');
+	if (firstDone.kind === 'completed') {
+		assert.equal(firstDone.result.outcome, 'committed-direct');
+		assert.deepEqual(firstDone.result.assetTransfer, {
+			totalAssets: 2,
+			uploadedAssets: 2,
+			reusedAssets: 0,
+		});
+	}
+	assert.equal(
+		harness.remote.requests.filter((req) => req.method === 'POST' && req.url.endsWith('/git/blobs')).length,
+		3,
+	);
+
+	// Second publish: edit markdown text only, keeping both images unchanged -> both reused, only note uploaded.
+	harness.vault.notes.set(
+		notePath,
+		'---\ntitle: Gallery Post\n---\n\n![[Assets/one.png]]\n\n![[Assets/two.png]]\n\nVersion 2.\n',
+	);
+	const secondReady = await harness.coordinator.prepareCurrentNote(notePath);
+	assert.equal(secondReady.kind, 'review-ready');
+	if (secondReady.kind === 'review-ready') {
+		assert.equal(secondReady.review.isNoOp, false);
+		assert.equal(secondReady.review.reusableAssetPaths.length, 2);
+		for (const asset of secondReady.review.processedAssets) {
+			assert.equal(secondReady.review.reusableAssetPaths.includes(asset.targetRepoPath), true);
+		}
+	}
+
+	const observedPublishingProgress: PublishProgressEvent[] = [];
+	const unsubscribe = harness.coordinator.subscribe((state) => {
+		if (state.kind === 'publishing' && state.progress) {
+			observedPublishingProgress.push(state.progress);
+		}
+	});
+	const blobUploadsBeforeSecond = harness.remote.requests.filter(
+		(req) => req.method === 'POST' && req.url.endsWith('/git/blobs'),
+	).length;
+	const c2 = harness.coordinator.requestConfirmation();
+	const secondDone = await harness.coordinator.executeConfirmedPublish(c2.session.sessionId);
+	unsubscribe();
+	assert.equal(secondDone.kind, 'completed');
+	if (secondDone.kind === 'completed') {
+		assert.equal(secondDone.result.outcome, 'committed-direct');
+		assert.deepEqual(secondDone.result.assetTransfer, {
+			totalAssets: 2,
+			uploadedAssets: 0,
+			reusedAssets: 2,
+		});
+	}
+	assert.equal(
+		harness.remote.requests.filter((req) => req.method === 'POST' && req.url.endsWith('/git/blobs')).length - blobUploadsBeforeSecond,
+		1,
+	);
+	assert.equal(observedPublishingProgress.some((event) => event.phase === 'transferring-assets' && event.currentAssetAction === 'reuse'), true);
+
+	// Re-prepare with no changes -> unchanged-noop includes assetTransfer summary and 0 GitHub/WAL writes.
+	const noopReady = await harness.coordinator.prepareCurrentNote(notePath);
+	assert.equal(noopReady.kind, 'review-ready');
+	if (noopReady.kind === 'review-ready') {
+		assert.equal(noopReady.review.isNoOp, true);
+		assert.equal(noopReady.review.reusableAssetPaths.length, 2);
+	}
+	const writesBeforeNoop = harness.remote.writeCallsCount();
+	harness.resetPrimaryWriteCount();
+	const cNoop = harness.coordinator.requestConfirmation();
+	const noopDone = await harness.coordinator.executeConfirmedPublish(cNoop.session.sessionId);
+	assert.equal(noopDone.kind, 'completed');
+	if (noopDone.kind === 'completed') {
+		assert.equal(noopDone.result.outcome, 'unchanged-noop');
+		assert.deepEqual(noopDone.result.assetTransfer, {
+			totalAssets: 2,
+			uploadedAssets: 0,
+			reusedAssets: 2,
+		});
+	}
+	assert.equal(harness.remote.writeCallsCount(), writesBeforeNoop);
+	assert.equal(harness.getRawIndex().primaryWriteCount, 0);
+
+	// Mutating a reused asset after confirmation still triggers C-03 stale abort (all assets remain pinned).
+	harness.vault.notes.set(
+		notePath,
+		'---\ntitle: Gallery Post\n---\n\n![[Assets/one.png]]\n\n![[Assets/two.png]]\n\nVersion 3.\n',
+	);
+	await harness.coordinator.prepareCurrentNote(notePath);
+	const cStale = harness.coordinator.requestConfirmation();
+	harness.vault.assets.set(imgAPath, buildMinimalValidPng([77, 88, 99]));
+	const staleRes = await harness.coordinator.executeConfirmedPublish(cStale.session.sessionId);
+	assert.equal(staleRes.kind, 'stale');
+	if (staleRes.kind === 'stale') {
+		assert.deepEqual(staleRes.driftedPaths, [imgAPath]);
+	}
+	harness.vault.assets.set(imgAPath, imgABytes);
+
+	// Conflict overwrite publish must NOT pass reusableRemoteAssetBlobs.
+	const capturedPayloads: Array<{ reusableRemoteAssetBlobs?: Readonly<Record<string, GitBlobSha1>> }> = [];
+	const clock = {
+		nowIso: () => asIsoUtcTimestamp(T0_ISO),
+		nowMs: () => Date.parse(T0_ISO),
+	};
+	const conflictHarness = createHarness();
+	conflictHarness.vault.assets.set(imgAPath, imgABytes);
+	conflictHarness.vault.notes.set(notePath, '---\ntitle: Gallery Post\n---\n\n![[Assets/one.png]]\n');
+	await conflictHarness.coordinator.prepareCurrentNote(notePath);
+	const firstConflictConfirm = conflictHarness.coordinator.requestConfirmation();
+	await conflictHarness.coordinator.executeConfirmedPublish(firstConflictConfirm.session.sessionId);
+	conflictHarness.remote.pushExternalCommit('main', 'src/content/blog/gallery.md', '# Conflicting edit\n');
+
+	let leakedOnProgress: ((event: PublishProgressEvent) => void) | undefined;
+	const spyProgressEvents: PublishProgressEvent[] = [];
+	const spyGitProvider = new GitHubProvider(conflictHarness.remote, clock, conflictHarness.confirmationRegistry);
+	const spyCoordinator = new PublishWorkflowCoordinator({
+		vault: conflictHarness.vault,
+		siteProfileService: conflictHarness.siteProfileService,
+		indexService: conflictHarness.indexService,
+		contentPipeline: new ContentPipeline(conflictHarness.vault, yamlCodec, clock),
+		mediaPipeline: new MediaPipeline(passthroughRotator),
+		gitProvider: {
+			checkAccess: (...args) => spyGitProvider.checkAccess(...args),
+			checkRemoteSyncStatus: (...args) => spyGitProvider.checkRemoteSyncStatus(...args),
+			reconcilePending: (...args) => spyGitProvider.reconcilePending(...args),
+			verifyCommitBySha: (...args) => spyGitProvider.verifyCommitBySha(...args),
+			publish: async (payload, token, options): Promise<PublishExecutionResult> => {
+				capturedPayloads.push({
+					...(payload.reusableRemoteAssetBlobs !== undefined
+						? { reusableRemoteAssetBlobs: payload.reusableRemoteAssetBlobs }
+						: {}),
+				});
+				leakedOnProgress = options?.onProgress;
+				// Wrong intentId callback must be ignored.
+				leakedOnProgress?.({
+					intentId: 'wrong-intent-id',
+					phase: 'uploading-note',
+					totalAssets: 1,
+					processedAssets: 0,
+					uploadedAssets: 0,
+					reusedAssets: 0,
+				});
+				return spyGitProvider.publish(payload, token, options);
+			},
+		},
+		secretStore: {
+			getGitHubPat: async () => VALID_PAT,
+			setGitHubPat: async () => {},
+			clearGitHubPat: async () => {},
+		},
+		confirmationRegistry: conflictHarness.confirmationRegistry,
+		clock,
+		uuidFactory: () => 'intent-stale-guard-1',
+	});
+	const spyUnsub = spyCoordinator.subscribe((state) => {
+		if (state.kind === 'publishing' && state.progress) {
+			spyProgressEvents.push(state.progress);
+		}
+	});
+	const preparedConflict = await spyCoordinator.prepareCurrentNote(notePath);
+	assert.equal(preparedConflict.kind, 'review-ready');
+	if (preparedConflict.kind === 'review-ready') {
+		assert.equal(preparedConflict.review.hasConflict, true);
+		assert.deepEqual(preparedConflict.review.reusableAssetPaths, []);
+	}
+	spyCoordinator.setConflictOverwriteAcknowledged(true);
+	const spyConfirm = spyCoordinator.requestConfirmation();
+	const spyDone = await spyCoordinator.executeConfirmedPublish(spyConfirm.session.sessionId);
+	assert.equal(spyDone.kind, 'completed');
+	assert.equal(capturedPayloads.length, 1);
+	assert.equal(capturedPayloads[0]?.reusableRemoteAssetBlobs, undefined);
+	assert.equal(spyProgressEvents.every((event) => event.intentId === 'intent-stale-guard-1'), true);
+	const countAfterCompletion = spyProgressEvents.length;
+	// Late callback fired after publish resolved must be ignored.
+	leakedOnProgress?.({
+		intentId: 'intent-stale-guard-1',
+		phase: 'creating-commit',
+		totalAssets: 1,
+		processedAssets: 1,
+		uploadedAssets: 1,
+		reusedAssets: 0,
+	});
+	spyUnsub();
+	assert.equal(spyProgressEvents.length, countAfterCompletion);
+	assert.equal(spyCoordinator.getState().kind, 'completed');
+
+	// MEDIUM-1 workflow: post-PATCH getBranchHeadSha 503 on PR update preserves pendingPublish WAL.
+	const prProfile = makeProfile({ publishMode: 'pr' });
+	const prHarness = createHarness({ profile: prProfile });
+	const prNotePath = asPosixRelativePath('Notes/PrVerifyFail.md');
+	prHarness.vault.notes.set(prNotePath, '---\ntitle: PR Verify Fail\n---\n\nInitial PR.\n');
+	await prHarness.coordinator.prepareCurrentNote(prNotePath);
+	const initialPrConfirm = prHarness.coordinator.requestConfirmation();
+	const initialPrDone = await prHarness.coordinator.executeConfirmedPublish(initialPrConfirm.session.sessionId);
+	assert.equal(initialPrDone.kind, 'completed');
+	assert.equal(initialPrDone.kind === 'completed' && initialPrDone.result.outcome, 'committed-pr');
+
+	prHarness.vault.notes.set(prNotePath, '---\ntitle: PR Verify Fail\n---\n\nUpdated PR.\n');
+	let failPrHeadReads = false;
+	let sawPostPatchHeadRead = false;
+	const flakyPrTransport: HttpTransportPort = {
+		request: async (options) => {
+			if (options.method === 'PATCH' && options.url.includes('/git/refs/heads/baukasten/prverifyfail')) {
+				const res = await prHarness.remote.request(options);
+				failPrHeadReads = true;
+				return res;
+			}
+			if (failPrHeadReads && options.method === 'GET' && options.url.includes('/git/ref/heads/baukasten/prverifyfail')) {
+				sawPostPatchHeadRead = true;
+				return {
+					status: 503,
+					headers: {},
+					text: JSON.stringify({ message: 'GitHub temporarily unavailable' }),
+					json: { message: 'GitHub temporarily unavailable' },
+				};
+			}
+			return prHarness.remote.request(options);
+		},
+	};
+	const flakyPrProvider = new GitHubProvider(flakyPrTransport, clock, prHarness.confirmationRegistry);
+	const flakyCoordinator = new PublishWorkflowCoordinator({
+		vault: prHarness.vault,
+		siteProfileService: prHarness.siteProfileService,
+		indexService: prHarness.indexService,
+		contentPipeline: new ContentPipeline(prHarness.vault, yamlCodec, clock),
+		mediaPipeline: new MediaPipeline(passthroughRotator),
+		gitProvider: flakyPrProvider,
+		secretStore: {
+			getGitHubPat: async () => VALID_PAT,
+			setGitHubPat: async () => {},
+			clearGitHubPat: async () => {},
+		},
+		confirmationRegistry: prHarness.confirmationRegistry,
+		clock,
+		uuidFactory: () => 'intent-pr-verify-wal-1',
+	});
+	const prUpdateReady = await flakyCoordinator.prepareCurrentNote(prNotePath);
+	assert.equal(prUpdateReady.kind, 'review-ready');
+	const prUpdateConfirm = flakyCoordinator.requestConfirmation();
+	const prUpdateDone = await flakyCoordinator.executeConfirmedPublish(prUpdateConfirm.session.sessionId);
+	assert.equal(sawPostPatchHeadRead, true);
+	assert.equal(prUpdateDone.kind, 'reconciliation-required');
+	if (prUpdateDone.kind === 'reconciliation-required') {
+		assert.equal(prUpdateDone.pendingPublish.intentId, 'intent-pr-verify-wal-1');
+	}
+	const preservedRecord = await prHarness.indexService.getRecord(prNotePath, prProfile.profileId);
+	assert.equal(preservedRecord?.pendingPublish?.intentId, 'intent-pr-verify-wal-1');
+	assert.equal(preservedRecord?.lastMergedBlobSha, null);
+
+	// UI & entry-point structural checks (obsidian has no runtime module in Node contract tests).
+	const root = process.cwd();
+	const workspaceSource = readFileSync(path.join(root, 'src', 'ui', 'workspace-view.ts'), 'utf8');
+	assert.equal(workspaceSource.includes("text: 'Delivery'"), true);
+	assert.equal(workspaceSource.includes("attr: { scope: 'col' }"), true);
+	assert.equal(workspaceSource.includes("'Reuse existing blob'"), true);
+	assert.equal(workspaceSource.includes("'Upload new blob'"), true);
+	assert.equal(workspaceSource.includes("'Asset transfer'"), true);
+	assert.equal(workspaceSource.includes('Uploading image ${index} of ${total}'), true);
+	assert.equal(workspaceSource.includes('Reusing unchanged image ${index} of ${total}'), true);
+	assert.equal(workspaceSource.includes('el.style.'), false);
+	assert.equal(workspaceSource.includes('.style.'), false);
+
+	const stylesText = readFileSync(path.join(root, 'styles.css'), 'utf8');
+	assert.equal(stylesText.includes('.baukasten-press .bp-badge--reuse'), true);
+	for (const selector of collectStyleRuleSelectors(stylesText)) {
+		assert.equal(selector.startsWith('.baukasten-press'), true);
+	}
+
+	const mainSource = readFileSync(path.join(root, 'src', 'main.ts'), 'utf8');
+	assert.equal(mainSource.includes('formatGitHubUserAgent(this.manifest.version)'), true);
 });
