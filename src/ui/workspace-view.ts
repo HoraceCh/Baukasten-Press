@@ -226,6 +226,7 @@ export class PublishingWorkspaceView extends ItemView {
 			const summaryEl = detailsEl.createEl('summary', { cls: 'bp-history-summary' });
 			const summaryInner = summaryEl.createSpan({ cls: 'bp-history-summary-inner' });
 			summaryInner.createSpan({ text: 'Recent publication history', cls: 'bp-panel-title' });
+			summaryInner.appendChild(summaryInner.ownerDocument.createTextNode(' '));
 			const countBadgeEl = summaryInner.createSpan({ cls: 'bp-badge bp-mono' });
 			const bodyEl = detailsEl.createDiv({ cls: 'bp-history-body' });
 
@@ -239,6 +240,7 @@ export class PublishingWorkspaceView extends ItemView {
 			this.historyPanelDom = dom;
 		}
 
+		dom.summaryEl.setAttribute('aria-label', `Recent publication history (${entries.length})`);
 		dom.countBadgeEl.setText(`(${entries.length})`);
 		dom.bodyEl.empty();
 
