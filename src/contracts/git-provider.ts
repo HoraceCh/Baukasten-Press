@@ -8,7 +8,7 @@ import {
 } from '../domain/v422-types';
 import type {
 	PendingPublishIntentV1,
-	PublicationIndexRecordV1,
+	PublicationIndexRecordV2,
 } from './publication-index';
 import type { AstroSiteProfileV1 } from './site-profile';
 
@@ -32,14 +32,22 @@ export type RecoveredBaselineCleanup =
 	| {
 		readonly kind: 'pr-merged';
 		readonly prNumber: number;
+		readonly prBranch: string | null;
+		readonly prHeadSha: GitCommitSha1 | null;
 		readonly mergedCommitSha: GitCommitSha1;
 		readonly promotedMergedBlobSha: GitBlobSha1;
-		readonly updatedRecord: PublicationIndexRecordV1;
+		readonly submittedMismatch: boolean;
+		readonly postMergeDrift: boolean;
+		readonly advisoryMessage: string;
+		readonly updatedRecord: PublicationIndexRecordV2;
 	}
 	| {
 		readonly kind: 'pr-closed';
 		readonly prNumber: number;
-		readonly updatedRecord: PublicationIndexRecordV1;
+		readonly prBranch: string | null;
+		readonly prHeadSha: GitCommitSha1 | null;
+		readonly advisoryMessage: string;
+		readonly updatedRecord: PublicationIndexRecordV2;
 	};
 
 export interface OpenPullRequestRef {
@@ -62,6 +70,7 @@ export type RemoteSyncStatus =
 		readonly remoteContent: string | null;
 		readonly targetAdvancementNotice?: boolean;
 		readonly remoteTreeBlobs?: Readonly<Record<string, GitBlobSha1>>;
+		readonly openPrAdvisory?: string;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
 	}
 	| {
@@ -217,8 +226,18 @@ export type ManualReconcileOutcome =
 	| {
 		readonly status: 'pr-merged';
 		readonly prNumber: number;
+		readonly prBranch?: string | null;
+		readonly prHeadSha?: GitCommitSha1 | null;
 		readonly commitSha: GitCommitSha1;
 		readonly blobSha: GitBlobSha1;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'pr-closed-unmerged';
+		readonly prNumber: number;
+		readonly prBranch: string | null;
+		readonly prHeadSha: GitCommitSha1 | null;
+		readonly reason: string;
 		readonly updatedAt: IsoUtcTimestamp;
 	}
 	| {

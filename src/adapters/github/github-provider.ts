@@ -3,6 +3,7 @@ import {
 	GIT_SHA1_PATTERN,
 	asGitBlobSha1,
 	asGitCommitSha1,
+	asIsoUtcTimestamp,
 	base64ToBytes,
 	bytesToBase64,
 	gitBlobSha1Bytes,
@@ -13,6 +14,7 @@ import {
 	sha256Bytes,
 	type GitBlobSha1,
 	type GitCommitSha1,
+	type IsoUtcTimestamp,
 	type PosixRelativePath,
 } from '../../domain/v422-types';
 import {
@@ -62,7 +64,12 @@ import {
 	type CiObservationResult,
 	type LayerADeploymentResult,
 } from '../../contracts/deployment-verification';
-import type { PublicationIndexRecordV1 } from '../../contracts/publication-index';
+import type {
+	PublicationHistoryEntryV2,
+	PublicationIndexRecordV1,
+	PublicationIndexRecordV2,
+	VerifiedLiveEvidenceV2,
+} from '../../contracts/publication-index';
 import { parseAstroSiteProfileV1, type AstroSiteProfileV1 } from '../../contracts/site-profile';
 import type {
 	ClockPort,
@@ -85,7 +92,7 @@ const MAX_COMPARE_AHEAD_BY = 250;
 const MAX_CHECK_RUN_PAGES = 3;
 const CHECK_RUNS_PER_PAGE = 100;
 const DEPLOYMENTS_PER_PAGE = 30;
-const LINK_NEXT_PATTERN = /<[^>]+>;\s*rel="next"/i;
+const LINK_NEXT_PATTERN = /<[^>]+>(?:\s*;\s*[^,;]+)*;\s*rel\s*=\s*"?next"?(?:\s*;|\s*,|$)/i;
 const PENDING_DEPLOYMENT_STATES: ReadonlySet<string> = new Set([
 	'queued',
 	'in_progress',
@@ -195,12 +202,49 @@ interface PullRequestSummary {
 	readonly number: number;
 	readonly state: 'open' | 'closed';
 	readonly merged: boolean;
+	readonly mergedAt: string | null;
 	readonly mergeCommitSha: GitCommitSha1 | null;
 	readonly headRef: string | null;
 	readonly headSha: GitCommitSha1 | null;
 	readonly baseRef: string | null;
 	readonly baseSha: GitCommitSha1 | null;
 	readonly headRepoFullName: string | null;
+}
+
+function ensureRecordV2Fields(record: PublicationIndexRecordV1 | PublicationIndexRecordV2): {
+	readonly lastVerifiedLive: VerifiedLiveEvidenceV2 | null;
+	readonly history: readonly PublicationHistoryEntryV2[];
+} {
+	return {
+		lastVerifiedLive: 'lastVerifiedLive' in record && record.lastVerifiedLive !== undefined
+			? record.lastVerifiedLive
+			: null,
+		history: 'history' in record && Array.isArray(record.history)
+			? record.history
+			: [],
+	};
+}
+
+function normalizeGitHubTimestampOrFallback(raw: unknown, fallbackIso: IsoUtcTimestamp): IsoUtcTimestamp {
+	if (typeof raw === 'string' && raw.length > 0) {
+		const ms = Date.parse(raw);
+		if (Number.isFinite(ms)) {
+			return asIsoUtcTimestamp(new Date(ms).toISOString());
+		}
+	}
+	return fallbackIso;
+}
+
+function hasDifferentPublishIntentTrailer(message: string, intentId: string): boolean {
+	const prefix = 'Baukasten-Publish-Id: ';
+	const expectedLine = `${prefix}${intentId}`;
+	for (const line of message.split('\n')) {
+		const normalized = line.endsWith('\r') ? line.slice(0, -1) : line;
+		if (normalized.startsWith(prefix) && normalized !== expectedLine) {
+			return true;
+		}
+	}
+	return false;
 }
 
 function isSafeCandidateAssetPath(value: unknown): value is PosixRelativePath {
@@ -287,8 +331,15 @@ function parsePullRequestSummary(raw: unknown, expectedNumber?: number): PullReq
 	if (typeof rawNumber !== 'number' || !Number.isSafeInteger(rawNumber) || rawNumber < 1) {
 		return null;
 	}
-	const merged = raw.merged === true || (typeof raw.merged_at === 'string' && raw.merged_at.length > 0);
-	const mergeCommitSha = isGitCommitSha1(raw.merge_commit_sha)
+	const merged = raw.merged === true || (
+		raw.merged !== false
+		&& typeof raw.merged_at === 'string'
+		&& raw.merged_at.length > 0
+		&& Number.isFinite(Date.parse(raw.merged_at))
+	);
+	const mergedAt = merged && typeof raw.merged_at === 'string' ? raw.merged_at : null;
+	// Never trust GitHub's speculative merge_commit_sha unless the PR is actually merged.
+	const mergeCommitSha = merged && isGitCommitSha1(raw.merge_commit_sha)
 		? asGitCommitSha1(raw.merge_commit_sha)
 		: null;
 	const headRecord = isPlainRecord(raw.head) ? raw.head : null;
@@ -305,6 +356,7 @@ function parsePullRequestSummary(raw: unknown, expectedNumber?: number): PullReq
 		number: rawNumber,
 		state: raw.state,
 		merged,
+		mergedAt,
 		mergeCommitSha,
 		headRef,
 		headSha,
@@ -571,7 +623,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		profile: AstroSiteProfileV1,
 		token: string,
 		remotePath: PosixRelativePath,
-		existingRecord: PublicationIndexRecordV1 | null,
+		existingRecord: PublicationIndexRecordV1 | PublicationIndexRecordV2 | null,
 		candidateAssetPaths?: readonly PosixRelativePath[],
 	): Promise<RemoteSyncStatus> {
 		const validatedToken = this.requireValidToken(token);
@@ -620,10 +672,12 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			const targetRemoteFile = await this.getRemoteFileAtRef(slug, remotePath, targetRef, validatedToken);
 
 			let recoveredBaseline: RecoveredBaselineCleanup | undefined;
+			let openPrAdvisory: string | undefined;
 			let effectiveLastMergedBlobSha: GitBlobSha1 | null = existingRecord?.lastMergedBlobSha ?? null;
 
 			if (existingRecord !== null && existingRecord.lastPrNumber !== null) {
 				const prState = await this.getPullRequest(slug, existingRecord.lastPrNumber, validatedToken);
+				const v2Fields = ensureRecordV2Fields(existingRecord);
 
 				if (prState.merged) {
 					const mergeCommitSha = prState.mergeCommitSha;
@@ -650,26 +704,43 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						};
 					}
 
-					const updatedRecord: PublicationIndexRecordV1 = {
+					const submittedMismatch = existingRecord.lastSubmittedBlobSha !== null
+						&& mergeFile.blobSha !== existingRecord.lastSubmittedBlobSha;
+					const postMergeDrift = (targetRemoteFile?.blobSha ?? null) !== mergeFile.blobSha;
+					const advisoryMessage = postMergeDrift && submittedMismatch
+						? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}); the merged content differed from your last submitted draft and the target branch changed afterward.`
+						: postMergeDrift
+							? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}), and the target branch was modified afterward. Review remote drift before republishing.`
+							: submittedMismatch
+								? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}); the merged file differed from your last submitted draft. Local baseline updated to the merged commit.`
+								: `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}). Local baseline updated to match the merged commit.`;
+
+					const updatedRecord: PublicationIndexRecordV2 = {
 						...existingRecord,
+						...v2Fields,
 						lastMergedBlobSha: mergeFile.blobSha,
 						lastSubmittedBlobSha: mergeFile.blobSha,
 						lastCommitSha: mergeCommitSha,
 						lastPrNumber: null,
 						prBranch: null,
 						prHeadSha: null,
-						updatedAt: this.clock.nowIso(),
+						updatedAt: normalizeGitHubTimestampOrFallback(prState.mergedAt, this.clock.nowIso()),
 					};
 					recoveredBaseline = {
 						kind: 'pr-merged',
 						prNumber: existingRecord.lastPrNumber,
+						prBranch: existingRecord.prBranch ?? prState.headRef,
+						prHeadSha: existingRecord.prHeadSha ?? prState.headSha,
 						mergedCommitSha: mergeCommitSha,
 						promotedMergedBlobSha: mergeFile.blobSha,
+						submittedMismatch,
+						postMergeDrift,
+						advisoryMessage,
 						updatedRecord,
 					};
 					effectiveLastMergedBlobSha = mergeFile.blobSha;
 
-					if ((targetRemoteFile?.blobSha ?? null) !== mergeFile.blobSha) {
+					if (postMergeDrift) {
 						return {
 							kind: 'conflict',
 							baseCommitSha: targetRef,
@@ -681,9 +752,15 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						};
 					}
 				} else if (prState.state === 'closed') {
-					const updatedRecord: PublicationIndexRecordV1 = {
+					const shouldClearLastCommitSha = existingRecord.lastMergedBlobSha === null
+						|| existingRecord.lastCommitSha === existingRecord.prHeadSha
+						|| existingRecord.prHeadSha === null;
+					const advisoryMessage = `Pull request #${existingRecord.lastPrNumber} was closed without merging. Stale pull request tracking was cleared; nothing was merged or republished automatically.`;
+					const updatedRecord: PublicationIndexRecordV2 = {
 						...existingRecord,
+						...v2Fields,
 						lastSubmittedBlobSha: existingRecord.lastMergedBlobSha,
+						lastCommitSha: shouldClearLastCommitSha ? null : existingRecord.lastCommitSha,
 						lastPrNumber: null,
 						prBranch: null,
 						prHeadSha: null,
@@ -692,6 +769,9 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					recoveredBaseline = {
 						kind: 'pr-closed',
 						prNumber: existingRecord.lastPrNumber,
+						prBranch: existingRecord.prBranch ?? prState.headRef,
+						prHeadSha: existingRecord.prHeadSha ?? prState.headSha,
+						advisoryMessage,
 						updatedRecord,
 					};
 					effectiveLastMergedBlobSha = existingRecord.lastMergedBlobSha;
@@ -770,6 +850,8 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 							},
 						};
 					}
+
+					openPrAdvisory = `Open pull request #${existingRecord.lastPrNumber} on "${prBranch}" is still open on GitHub. Publishing in direct mode will not close or update that pull request.`;
 				}
 			}
 
@@ -825,6 +907,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				remoteBlobSha: targetRemoteFile?.blobSha ?? null,
 				remoteContent: targetRemoteFile?.content ?? null,
 				remoteTreeBlobs,
+				...(openPrAdvisory !== undefined ? { openPrAdvisory } : {}),
 				...(recoveredBaseline ? { recoveredBaseline } : {}),
 			};
 		} catch (error: unknown) {
@@ -1444,7 +1527,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 	public async reconcilePending(
 		profile: AstroSiteProfileV1,
 		token: string,
-		record: PublicationIndexRecordV1,
+		record: PublicationIndexRecordV1 | PublicationIndexRecordV2,
 	): Promise<ManualReconcileOutcome> {
 		const pending = record.pendingPublish;
 		if (!pending) {
@@ -1599,39 +1682,37 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 
 			const historyUrl = `https://github.com/${slug.owner}/${slug.repo}/commits/${encodePathSegments(matchedBranch)}`;
 
-			if (matchedCommitSha === null) {
-				if (!anyBranchInconclusive) {
-					if (!sawExistingBranch) {
-						if (baseCommitSha !== null) {
-							await this.fetchCommitTreeSha(slug, baseCommitSha, validatedToken.token);
-						} else {
-							await this.assertRepositoryReadable(slug, validatedToken.token);
+			if (pending.publishMode === 'direct') {
+				if (matchedCommitSha === null) {
+					if (!anyBranchInconclusive) {
+						if (!sawExistingBranch) {
+							if (baseCommitSha !== null) {
+								await this.fetchCommitTreeSha(slug, baseCommitSha, validatedToken.token);
+							} else {
+								await this.assertRepositoryReadable(slug, validatedToken.token);
+							}
 						}
+						const reason = !sawExistingBranch
+							? 'Target branch does not exist on GitHub.'
+							: !sawMovedBranch
+								? 'Remote branch head still matches the pre-publish base commit.'
+								: 'Pending publish intent trailer was not found in remote history.';
+						return {
+							status: 'not-found-cleared',
+							reason,
+							updatedAt: this.clock.nowIso(),
+						};
 					}
-					const reason = !sawExistingBranch
-						? (pending.publishMode === 'pr'
-							? 'Pending pull request branch does not exist on GitHub.'
-							: 'Target branch does not exist on GitHub.')
-						: !sawMovedBranch
-							? 'Remote branch head still matches the pre-publish base commit.'
-							: 'Pending publish intent trailer was not found in remote history.';
 					return {
-						status: 'not-found-cleared',
-						reason,
+						status: 'unresolved-reconciliation-required',
+						reason: `Scanned ${commitsScanned} commits across ${pagesFetched} page(s) without finding the pending publish trailer.`,
+						historyUrl,
+						pagesFetched,
+						commitsScanned,
 						updatedAt: this.clock.nowIso(),
 					};
 				}
-				return {
-					status: 'unresolved-reconciliation-required',
-					reason: `Scanned ${commitsScanned} commits across ${pagesFetched} page(s) without finding the pending publish trailer.`,
-					historyUrl,
-					pagesFetched,
-					commitsScanned,
-					updatedAt: this.clock.nowIso(),
-				};
-			}
 
-			if (pending.publishMode === 'direct') {
 				const committedFile = await this.getRemoteFileAtRef(slug, pending.remotePath, matchedCommitSha, validatedToken.token);
 				if (committedFile === null) {
 					return {
@@ -1651,41 +1732,142 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				};
 			}
 
-			const prCandidates = await this.listPullRequestsForHeadStrict(
-				slug,
-				matchedBranch,
-				pending.targetBranch,
-				validatedToken.token,
-			);
-			const expectedRepoLower = pending.targetRepo.toLowerCase();
-			const matchingOpenPrs: PullRequestSummary[] = [];
-			const matchingMergedPrs: PullRequestSummary[] = [];
+			// PR mode: inspect PRs even when head branch lookup returns 404 (e.g. auto-deleted head branches after merge/close).
+			const prByNumber = new Map<number, PullRequestSummary>();
+			const addPrCandidate = (pr: PullRequestSummary): void => {
+				if (!prByNumber.has(pr.number)) {
+					prByNumber.set(pr.number, pr);
+				}
+			};
+			if (record.lastPrNumber !== null) {
+				addPrCandidate(await this.getPullRequest(slug, record.lastPrNumber, validatedToken.token));
+			}
 
-			for (const pr of prCandidates) {
+			const branchesToQueryPrs = matchedCommitSha !== null ? [matchedBranch] : candidateBranches;
+			for (const branch of branchesToQueryPrs) {
+				const prListResult = await this.listPullRequestsForHeadStrict(
+					slug,
+					branch,
+					pending.targetBranch,
+					validatedToken.token,
+				);
+				if (prListResult.truncated) {
+					return {
+						status: 'unresolved-reconciliation-required',
+						reason: `GitHub returned a truncated pull request list for branch "${branch}"; reconcile manually.`,
+						historyUrl,
+						pagesFetched,
+						commitsScanned,
+						updatedAt: this.clock.nowIso(),
+					};
+				}
+				for (const pr of prListResult.prs) {
+					addPrCandidate(pr);
+				}
+			}
+
+			const commitMessageCache = new Map<string, string | null>();
+			const getCachedCommitMessage = async (sha: GitCommitSha1): Promise<string | null> => {
+				if (commitMessageCache.has(sha)) {
+					return commitMessageCache.get(sha) ?? null;
+				}
+				const message = await this.tryFetchCommitMessage(slug, sha, validatedToken.token);
+				commitMessageCache.set(sha, message);
+				return message;
+			};
+
+			const expectedRepoLower = pending.targetRepo.toLowerCase();
+			const allowedBranchSet = new Set<string>(candidateBranches);
+			const matchingOpenPrs: Array<{ readonly pr: PullRequestSummary; readonly commitSha: GitCommitSha1 }> = [];
+			const matchingMergedPrs: PullRequestSummary[] = [];
+			const matchingClosedUnmergedPrs: PullRequestSummary[] = [];
+			let sawUnprovedPrCandidate = false;
+
+			for (const pr of prByNumber.values()) {
 				if (
 					pr.headRepoFullName === null
 					|| pr.headRepoFullName.toLowerCase() !== expectedRepoLower
 					|| pr.baseRef !== pending.targetBranch
-					|| pr.headRef !== matchedBranch
+					|| pr.headRef === null
+					|| !allowedBranchSet.has(pr.headRef)
 				) {
 					continue;
 				}
+
 				if (pr.state === 'open' && !pr.merged) {
-					if (pr.headSha === null || pr.headSha === matchedCommitSha) {
-						matchingOpenPrs.push(pr);
+					if (matchedCommitSha !== null) {
+						if (pr.headSha === null || pr.headSha === matchedCommitSha) {
+							matchingOpenPrs.push({ pr, commitSha: matchedCommitSha });
+						}
+					} else if (pr.headSha !== null && pr.headSha !== baseCommitSha) {
+						const headMsg = await getCachedCommitMessage(pr.headSha);
+						if (headMsg !== null && hasExactPublishIntentTrailer(headMsg, pending.intentId)) {
+							matchingOpenPrs.push({ pr, commitSha: pr.headSha });
+						}
 					}
 					continue;
 				}
+
 				if (pr.merged) {
-					const matchesCommit = pr.headSha === matchedCommitSha || pr.mergeCommitSha === matchedCommitSha;
 					const matchesBase = baseCommitSha !== null && pr.mergeCommitSha === baseCommitSha;
-					if (matchesCommit && !matchesBase) {
+					if (matchesBase) {
+						continue;
+					}
+					if (matchedCommitSha !== null) {
+						if (pr.headSha === matchedCommitSha || pr.mergeCommitSha === matchedCommitSha) {
+							matchingMergedPrs.push(pr);
+						}
+						continue;
+					}
+
+					const headMsg = pr.headSha !== null && pr.headSha !== baseCommitSha
+						? await getCachedCommitMessage(pr.headSha)
+						: null;
+					if (headMsg !== null && hasExactPublishIntentTrailer(headMsg, pending.intentId)) {
 						matchingMergedPrs.push(pr);
+						continue;
+					}
+					const mergeMsg = pr.mergeCommitSha !== null && pr.mergeCommitSha !== baseCommitSha
+						? await getCachedCommitMessage(pr.mergeCommitSha)
+						: null;
+					if (mergeMsg !== null && hasExactPublishIntentTrailer(mergeMsg, pending.intentId)) {
+						matchingMergedPrs.push(pr);
+						continue;
+					}
+					if (
+						(headMsg !== null && hasDifferentPublishIntentTrailer(headMsg, pending.intentId))
+						|| (mergeMsg !== null && hasDifferentPublishIntentTrailer(mergeMsg, pending.intentId))
+					) {
+						continue;
+					}
+					if (
+						pr.mergeCommitSha !== null
+						&& pr.mergeCommitSha !== baseCommitSha
+						&& (pr.headSha === null || headMsg === null || pr.number === record.lastPrNumber)
+					) {
+						sawUnprovedPrCandidate = true;
+					}
+					continue;
+				}
+
+				if (pr.state === 'closed') {
+					if (matchedCommitSha !== null) {
+						if (pr.headSha === matchedCommitSha) {
+							matchingClosedUnmergedPrs.push(pr);
+						}
+					} else if (pr.headSha !== null && pr.headSha !== baseCommitSha) {
+						const headMsg = await getCachedCommitMessage(pr.headSha);
+						if (headMsg !== null && hasExactPublishIntentTrailer(headMsg, pending.intentId)) {
+							matchingClosedUnmergedPrs.push(pr);
+						} else if (headMsg === null) {
+							sawUnprovedPrCandidate = true;
+						}
 					}
 				}
 			}
 
-			if (matchingOpenPrs.length > 1 || (matchingOpenPrs.length === 0 && matchingMergedPrs.length > 1)) {
+			const totalMatches = matchingOpenPrs.length + matchingMergedPrs.length + matchingClosedUnmergedPrs.length;
+			if (totalMatches > 1) {
 				return {
 					status: 'unresolved-reconciliation-required',
 					reason: 'Multiple pull requests matched the pending publish commit; reconcile manually.',
@@ -1696,74 +1878,131 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				};
 			}
 
-			const matchedPr = matchingOpenPrs.length === 1
-				? (matchingOpenPrs[0] ?? null)
-				: matchingMergedPrs.length === 1
-					? (matchingMergedPrs[0] ?? null)
-					: null;
-			if (matchedPr !== null && matchedPr.state === 'open') {
-				const committedFile = await this.getRemoteFileAtRef(slug, pending.remotePath, matchedCommitSha, validatedToken.token);
-				if (committedFile === null) {
+			if (matchingOpenPrs.length === 1) {
+				const openMatch = matchingOpenPrs[0];
+				if (openMatch) {
+					const openBranch = openMatch.pr.headRef ?? matchedBranch;
+					const committedFile = await this.getRemoteFileAtRef(
+						slug,
+						pending.remotePath,
+						openMatch.commitSha,
+						validatedToken.token,
+					);
+					if (committedFile === null) {
+						return {
+							status: 'unresolved-reconciliation-required',
+							reason: `Matched PR commit ${openMatch.commitSha.slice(0, 8)} does not contain "${pending.remotePath}"; cannot verify remote blob SHA.`,
+							historyUrl,
+							pagesFetched,
+							commitsScanned,
+							updatedAt: this.clock.nowIso(),
+						};
+					}
 					return {
-						status: 'unresolved-reconciliation-required',
-						reason: `Matched PR commit ${matchedCommitSha.slice(0, 8)} does not contain "${pending.remotePath}"; cannot verify remote blob SHA.`,
-						historyUrl,
-						pagesFetched,
-						commitsScanned,
+						status: 'pr-open',
+						prNumber: openMatch.pr.number,
+						prBranch: openBranch,
+						prHeadSha: openMatch.commitSha,
+						blobSha: committedFile.blobSha,
 						updatedAt: this.clock.nowIso(),
 					};
 				}
-				return {
-					status: 'pr-open',
-					prNumber: matchedPr.number,
-					prBranch: matchedBranch,
-					prHeadSha: matchedCommitSha,
-					blobSha: committedFile.blobSha,
-					updatedAt: this.clock.nowIso(),
-				};
 			}
-			if (matchedPr !== null && matchedPr.merged) {
-				if (matchedPr.mergeCommitSha === null) {
+
+			if (matchingMergedPrs.length === 1) {
+				const matchedPr = matchingMergedPrs[0];
+				if (matchedPr) {
+					if (matchedPr.mergeCommitSha === null) {
+						return {
+							status: 'unresolved-reconciliation-required',
+							reason: `Pull request #${matchedPr.number} is marked merged, but GitHub did not return a merge commit SHA.`,
+							historyUrl,
+							pagesFetched,
+							commitsScanned,
+							updatedAt: this.clock.nowIso(),
+						};
+					}
+					const mergedFile = await this.tryGetRemoteFileAtRefStrict(
+						slug,
+						pending.remotePath,
+						matchedPr.mergeCommitSha,
+						validatedToken.token,
+					);
+					if (mergedFile === null) {
+						return {
+							status: 'unresolved-reconciliation-required',
+							reason: `Merged pull request #${matchedPr.number} commit ${matchedPr.mergeCommitSha.slice(0, 8)} is unreachable or does not contain "${pending.remotePath}".`,
+							historyUrl,
+							pagesFetched,
+							commitsScanned,
+							updatedAt: this.clock.nowIso(),
+						};
+					}
 					return {
-						status: 'unresolved-reconciliation-required',
-						reason: `Pull request #${matchedPr.number} is marked merged, but GitHub did not return a merge commit SHA.`,
-						historyUrl,
-						pagesFetched,
-						commitsScanned,
+						status: 'pr-merged',
+						prNumber: matchedPr.number,
+						prBranch: matchedPr.headRef ?? matchedBranch,
+						prHeadSha: matchedPr.headSha,
+						commitSha: matchedPr.mergeCommitSha,
+						blobSha: mergedFile.blobSha,
+						updatedAt: normalizeGitHubTimestampOrFallback(matchedPr.mergedAt, this.clock.nowIso()),
+					};
+				}
+			}
+
+			if (matchingClosedUnmergedPrs.length === 1) {
+				const closedPr = matchingClosedUnmergedPrs[0];
+				if (closedPr) {
+					return {
+						status: 'pr-closed-unmerged',
+						prNumber: closedPr.number,
+						prBranch: closedPr.headRef ?? matchedBranch,
+						prHeadSha: closedPr.headSha,
+						reason: `Pull request #${closedPr.number} was closed without merging.`,
 						updatedAt: this.clock.nowIso(),
 					};
 				}
-				const mergedFile = await this.tryGetRemoteFileAtRefStrict(
-					slug,
-					pending.remotePath,
-					matchedPr.mergeCommitSha,
-					validatedToken.token,
-				);
-				if (mergedFile === null) {
-					return {
-						status: 'unresolved-reconciliation-required',
-						reason: `Merged pull request #${matchedPr.number} commit ${matchedPr.mergeCommitSha.slice(0, 8)} is unreachable or does not contain "${pending.remotePath}".`,
-						historyUrl,
-						pagesFetched,
-						commitsScanned,
-						updatedAt: this.clock.nowIso(),
-					};
-				}
+			}
+
+			if (matchedCommitSha !== null) {
 				return {
-					status: 'pr-merged',
-					prNumber: matchedPr.number,
-					commitSha: matchedPr.mergeCommitSha,
-					blobSha: mergedFile.blobSha,
+					status: 'unresolved-reconciliation-required',
+					reason: 'Commit was pushed to the PR branch, but no open, merged, or closed pull request was found.',
+					historyUrl,
+					pagesFetched,
+					commitsScanned,
 					updatedAt: this.clock.nowIso(),
 				};
 			}
 
+			if (anyBranchInconclusive || sawUnprovedPrCandidate) {
+				return {
+					status: 'unresolved-reconciliation-required',
+					reason: sawUnprovedPrCandidate
+						? 'A pull request exists for the pending branch, but its publish intent trailer could not be verified automatically; reconcile manually.'
+						: `Scanned ${commitsScanned} commits across ${pagesFetched} page(s) without finding the pending publish trailer.`,
+					historyUrl,
+					pagesFetched,
+					commitsScanned,
+					updatedAt: this.clock.nowIso(),
+				};
+			}
+
+			if (!sawExistingBranch) {
+				if (baseCommitSha !== null) {
+					await this.fetchCommitTreeSha(slug, baseCommitSha, validatedToken.token);
+				} else {
+					await this.assertRepositoryReadable(slug, validatedToken.token);
+				}
+			}
+			const reason = !sawExistingBranch
+				? 'Pending pull request branch does not exist on GitHub.'
+				: !sawMovedBranch
+					? 'Remote branch head still matches the pre-publish base commit.'
+					: 'Pending publish intent trailer was not found in remote history.';
 			return {
-				status: 'unresolved-reconciliation-required',
-				reason: 'Commit was pushed to the PR branch, but no open or merged pull request was found.',
-				historyUrl,
-				pagesFetched,
-				commitsScanned,
+				status: 'not-found-cleared',
+				reason,
 				updatedAt: this.clock.nowIso(),
 			};
 		} catch (error: unknown) {
@@ -1932,8 +2171,15 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		} else {
 			const byPrNumber = new Map<number, PullRequestSummary>();
 			for (const branch of candidateBranches) {
-				const list = await this.listPullRequestsForHeadStrict(slug, branch, pendingContext.targetBranch, token);
-				for (const pr of list) {
+				const listResult = await this.listPullRequestsForHeadStrict(slug, branch, pendingContext.targetBranch, token);
+				if (listResult.truncated) {
+					return {
+						ok: false,
+						code: 'api-error',
+						summary: `GitHub returned a truncated pull request list for branch "${branch}"; cannot verify PR association unambiguously.`,
+					};
+				}
+				for (const pr of listResult.prs) {
 					if (!byPrNumber.has(pr.number)) {
 						byPrNumber.set(pr.number, pr);
 					}
@@ -3085,12 +3331,37 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		return summary;
 	}
 
+	private async tryFetchCommitMessage(
+		slug: ParsedRepoSlug,
+		commitSha: GitCommitSha1,
+		token: string,
+	): Promise<string | null> {
+		const res = await this.requestJson(
+			'GET',
+			`/repos/${slug.encodedOwner}/${slug.encodedRepo}/commits/${commitSha}`,
+			token,
+		);
+		if (res.status === 404 || res.status === 422) {
+			return null;
+		}
+		if (res.status >= 400) {
+			const message = extractApiMessage(res.body, `Failed to inspect commit ${commitSha} (HTTP ${res.status}).`);
+			throw new GitHubProviderError(mapHttpErrorCode(res.status, res.headers, message), message, {
+				httpStatus: res.status,
+			});
+		}
+		if (isPlainRecord(res.body) && isPlainRecord(res.body.commit) && typeof res.body.commit.message === 'string') {
+			return res.body.commit.message;
+		}
+		return null;
+	}
+
 	private async listPullRequestsForHeadStrict(
 		slug: ParsedRepoSlug,
 		branch: string,
 		targetBranch: string,
 		token: string,
-	): Promise<readonly PullRequestSummary[]> {
+	): Promise<{ readonly prs: readonly PullRequestSummary[]; readonly truncated: boolean }> {
 		const headQuery = `${slug.owner}:${branch}`;
 		const res = await this.requestJson(
 			'GET',
@@ -3118,7 +3389,10 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			}
 			prs.push(parsed);
 		}
-		return prs;
+		return {
+			prs,
+			truncated: hasNextLinkPage(res.headers),
+		};
 	}
 
 	private async hasTargetBranchAdvanced(

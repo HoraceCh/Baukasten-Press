@@ -1,11 +1,17 @@
+import { isValidReleaseId } from '../contracts/deployment-verification';
 import {
+	appendHistoryEntry,
 	createEmptyPublicationIndexFile,
 	indexRecordKey,
-	parsePublicationIndexFileV1,
+	isSameVerifiedLiveEvidenceTuple,
+	parsePublicationIndexFile,
+	parsePublicationIndexFileV2,
+	parseVerifiedLiveEvidenceV2,
 	type PendingPublishIntentV1,
-	type PublicationIndexFileV1,
-	type PublicationIndexParseResult,
-	type PublicationIndexRecordV1,
+	type PublicationHistoryEntryV2,
+	type PublicationIndexFileV2,
+	type PublicationIndexLoadParseResult,
+	type PublicationIndexRecordV2,
 } from '../contracts/publication-index';
 import {
 	parseAstroSiteProfileV1,
@@ -24,7 +30,12 @@ import {
 	type IsoUtcTimestamp,
 	type PosixRelativePath,
 } from '../domain/v422-types';
-import type { ClockPort, LocalPublicationIndexPort } from './ports';
+import type {
+	ClockPort,
+	LocalPublicationIndexPort,
+	PersistVerifiedLiveInput,
+	PersistVerifiedLiveResult,
+} from './ports';
 
 const EBUSY_RETRY_DELAYS_MS = [100, 300, 800] as const;
 const STATIC_CONFIG_DIR = `.${'obsidian'}`;
@@ -39,6 +50,7 @@ export interface IndexStoragePort {
 export interface PublicationIndexServiceOptions {
 	readonly sleep?: (ms: number) => Promise<void>;
 	readonly clock?: ClockPort;
+	readonly uuidFactory?: () => string;
 }
 
 export class IndexCorruptedError extends Error {
@@ -70,14 +82,14 @@ function isRetryableBusyError(error: unknown): boolean {
 	return /\b(?:EBUSY|EPERM)\b/i.test(summary);
 }
 
-function parseRawIndexText(rawText: string): PublicationIndexParseResult {
+function parseRawIndexText(rawText: string): PublicationIndexLoadParseResult {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(rawText);
 	} catch (error: unknown) {
 		return { ok: false, error: `Invalid JSON: ${sanitizeErrorSummary(error)}` };
 	}
-	return parsePublicationIndexFileV1(parsed);
+	return parsePublicationIndexFile(parsed);
 }
 
 function stripMdExtension(filePath: string): string {
@@ -109,6 +121,7 @@ function computePublishedNoteUrl(
 export class PublicationIndexService implements LocalPublicationIndexPort {
 	private readonly sleep: (ms: number) => Promise<void>;
 	private readonly clock: ClockPort;
+	private readonly uuidFactory: () => string;
 	private writeQueue: Promise<void> = Promise.resolve();
 	private lockedCorrupted = false;
 
@@ -121,17 +134,22 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			nowIso: (): IsoUtcTimestamp => asIsoUtcTimestamp(new Date().toISOString()),
 			nowMs: (): number => Date.now(),
 		};
+		this.uuidFactory = options?.uuidFactory ?? (() => crypto.randomUUID());
 	}
 
-	public loadWithStatus(): Promise<{ readonly index: PublicationIndexFileV1; readonly recoveredFromBackup: boolean }> {
+	public loadWithStatus(): Promise<{
+		readonly index: PublicationIndexFileV2;
+		readonly recoveredFromBackup: boolean;
+		readonly migratedFromV1: boolean;
+	}> {
 		return this.serial(() => this.loadWithStatusInternal());
 	}
 
-	public load(): Promise<PublicationIndexFileV1> {
+	public load(): Promise<PublicationIndexFileV2> {
 		return this.serial(async () => (await this.loadWithStatusInternal()).index);
 	}
 
-	public getRecord(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV1 | null> {
+	public getRecord(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV2 | null> {
 		const key = indexRecordKey(localPath, profileId);
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
@@ -139,12 +157,12 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		});
 	}
 
-	public upsertRecord(record: PublicationIndexRecordV1): Promise<void> {
+	public upsertRecord(record: PublicationIndexRecordV2): Promise<void> {
 		const key = indexRecordKey(record.localPath, record.profileId);
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
-			const nextIndex: PublicationIndexFileV1 = {
-				schemaVersion: 1,
+			const nextIndex: PublicationIndexFileV2 = {
+				schemaVersion: 2,
 				records: {
 					...index.records,
 					[key]: record,
@@ -157,21 +175,24 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 	public setPendingPublish(
 		localPath: PosixRelativePath,
 		profileId: string,
-		baseline: PublicationIndexRecordV1,
+		baseline: PublicationIndexRecordV2,
 		pending: PendingPublishIntentV1,
-	): Promise<PublicationIndexRecordV1> {
+	): Promise<PublicationIndexRecordV2> {
 		const key = indexRecordKey(localPath, profileId);
 		if (baseline.localPath !== localPath || baseline.profileId !== profileId) {
 			throw new TypeError('Baseline record localPath and profileId must match setPendingPublish target.');
 		}
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
-			const nextRecord: PublicationIndexRecordV1 = {
+			const existing = index.records[key];
+			const nextRecord: PublicationIndexRecordV2 = {
 				...baseline,
+				lastVerifiedLive: existing ? existing.lastVerifiedLive : baseline.lastVerifiedLive,
+				history: existing ? existing.history : baseline.history,
 				pendingPublish: pending,
 			};
-			const nextIndex: PublicationIndexFileV1 = {
-				schemaVersion: 1,
+			const nextIndex: PublicationIndexFileV2 = {
+				schemaVersion: 2,
 				records: {
 					...index.records,
 					[key]: nextRecord,
@@ -182,7 +203,7 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		});
 	}
 
-	public clearPendingPublish(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV1 | null> {
+	public clearPendingPublish(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV2 | null> {
 		const key = indexRecordKey(localPath, profileId);
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
@@ -191,12 +212,12 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 				return null;
 			}
 			const { pendingPublish: _removed, ...rest } = existing;
-			const nextRecord: PublicationIndexRecordV1 = {
+			const nextRecord: PublicationIndexRecordV2 = {
 				...rest,
 				updatedAt: this.clock.nowIso(),
 			};
-			const nextIndex: PublicationIndexFileV1 = {
-				schemaVersion: 1,
+			const nextIndex: PublicationIndexFileV2 = {
+				schemaVersion: 2,
 				records: {
 					...index.records,
 					[key]: nextRecord,
@@ -219,7 +240,7 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		}
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
-			const nextRecords: Record<string, PublicationIndexRecordV1> = { ...index.records };
+			const nextRecords: Record<string, PublicationIndexRecordV2> = { ...index.records };
 			let movedAny = false;
 
 			for (const [oldKey, record] of Object.entries(index.records)) {
@@ -243,7 +264,7 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			}
 
 			await this.persistIndexInternal({
-				schemaVersion: 1,
+				schemaVersion: 2,
 				records: nextRecords,
 			});
 			return true;
@@ -255,7 +276,7 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		readonly remotePath: PosixRelativePath;
 		readonly profile: AstroSiteProfileV1;
 		readonly recoveredMergedBlobSha?: GitBlobSha1 | null;
-	}): Promise<PublicationIndexRecordV1> {
+	}): Promise<PublicationIndexRecordV2> {
 		if (!isPosixRelativePath(input.localPath)) {
 			throw new TypeError('manualRelink requires a valid PosixRelativePath localPath.');
 		}
@@ -284,8 +305,29 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			const nextMergedSha = input.recoveredMergedBlobSha !== undefined
 				? input.recoveredMergedBlobSha
 				: (existing?.lastMergedBlobSha ?? null);
+			const nowIso = this.clock.nowIso();
+			const existingHistory = existing?.history ?? [];
+			const candidateId = this.uuidFactory();
+			const entryId = isValidReleaseId(candidateId) && !existingHistory.some((item) => item.entryId === candidateId)
+				? candidateId
+				: crypto.randomUUID();
+			const relinkEntry: PublicationHistoryEntryV2 = {
+				entryId,
+				kind: 'manual-relink',
+				source: 'manual-relink',
+				recordedAt: nowIso,
+				targetRepo: parsedProfile.value.targetRepo,
+				targetBranch: parsedProfile.value.targetBranch,
+				remotePath: input.remotePath,
+				commitSha: existing?.lastCommitSha ?? null,
+				blobSha: nextMergedSha,
+				snapshotHash: null,
+				prNumber: null,
+				prBranch: null,
+				intentId: null,
+			};
 
-			const nextRecord: PublicationIndexRecordV1 = {
+			const nextRecord: PublicationIndexRecordV2 = {
 				localPath: input.localPath,
 				profileId: parsedProfile.value.profileId,
 				targetRepo: parsedProfile.value.targetRepo,
@@ -297,21 +339,118 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 				lastPrNumber: existing?.lastPrNumber ?? null,
 				prBranch: existing?.prBranch ?? null,
 				prHeadSha: existing?.prHeadSha ?? null,
-				updatedAt: this.clock.nowIso(),
+				updatedAt: nowIso,
 				...(existing && Object.prototype.hasOwnProperty.call(existing, 'optionalAnchorId')
 					? { optionalAnchorId: existing.optionalAnchorId }
 					: {}),
 				...(existing?.pendingPublish !== undefined ? { pendingPublish: existing.pendingPublish } : {}),
+				lastVerifiedLive: existing?.lastVerifiedLive ?? null,
+				history: appendHistoryEntry(existingHistory, relinkEntry),
 			};
 
 			await this.persistIndexInternal({
-				schemaVersion: 1,
+				schemaVersion: 2,
 				records: {
 					...index.records,
 					[key]: nextRecord,
 				},
 			});
 			return nextRecord;
+		});
+	}
+
+	public persistVerifiedLiveIfCurrent(input: PersistVerifiedLiveInput): Promise<PersistVerifiedLiveResult> {
+		const key = indexRecordKey(input.localPath, input.profileId);
+		if (!isValidReleaseId(input.historyEntryId)) {
+			throw new TypeError('persistVerifiedLiveIfCurrent requires a valid historyEntryId.');
+		}
+		const parsedEvidence = parseVerifiedLiveEvidenceV2(input.evidence);
+		if (!parsedEvidence.ok) {
+			throw new TypeError(parsedEvidence.error);
+		}
+		const evidence = parsedEvidence.value;
+		if (
+			evidence.commitSha !== input.expectedCommitSha
+			|| evidence.targetRepo !== input.expectedTargetRepo
+			|| evidence.targetBranch !== input.expectedTargetBranch
+			|| evidence.remotePath !== input.expectedRemotePath
+		) {
+			throw new TypeError('persistVerifiedLiveIfCurrent evidence does not match expected target.');
+		}
+
+		return this.serial(async () => {
+			if (!input.isStillCurrent()) {
+				return { status: 'skipped-stale' };
+			}
+			const { index } = await this.loadWithStatusInternal();
+			const existing = index.records[key];
+			if (
+				!existing
+				|| existing.pendingPublish !== undefined
+				|| existing.lastPrNumber !== null
+				|| existing.prHeadSha !== null
+				|| existing.prBranch !== null
+				|| existing.lastCommitSha !== input.expectedCommitSha
+				|| existing.targetRepo !== input.expectedTargetRepo
+				|| existing.targetBranch !== input.expectedTargetBranch
+				|| existing.remotePath !== input.expectedRemotePath
+			) {
+				return { status: 'skipped-stale' };
+			}
+
+			if (
+				existing.lastVerifiedLive !== null
+				&& isSameVerifiedLiveEvidenceTuple(existing.lastVerifiedLive, evidence)
+			) {
+				return {
+					status: 'persisted',
+					record: existing,
+					appendedHistory: false,
+				};
+			}
+
+			if (!input.isStillCurrent()) {
+				return { status: 'skipped-stale' };
+			}
+
+			const verifiedEntry: PublicationHistoryEntryV2 = {
+				entryId: input.historyEntryId,
+				kind: 'verified-live',
+				source: 'live-verify',
+				recordedAt: evidence.verifiedAt,
+				targetRepo: evidence.targetRepo,
+				targetBranch: evidence.targetBranch,
+				remotePath: evidence.remotePath,
+				commitSha: evidence.commitSha,
+				blobSha: existing.lastMergedBlobSha,
+				snapshotHash: null,
+				prNumber: null,
+				prBranch: null,
+				intentId: null,
+				...(evidence.observedReleaseId !== undefined ? { releaseId: evidence.observedReleaseId } : {}),
+				environment: evidence.environment,
+				treeShaVerified: evidence.treeShaVerified,
+			};
+
+			const nextRecord: PublicationIndexRecordV2 = {
+				...existing,
+				lastVerifiedLive: evidence,
+				history: appendHistoryEntry(existing.history, verifiedEntry),
+			};
+
+			await this.persistIndexInternal({
+				schemaVersion: 2,
+				records: {
+					...index.records,
+					[key]: nextRecord,
+				},
+			});
+
+			return {
+				status: 'persisted',
+				record: nextRecord,
+				appendedHistory: true,
+			};
 		});
 	}
 
@@ -385,8 +524,9 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 	}
 
 	private async loadWithStatusInternal(): Promise<{
-		readonly index: PublicationIndexFileV1;
+		readonly index: PublicationIndexFileV2;
 		readonly recoveredFromBackup: boolean;
+		readonly migratedFromV1: boolean;
 	}> {
 		const primaryRaw = await this.withEbusyRetry(() => this.storage.readPrimary());
 		if (primaryRaw !== null) {
@@ -396,7 +536,13 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 				return {
 					index: parsedPrimary.value,
 					recoveredFromBackup: false,
+					migratedFromV1: parsedPrimary.migratedFromV1,
 				};
+			}
+
+			if (parsedPrimary.unsupportedFutureVersion === true) {
+				this.lockedCorrupted = true;
+				throw new IndexCorruptedError(parsedPrimary.error, null);
 			}
 
 			const backupRaw = await this.withEbusyRetry(() => this.storage.readBackup());
@@ -410,6 +556,7 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 				return {
 					index: parsedBackup.value,
 					recoveredFromBackup: true,
+					migratedFromV1: parsedBackup.migratedFromV1,
 				};
 			}
 
@@ -423,6 +570,7 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			return {
 				index: createEmptyPublicationIndexFile(),
 				recoveredFromBackup: false,
+				migratedFromV1: false,
 			};
 		}
 
@@ -432,6 +580,7 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			return {
 				index: parsedBackup.value,
 				recoveredFromBackup: true,
+				migratedFromV1: parsedBackup.migratedFromV1,
 			};
 		}
 
@@ -439,12 +588,12 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		throw new IndexCorruptedError('Primary publication index is missing.', parsedBackup.error);
 	}
 
-	private async persistIndexInternal(nextIndex: PublicationIndexFileV1): Promise<void> {
+	private async persistIndexInternal(nextIndex: PublicationIndexFileV2): Promise<void> {
 		if (this.lockedCorrupted) {
 			throw new IndexCorruptedError('Publication index writes are locked due to index corruption.', null);
 		}
 
-		const validated = parsePublicationIndexFileV1(nextIndex);
+		const validated = parsePublicationIndexFileV2(nextIndex);
 		if (!validated.ok) {
 			throw new TypeError(validated.error);
 		}

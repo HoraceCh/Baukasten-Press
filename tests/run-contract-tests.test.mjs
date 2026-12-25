@@ -43,6 +43,7 @@ test('contract runner accepts no arguments and uses only the canonical contract 
 		'tests/m1-github-and-index.test.ts',
 		'tests/m1-publish-workflow-and-ui.test.ts',
 		'tests/m2-deployment-verification.test.ts',
+		'tests/m2-history-and-recovery.test.ts',
 	]);
 	assert.equal(environmentTest, 'tests/environment-contract.test.mjs');
 });
@@ -76,6 +77,7 @@ test('contract child has fixed permissioned arguments and no user-provided paths
 		path.join('.npm-cache', 'contract-tests', 'm1-github-and-index.test.mjs'),
 		path.join('.npm-cache', 'contract-tests', 'm1-publish-workflow-and-ui.test.mjs'),
 		path.join('.npm-cache', 'contract-tests', 'm2-deployment-verification.test.mjs'),
+		path.join('.npm-cache', 'contract-tests', 'm2-history-and-recovery.test.mjs'),
 	]);
 });
 
@@ -94,6 +96,7 @@ test('contract child plan is immutable and exactly maps the fixed canonical suit
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'm1-github-and-index.test.mjs'), failureCode: 'M1_GITHUB_INDEX_TESTS_INVALID' },
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'm1-publish-workflow-and-ui.test.mjs'), failureCode: 'M1_WORKFLOW_UI_TESTS_INVALID' },
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'm2-deployment-verification.test.mjs'), failureCode: 'M2_DEPLOYMENT_VERIFICATION_TESTS_INVALID' },
+		{ testPath: path.join('.npm-cache', 'contract-tests', 'm2-history-and-recovery.test.mjs'), failureCode: 'M2_HISTORY_AND_RECOVERY_TESTS_INVALID' },
 	]);
 });
 

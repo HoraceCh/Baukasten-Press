@@ -6,7 +6,11 @@ import {
 	type GitCommitSha1,
 	type IsoUtcTimestamp,
 } from '../domain/v422-types';
-import type { PublicationIndexRecordV1 } from './publication-index';
+import type {
+	PublicationIndexRecordV1,
+	PublicationIndexRecordV2,
+	VerifiedLiveEvidenceV2,
+} from './publication-index';
 import {
 	hasControlCharacter,
 	hasUnsafeKeysDeep,
@@ -183,6 +187,11 @@ export interface DeploymentObservationSnapshot {
 		readonly state: 'not-checked' | 'loading' | 'loaded';
 		readonly result?: LiveVerificationResult;
 	};
+	readonly lastVerifiedLive: VerifiedLiveEvidenceV2 | null;
+	readonly isVerifiedLiveFresh: boolean;
+	readonly verifiedSource: 'persisted' | 'session-only' | 'none';
+	readonly persistenceStatus: 'idle' | 'persisted' | 'failed';
+	readonly persistenceWarning: string | null;
 	readonly lastVerifiedInSession?: SessionVerifiedEntry;
 	readonly isSessionVerificationStale: boolean;
 	readonly sourceChangedFromBaseline: boolean;
@@ -634,7 +643,9 @@ export function parseReleaseBeaconV1(
 	return { ok: true, beacon };
 }
 
-export function resolveVerificationTarget(record: PublicationIndexRecordV1 | null): VerificationTarget {
+export function resolveVerificationTarget(
+	record: PublicationIndexRecordV1 | PublicationIndexRecordV2 | null,
+): VerificationTarget {
 	if (record === null || record.pendingPublish !== undefined) {
 		return { kind: 'none', reason: 'no-record-or-pending' };
 	}

@@ -39,7 +39,7 @@ import {
 	parsePluginDataEnvelope,
 } from '../src/contracts/site-profile';
 import {
-	createEmptyPublicationIndexFile,
+	createEmptyPublicationIndexFileV1,
 	indexRecordKey,
 	parsePublicationIndexFileV1,
 } from '../src/contracts/publication-index';
@@ -507,7 +507,7 @@ test('Astro site profile and plugin data envelope validation fail closed and pre
 });
 
 test('publication index file validation accepts valid records and fails closed on corruption', () => {
-	const empty = createEmptyPublicationIndexFile();
+	const empty = createEmptyPublicationIndexFileV1();
 	assert.deepEqual(parsePublicationIndexFileV1(empty), { ok: true, value: empty });
 
 	const localPath = asPosixRelativePath('Notes/Hello.md');

@@ -19,6 +19,10 @@ import {
 	type LiveVerificationResult,
 } from '../contracts/deployment-verification';
 import type { GitPublishAssetEntry, PublishProgressEvent } from '../contracts/git-provider';
+import type {
+	PublicationHistoryEntryV2,
+	PublicationIndexRecordV2,
+} from '../contracts/publication-index';
 import { isValidGitHubRepoSlug, sanitizeErrorSummary } from '../contracts/v422-security';
 import type { DiffLine, PosixRelativePath } from '../domain/v422-types';
 import {
@@ -43,6 +47,7 @@ interface PrimaryActionSpec {
 
 interface TruthRailDom {
 	readonly rootEl: HTMLElement;
+	readonly sublabelEl: HTMLElement;
 	readonly tier1El: HTMLElement;
 	readonly tier1LabelEl: HTMLElement;
 	readonly tier1ShaEl: HTMLElement;
@@ -64,6 +69,14 @@ interface TruthRailDom {
 	readonly livePendingEl: HTMLElement;
 }
 
+interface HistoryPanelDom {
+	readonly detailsEl: HTMLDetailsElement;
+	readonly summaryEl: HTMLElement;
+	readonly countBadgeEl: HTMLElement;
+	readonly bodyEl: HTMLElement;
+	signature: string;
+}
+
 let nextTruthRailInstanceId = 0;
 
 export class PublishingWorkspaceView extends ItemView {
@@ -71,6 +84,10 @@ export class PublishingWorkspaceView extends ItemView {
 	private unsubscribeObservation: (() => void) | null = null;
 	private truthRailHostEl: HTMLElement | null = null;
 	private truthRailDom: TruthRailDom | null = null;
+	private historyHostEl: HTMLElement | null = null;
+	private historyPanelDom: HistoryPanelDom | null = null;
+	private historyExpanded = false;
+	private activeHistoryDetailsEl: HTMLDetailsElement | null = null;
 	private readonly truthRailInstanceId: string;
 	private pendingTruthRailFocus: 'ci' | 'live' | null = null;
 	private modalOpen = false;
@@ -104,6 +121,7 @@ export class PublishingWorkspaceView extends ItemView {
 		});
 		this.unsubscribeObservation = this.coordinator.subscribeObservation(() => {
 			this.patchTruthRail();
+			this.patchHistoryPanel();
 		});
 		this.refreshView();
 		return Promise.resolve();
@@ -120,6 +138,9 @@ export class PublishingWorkspaceView extends ItemView {
 		}
 		this.truthRailHostEl = null;
 		this.truthRailDom = null;
+		this.historyHostEl = null;
+		this.historyPanelDom = null;
+		this.activeHistoryDetailsEl = null;
 		this.pendingTruthRailFocus = null;
 		this.contentEl.empty();
 		return Promise.resolve();
@@ -132,6 +153,9 @@ export class PublishingWorkspaceView extends ItemView {
 		container.addClass('baukasten-press', 'bp-workspace');
 		this.truthRailHostEl = null;
 		this.truthRailDom = null;
+		this.historyHostEl = null;
+		this.historyPanelDom = null;
+		this.activeHistoryDetailsEl = null;
 
 		const busy = state.kind === 'preparing' || state.kind === 'publishing' || state.kind === 'reconciling';
 		container.setAttribute('aria-busy', busy ? 'true' : 'false');
@@ -143,8 +167,145 @@ export class PublishingWorkspaceView extends ItemView {
 			this.truthRailHostEl = container.createDiv({ cls: 'bp-truth-rail-host' });
 			this.patchTruthRail();
 		}
+		if (shouldShowHistoryPanel(state)) {
+			this.historyHostEl = container.createDiv({ cls: 'bp-history-host' });
+			this.patchHistoryPanel();
+		}
 		this.renderPublicationTrail(container, state);
 		this.renderStateBody(container, state);
+	}
+
+	public patchHistoryPanel(): void {
+		if (!this.historyHostEl) {
+			return;
+		}
+		const state = this.coordinator.getState();
+		const record = state.context.existingRecord;
+		if (!shouldShowHistoryPanel(state) || record === null) {
+			this.historyHostEl.empty();
+			this.historyPanelDom = null;
+			this.activeHistoryDetailsEl = null;
+			return;
+		}
+
+		const profile = state.context.profile;
+		const entries = record.history;
+		const siteOriginUrl = profile?.deploymentVerification?.siteOriginUrl ?? '';
+		const siteBase = profile?.siteBase ?? '/';
+		const live = record.lastVerifiedLive;
+		const signature = JSON.stringify([
+			record.localPath,
+			record.profileId,
+			siteOriginUrl,
+			siteBase,
+			live?.commitSha ?? null,
+			live?.targetRepo ?? null,
+			live?.targetBranch ?? null,
+			live?.remotePath ?? null,
+			live?.environment ?? null,
+			live?.environmentUrl ?? null,
+			live?.observedReleaseId ?? null,
+			entries.map((entry) => entry.entryId).join(','),
+		]);
+
+		let dom = this.historyPanelDom;
+		if (dom !== null && dom.signature === signature) {
+			return;
+		}
+
+		if (dom === null) {
+			const detailsEl = this.historyHostEl.createEl('details', { cls: 'bp-panel bp-history-panel' });
+			detailsEl.open = this.historyExpanded;
+			this.activeHistoryDetailsEl = detailsEl;
+			detailsEl.addEventListener('toggle', () => {
+				if (this.activeHistoryDetailsEl === detailsEl) {
+					this.historyExpanded = detailsEl.open;
+				}
+			});
+
+			const summaryEl = detailsEl.createEl('summary', { cls: 'bp-history-summary' });
+			const summaryInner = summaryEl.createSpan({ cls: 'bp-history-summary-inner' });
+			summaryInner.createSpan({ text: 'Recent publication history', cls: 'bp-panel-title' });
+			const countBadgeEl = summaryInner.createSpan({ cls: 'bp-badge bp-mono' });
+			const bodyEl = detailsEl.createDiv({ cls: 'bp-history-body' });
+
+			dom = {
+				detailsEl,
+				summaryEl,
+				countBadgeEl,
+				bodyEl,
+				signature: '',
+			};
+			this.historyPanelDom = dom;
+		}
+
+		dom.countBadgeEl.setText(`(${entries.length})`);
+		dom.bodyEl.empty();
+
+		if (entries.length === 0) {
+			dom.bodyEl.createEl('p', {
+				text: 'No recorded publication events yet. Prepare and publish this note to start tracking history.',
+				cls: 'bp-muted bp-history-empty',
+			});
+			dom.signature = signature;
+			return;
+		}
+
+		const list = dom.bodyEl.createEl('ol', { cls: 'bp-history-list' });
+		for (const entry of entries) {
+			this.renderHistoryRow(list, entry, record, siteOriginUrl, siteBase);
+		}
+		dom.signature = signature;
+	}
+
+	private renderHistoryRow(
+		list: HTMLElement,
+		entry: PublicationHistoryEntryV2,
+		record: PublicationIndexRecordV2,
+		siteOriginUrl: string,
+		siteBase: string,
+	): void {
+		const row = list.createEl('li', { cls: 'bp-history-row' });
+		const head = row.createDiv({ cls: 'bp-history-row-head' });
+		const badgeInfo = resolveHistoryBadgeDisplay(entry.kind);
+		const badge = head.createSpan({ cls: 'bp-status' });
+		badge.setAttribute('data-state', badgeInfo.dataState);
+		badge.setText(badgeInfo.label);
+		head.createSpan({ text: entry.recordedAt, cls: 'bp-muted bp-mono bp-history-time' });
+
+		const meta = row.createDiv({ cls: 'bp-history-row-meta' });
+		if (entry.commitSha !== null) {
+			meta.createSpan({ text: entry.commitSha.slice(0, 8), cls: 'bp-badge bp-mono' });
+		}
+
+		const detailParts: string[] = [];
+		if (entry.prNumber !== null) {
+			detailParts.push(`PR #${entry.prNumber}`);
+		}
+		detailParts.push(sanitizeDisplayText(entry.remotePath, 120));
+		detailParts.push(resolveHistorySourceLabel(entry.source));
+		if (entry.kind === 'verified-live' && entry.environment !== undefined) {
+			detailParts.push(`env ${sanitizeDisplayText(entry.environment, 64)}`);
+			detailParts.push(entry.treeShaVerified === true ? 'tree verified' : 'commit verified');
+		}
+		if (entry.postMergeDrift === true) {
+			detailParts.push('drift detected');
+		}
+		if (entry.submittedMismatch === true) {
+			detailParts.push('draft differed');
+		}
+		meta.createSpan({ text: detailParts.join(' · '), cls: 'bp-muted' });
+
+		const safeLink = resolveSafeHistoryLink(entry, record, siteOriginUrl, siteBase);
+		if (safeLink !== null) {
+			const link = meta.createEl('a', {
+				text: safeLink.label,
+				cls: 'bp-link bp-history-link',
+			});
+			link.href = safeLink.href;
+			link.target = '_blank';
+			link.rel = 'noopener noreferrer';
+		}
 	}
 
 	public patchTruthRail(): void {
@@ -166,6 +327,7 @@ export class PublishingWorkspaceView extends ItemView {
 		dom.rootEl.hidden = false;
 
 		const snapshot = this.coordinator.getDeploymentObservation();
+		dom.sublabelEl.setText(resolveTruthSublabel(snapshot));
 		const activeEl = document.activeElement;
 		const hadCiFocus = activeEl === dom.checkCiBtnEl;
 		const hadLiveFocus = activeEl === dom.verifyBtnEl;
@@ -219,7 +381,11 @@ export class PublishingWorkspaceView extends ItemView {
 
 		dom.unpublishedBadgeEl.hidden = !(
 			snapshot.sourceChangedFromBaseline
-			&& (liveBadgeInfo.showUnpublishedNotice || snapshot.lastVerifiedInSession !== undefined)
+			&& (
+				liveBadgeInfo.showUnpublishedNotice
+				|| snapshot.lastVerifiedInSession !== undefined
+				|| snapshot.lastVerifiedLive !== null
+			)
 		);
 
 		const liveDisabledReason = resolveVerifyLiveDisabledReason(state, snapshot);
@@ -266,8 +432,8 @@ export class PublishingWorkspaceView extends ItemView {
 		const card = host.createDiv({ cls: 'bp-panel bp-truth-card' });
 		const header = card.createDiv({ cls: 'bp-panel-header bp-truth-header' });
 		header.createEl('h3', { text: 'Delivery & live truth', cls: 'bp-panel-title' });
-		header.createSpan({
-			text: 'Session observation (not saved across restarts)',
+		const sublabelEl = header.createSpan({
+			text: 'CI checks are session-only; verified live results save locally',
 			cls: 'bp-truth-sublabel',
 		});
 
@@ -360,6 +526,7 @@ export class PublishingWorkspaceView extends ItemView {
 
 		return {
 			rootEl: card,
+			sublabelEl,
 			tier1El,
 			tier1LabelEl,
 			tier1ShaEl,
@@ -438,18 +605,27 @@ export class PublishingWorkspaceView extends ItemView {
 		siteBase: string,
 	): void {
 		const liveResult = snapshot.live.result;
-		if (
-			snapshot.isSessionVerificationStale
-			&& snapshot.lastVerifiedInSession !== undefined
-			&& liveResult?.status !== 'verified-live'
-		) {
+		const persistedEvidence = snapshot.lastVerifiedLive;
+		const staleCandidate = persistedEvidence ?? snapshot.lastVerifiedInSession ?? null;
+		const isFreshLiveSession = liveResult?.status === 'verified-live'
+			&& snapshot.isVerifiedLiveFresh;
+		const isFreshHydrated = liveResult === undefined
+			&& persistedEvidence !== null
+			&& snapshot.isVerifiedLiveFresh;
+		const hasStaleVerification = !isFreshLiveSession
+			&& !isFreshHydrated
+			&& staleCandidate !== null
+			&& ((persistedEvidence !== null && !snapshot.isVerifiedLiveFresh) || snapshot.isSessionVerificationStale);
+
+		if (hasStaleVerification && staleCandidate !== null) {
 			const isNewerCommit = snapshot.target.kind === 'merged-commit'
-				&& snapshot.target.commitSha !== snapshot.lastVerifiedInSession.commitSha;
+				&& snapshot.target.commitSha !== staleCandidate.commitSha;
+			const sourceWord = snapshot.verifiedSource === 'persisted' ? 'Saved' : 'Previous session';
 			dom.staleNoteEl.hidden = false;
 			dom.staleNoteEl.setText(
 				isNewerCommit
-					? `Previous session verification (${snapshot.lastVerifiedInSession.commitSha.slice(0, 8)}) is stale after a newer commit. Run Verify live site again.`
-					: `Previous session verification (${snapshot.lastVerifiedInSession.commitSha.slice(0, 8)}) is stale after a target, relink, or profile configuration change. Run Verify live site again.`,
+					? `${sourceWord} live verification (${staleCandidate.commitSha.slice(0, 8)}, ${staleCandidate.verifiedAt}) is stale after a newer commit. Run Verify live site again.`
+					: `${sourceWord} live verification (${staleCandidate.commitSha.slice(0, 8)}, ${staleCandidate.verifiedAt}) is stale after a target, relink, or profile configuration change. Run Verify live site again.`,
 			);
 		} else {
 			dom.staleNoteEl.hidden = true;
@@ -466,30 +642,46 @@ export class PublishingWorkspaceView extends ItemView {
 		dom.livePendingEl.hidden = true;
 		dom.livePendingEl.setText('');
 
-		if (!liveResult) {
-			return;
-		}
-
-		if (
-			liveResult.status === 'verified-live'
-			&& !snapshot.isSessionVerificationStale
-			&& liveResult.environmentUrl !== undefined
-			&& validateSiteOriginUrl(siteOriginUrl).ok
-		) {
-			const envCheck = validateEnvironmentUrl(liveResult.environmentUrl, siteOriginUrl, siteBase);
-			if (envCheck.ok) {
-				dom.liveLinkEl.hidden = false;
-				dom.liveLinkEl.href = envCheck.url;
+		if (isFreshLiveSession || isFreshHydrated) {
+			const envUrl = liveResult?.environmentUrl ?? persistedEvidence?.environmentUrl;
+			if (envUrl !== undefined && validateSiteOriginUrl(siteOriginUrl).ok) {
+				const envCheck = validateEnvironmentUrl(envUrl, siteOriginUrl, siteBase);
+				if (envCheck.ok) {
+					dom.liveLinkEl.hidden = false;
+					dom.liveLinkEl.href = envCheck.url;
+				}
 			}
+			const commitSha = liveResult?.expectedCommitSha ?? persistedEvidence?.commitSha ?? '';
+			const treeVerified = liveResult?.treeShaVerified ?? persistedEvidence?.treeShaVerified ?? false;
+			const verifiedAt = persistedEvidence?.verifiedAt ?? liveResult?.verifiedAt;
+			const releaseId = liveResult?.observedReleaseId ?? persistedEvidence?.observedReleaseId;
 			const metaParts = [
-				`Verified ${liveResult.expectedCommitSha?.slice(0, 8) ?? ''}`.trim(),
-				liveResult.treeShaVerified ? 'tree verified' : 'commit verified (beacon omitted tree hash)',
+				`Verified ${commitSha.slice(0, 8)}`.trim(),
+				treeVerified ? 'tree verified' : 'commit verified (beacon omitted tree hash)',
 			];
-			if (liveResult.observedReleaseId) {
-				metaParts.push(`release ${sanitizeDisplayText(liveResult.observedReleaseId, 64)}`);
+			if (verifiedAt) {
+				metaParts.push(verifiedAt);
+			}
+			if (releaseId) {
+				metaParts.push(`release ${sanitizeDisplayText(releaseId, 64)}`);
+			}
+			if (snapshot.verifiedSource === 'persisted') {
+				metaParts.push('saved locally');
 			}
 			dom.liveMetaEl.hidden = false;
 			dom.liveMetaEl.setText(metaParts.join(' · '));
+		}
+
+		if (snapshot.persistenceStatus === 'failed' && liveResult?.status === 'verified-live') {
+			dom.liveCalloutEl.hidden = false;
+			dom.liveCalloutEl.setAttribute('data-severity', 'warning');
+			dom.liveCalloutEl.setText(
+				`Session only — failed to save locally: ${sanitizeDisplayText(snapshot.persistenceWarning ?? 'Unknown write error', 220)}.`,
+			);
+			return;
+		}
+
+		if (isFreshLiveSession || isFreshHydrated || !liveResult) {
 			return;
 		}
 
@@ -500,6 +692,7 @@ export class PublishingWorkspaceView extends ItemView {
 			|| liveResult.status === 'permission-missing'
 			|| liveResult.status === 'unavailable'
 		) {
+			const calloutText = buildLiveCalloutText(liveResult);
 			dom.liveCalloutEl.hidden = false;
 			dom.liveCalloutEl.setAttribute(
 				'data-severity',
@@ -507,7 +700,11 @@ export class PublishingWorkspaceView extends ItemView {
 					? 'error'
 					: 'warning',
 			);
-			dom.liveCalloutEl.setText(buildLiveCalloutText(liveResult));
+			dom.liveCalloutEl.setText(
+				snapshot.persistenceStatus === 'failed'
+					? `${calloutText} Previous save error: ${sanitizeDisplayText(snapshot.persistenceWarning ?? 'Unknown write error', 160)}.`
+					: calloutText,
+			);
 			return;
 		}
 
@@ -755,6 +952,12 @@ export class PublishingWorkspaceView extends ItemView {
 			container.createDiv({
 				text: context.legacyQueueWarning,
 				cls: 'bp-banner bp-banner--neutral',
+			});
+		}
+		if (context.syncAdvisory) {
+			container.createDiv({
+				text: sanitizeDisplayText(context.syncAdvisory, 320),
+				cls: 'bp-banner bp-banner--warning bp-advisory',
 			});
 		}
 		if (context.sourceChangedFromBaseline && context.baselineShaShort) {
@@ -1017,6 +1220,13 @@ export class PublishingWorkspaceView extends ItemView {
 			container.createDiv({
 				text: 'Target branch advanced on GitHub after the pull request was opened; review changes carefully.',
 				cls: 'bp-banner bp-banner--warning',
+			});
+		}
+
+		if (review.remoteSync.kind === 'ready-direct' && review.remoteSync.openPrAdvisory) {
+			container.createDiv({
+				text: sanitizeDisplayText(review.remoteSync.openPrAdvisory, 320),
+				cls: 'bp-banner bp-banner--warning bp-advisory',
 			});
 		}
 
@@ -1583,6 +1793,109 @@ function shouldShowTruthRail(state: WorkflowViewState): boolean {
 	);
 }
 
+function shouldShowHistoryPanel(state: WorkflowViewState): boolean {
+	return state.kind !== 'empty' && state.context.existingRecord !== null;
+}
+
+function resolveTruthSublabel(snapshot: DeploymentObservationSnapshot): string {
+	if (snapshot.persistenceStatus === 'failed') {
+		return 'Live verification could not be saved locally (session only)';
+	}
+	if (snapshot.verifiedSource === 'persisted') {
+		return 'CI checks are session-only; live verification is saved locally';
+	}
+	return 'CI checks are session-only; verified live results save locally';
+}
+
+function resolveHistoryBadgeDisplay(kind: PublicationHistoryEntryV2['kind']): {
+	readonly label: string;
+	readonly dataState: string;
+} {
+	switch (kind) {
+		case 'committed-direct':
+			return { label: 'Committed direct', dataState: 'published' };
+		case 'pr-opened':
+			return { label: 'Pull request opened', dataState: 'awaiting-human-review' };
+		case 'pr-updated':
+			return { label: 'Pull request updated', dataState: 'awaiting-human-review' };
+		case 'pr-merged':
+			return { label: 'Pull request merged', dataState: 'published' };
+		case 'pr-closed':
+			return { label: 'Pull request closed', dataState: 'needs-human-intervention' };
+		case 'verified-live':
+			return { label: 'Verified live', dataState: 'published' };
+		case 'reconciled-not-landed':
+			return { label: 'Not landed', dataState: 'idle' };
+		case 'manual-relink':
+			return { label: 'Manual relink', dataState: 'awaiting-human-review' };
+	}
+}
+
+function resolveHistorySourceLabel(source: PublicationHistoryEntryV2['source']): string {
+	switch (source) {
+		case 'publish':
+			return 'Publish';
+		case 'sync-check':
+			return 'Sync check';
+		case 'auto-reconcile':
+			return 'Auto reconcile';
+		case 'manual-bind':
+			return 'Manual bind';
+		case 'manual-not-landed':
+			return 'Manual clear';
+		case 'manual-relink':
+			return 'Manual relink';
+		case 'live-verify':
+			return 'Live verify';
+	}
+}
+
+function resolveSafeHistoryLink(
+	entry: PublicationHistoryEntryV2,
+	record: PublicationIndexRecordV2,
+	siteOriginUrl: string,
+	siteBase: string,
+): { readonly label: string; readonly href: string } | null {
+	if (entry.kind === 'verified-live') {
+		const live = record.lastVerifiedLive;
+		if (
+			live !== null
+			&& entry.commitSha === live.commitSha
+			&& entry.targetRepo === live.targetRepo
+			&& entry.targetBranch === live.targetBranch
+			&& entry.remotePath === live.remotePath
+			&& entry.environment === live.environment
+			&& entry.releaseId === live.observedReleaseId
+			&& validateSiteOriginUrl(siteOriginUrl).ok
+		) {
+			const envCheck = validateEnvironmentUrl(live.environmentUrl, siteOriginUrl, siteBase);
+			if (envCheck.ok) {
+				return { label: 'Open live site', href: envCheck.url };
+			}
+		}
+		return null;
+	}
+	if (!isValidGitHubRepoSlug(entry.targetRepo)) {
+		return null;
+	}
+	const [owner = '', repo = ''] = entry.targetRepo.split('/');
+	const encodedOwner = encodeURIComponent(owner);
+	const encodedRepo = encodeURIComponent(repo);
+	if (entry.prNumber !== null) {
+		const candidate = `https://github.com/${encodedOwner}/${encodedRepo}/pull/${entry.prNumber}`;
+		if (isSafeGitHubRepoUrl(candidate, entry.targetRepo)) {
+			return { label: 'View pull request', href: candidate };
+		}
+	}
+	if (entry.commitSha !== null) {
+		const candidate = `https://github.com/${encodedOwner}/${encodedRepo}/commit/${entry.commitSha}`;
+		if (isSafeGitHubRepoUrl(candidate, entry.targetRepo)) {
+			return { label: 'View commit', href: candidate };
+		}
+	}
+	return null;
+}
+
 function resolveCiBadgeDisplay(snapshot: DeploymentObservationSnapshot): {
 	readonly label: string;
 	readonly dataState: string;
@@ -1620,14 +1933,25 @@ function resolveLiveBadgeDisplay(snapshot: DeploymentObservationSnapshot): {
 	if (snapshot.live.state === 'loading') {
 		return { label: 'Verifying...', dataState: 'producing', showUnpublishedNotice: false };
 	}
+	const staleCandidate = snapshot.lastVerifiedLive ?? snapshot.lastVerifiedInSession;
 	const staleLabel = snapshot.target.kind === 'merged-commit'
-		&& snapshot.lastVerifiedInSession !== undefined
-		&& snapshot.target.commitSha !== snapshot.lastVerifiedInSession.commitSha
+		&& staleCandidate !== undefined
+		&& snapshot.target.commitSha !== staleCandidate.commitSha
 		? 'Verified live (stale — newer commit)'
 		: 'Verified live (stale — target changed)';
 	const result = snapshot.live.result;
 	if (!result) {
-		if (snapshot.isSessionVerificationStale && snapshot.lastVerifiedInSession !== undefined) {
+		if (snapshot.lastVerifiedLive !== null && snapshot.isVerifiedLiveFresh) {
+			return {
+				label: 'Verified live · GitHub Pages',
+				dataState: 'published',
+				showUnpublishedNotice: true,
+			};
+		}
+		if (
+			(snapshot.lastVerifiedLive !== null && !snapshot.isVerifiedLiveFresh)
+			|| (snapshot.isSessionVerificationStale && snapshot.lastVerifiedInSession !== undefined)
+		) {
 			return {
 				label: staleLabel,
 				dataState: 'awaiting-human-review',
@@ -1638,10 +1962,17 @@ function resolveLiveBadgeDisplay(snapshot: DeploymentObservationSnapshot): {
 	}
 	switch (result.status) {
 		case 'verified-live':
-			if (snapshot.isSessionVerificationStale) {
+			if (!snapshot.isVerifiedLiveFresh) {
 				return {
 					label: staleLabel,
 					dataState: 'awaiting-human-review',
+					showUnpublishedNotice: true,
+				};
+			}
+			if (snapshot.persistenceStatus === 'failed') {
+				return {
+					label: 'Verified live (session only)',
+					dataState: 'published',
 					showUnpublishedNotice: true,
 				};
 			}
@@ -1718,16 +2049,16 @@ function buildCiCalloutText(result: CiObservationResult): string {
 	const detail = result.message ? sanitizeDisplayText(result.message, 240) : '';
 	if (result.status === 'failure') {
 		return detail.length > 0
-			? `CI checks failed on GitHub. ${detail} Fix the failing check and run Check CI again.`
-			: 'CI checks failed on GitHub. Inspect the failing check on GitHub and run Check CI again.';
+			? `CI checks failed on GitHub. ${detail} Fix the failing check and run Check status again.`
+			: 'CI checks failed on GitHub. Inspect the failing check on GitHub and run Check status again.';
 	}
 	if (result.status === 'permission-missing') {
 		const missing = result.missingCapabilities?.join(' and ') ?? 'checks or commit statuses';
-		return `Missing read permission for ${missing}. Grant read-only fine-grained PAT permissions (Checks: Read, Commit statuses: Read) and run Check CI again.`;
+		return `Missing read permission for ${missing}. Grant read-only fine-grained PAT permissions (Checks: Read, Commit statuses: Read) and run Check status again.`;
 	}
 	return detail.length > 0
-		? `CI status is unavailable: ${detail} Try Check CI again later.`
-		: 'CI status is unavailable from GitHub right now. Try Check CI again later.';
+		? `CI status is unavailable: ${detail} Try Check status again later.`
+		: 'CI status is unavailable from GitHub right now. Try Check status again later.';
 }
 
 function buildLiveCalloutText(result: LiveVerificationResult): string {
