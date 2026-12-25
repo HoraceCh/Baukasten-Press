@@ -76,6 +76,118 @@ export interface MediaProcessOptions {
 	readonly formatAssetFileName?: (vaultPath: PosixRelativePath, outputSha256: ContentSha256) => string;
 }
 
+export const LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB = 150;
+export const SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB = 180;
+export const FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB = 180;
+export const REPEATED_FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB = 200;
+
+export type MediaMemoryBudgetViolationCode =
+	| 'INVALID_MEASUREMENT'
+	| 'SINGLE_LOSSLESS_BUDGET_EXCEEDED'
+	| 'FIVE_LOSSLESS_BUDGET_EXCEEDED'
+	| 'SINGLE_ROTATION_BUDGET_EXCEEDED'
+	| 'FIVE_ROTATION_BUDGET_EXCEEDED'
+	| 'POST_ROTATION_RECOVERY_EXCEEDED';
+
+export interface MediaMemoryBudgetInput {
+	readonly baselineMiB: number;
+	readonly singleLosslessPeakDeltaMiB: number;
+	readonly fiveLosslessPeakDeltaMiB: number;
+	readonly singleRotationPeakDeltaMiB: number;
+	readonly singleRotationSettledMiB: number;
+	readonly fiveRotationPeakDeltaMiB: number;
+	readonly fiveRotationSettledMiB: number;
+	readonly repeatedSingleRotationPeakDeltaMiB: number;
+	readonly repeatedSingleRotationSettledMiB: number;
+	readonly repeatedFiveRotationPeakDeltaMiB: number;
+	readonly repeatedFiveRotationSettledMiB: number;
+}
+
+export interface MediaMemoryBudgetResult {
+	readonly ok: boolean;
+	readonly budgetsMiB: {
+		readonly losslessDeltaMiB: number;
+		readonly singleRotationDeltaMiB: number;
+		readonly fiveRotationDeltaMiB: number;
+		readonly repeatedFiveRotationDeltaMiB: number;
+	};
+	readonly violations: readonly MediaMemoryBudgetViolationCode[];
+}
+
+function isFinitePositive(value: unknown): value is number {
+	return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function isFiniteNonNegative(value: unknown): value is number {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function evaluateMediaMemoryBudgets(input: MediaMemoryBudgetInput): MediaMemoryBudgetResult {
+	const budgetsMiB = {
+		losslessDeltaMiB: LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB,
+		singleRotationDeltaMiB: SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
+		fiveRotationDeltaMiB: FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
+		repeatedFiveRotationDeltaMiB: REPEATED_FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB,
+	};
+
+	const candidate: unknown = input;
+	if (
+		!isPlainRecord(candidate)
+		|| !isFinitePositive(input.baselineMiB)
+		|| !isFiniteNonNegative(input.singleLosslessPeakDeltaMiB)
+		|| !isFiniteNonNegative(input.fiveLosslessPeakDeltaMiB)
+		|| !isFiniteNonNegative(input.singleRotationPeakDeltaMiB)
+		|| !isFinitePositive(input.singleRotationSettledMiB)
+		|| !isFiniteNonNegative(input.fiveRotationPeakDeltaMiB)
+		|| !isFinitePositive(input.fiveRotationSettledMiB)
+		|| !isFiniteNonNegative(input.repeatedSingleRotationPeakDeltaMiB)
+		|| !isFinitePositive(input.repeatedSingleRotationSettledMiB)
+		|| !isFiniteNonNegative(input.repeatedFiveRotationPeakDeltaMiB)
+		|| !isFinitePositive(input.repeatedFiveRotationSettledMiB)
+	) {
+		return {
+			ok: false,
+			budgetsMiB,
+			violations: ['INVALID_MEASUREMENT'],
+		};
+	}
+
+	const violations: MediaMemoryBudgetViolationCode[] = [];
+
+	if (input.singleLosslessPeakDeltaMiB > LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB) {
+		violations.push('SINGLE_LOSSLESS_BUDGET_EXCEEDED');
+	}
+	if (input.fiveLosslessPeakDeltaMiB > LOSSLESS_STRIP_RENDERER_DELTA_BUDGET_MIB) {
+		violations.push('FIVE_LOSSLESS_BUDGET_EXCEEDED');
+	}
+	if (
+		input.singleRotationPeakDeltaMiB > SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| input.repeatedSingleRotationPeakDeltaMiB > SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+	) {
+		violations.push('SINGLE_ROTATION_BUDGET_EXCEEDED');
+	}
+	if (
+		input.fiveRotationPeakDeltaMiB > FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| input.repeatedFiveRotationPeakDeltaMiB > REPEATED_FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+	) {
+		violations.push('FIVE_ROTATION_BUDGET_EXCEEDED');
+	}
+	if (
+		input.singleRotationSettledMiB > input.baselineMiB + SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| input.fiveRotationSettledMiB > input.baselineMiB + FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| input.repeatedSingleRotationSettledMiB > input.baselineMiB + SINGLE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+		|| input.repeatedFiveRotationSettledMiB > input.baselineMiB + FIVE_ROTATION_RENDERER_DELTA_BUDGET_MIB
+	) {
+		violations.push('POST_ROTATION_RECOVERY_EXCEEDED');
+	}
+
+	return {
+		ok: violations.length === 0,
+		budgetsMiB,
+		violations,
+	};
+}
+
 function stripLosslessMetadata(
 	rawBytes: Uint8Array,
 	format: 'jpeg' | 'png',
@@ -100,29 +212,45 @@ export function createBrowserCanvasImageRotator(
 ): ImageRotatorPort {
 	return {
 		async rotateUpright(bytes: Uint8Array, mimeType: 'image/jpeg' | 'image/png'): Promise<Uint8Array> {
-			const bytesCopy = new Uint8Array(bytes.byteLength);
-			bytesCopy.set(bytes);
-			const inputBlob = new Blob([bytesCopy], { type: mimeType });
+			let blobBytes: Uint8Array<ArrayBuffer> | null = (
+				bytes.buffer instanceof ArrayBuffer
+				&& bytes.byteOffset === 0
+				&& bytes.byteLength === bytes.buffer.byteLength
+			)
+				? new Uint8Array(bytes.buffer)
+				: bytes.slice();
+			let inputBlob: Blob | null = new Blob([blobBytes], { type: mimeType });
 			const bitmap = await decodeImageBitmap(inputBlob, { imageOrientation: 'from-image' });
-			const canvas = createCanvas();
+			inputBlob = null;
+			blobBytes = null;
+			let canvas: HTMLCanvasElement | null = null;
+			let bitmapClosed = false;
+			let canvasReleased = false;
 
 			try {
+				canvas = createCanvas();
+				const activeCanvas = canvas;
 				if (bitmap.width > MAX_ROTATION_DIMENSION || bitmap.height > MAX_ROTATION_DIMENSION) {
 					throw new Error(
 						`Decoded image dimensions (${bitmap.width}x${bitmap.height}) exceed ${MAX_ROTATION_DIMENSION}x${MAX_ROTATION_DIMENSION} rotation limit.`,
 					);
 				}
-				canvas.width = bitmap.width;
-				canvas.height = bitmap.height;
-				const context = canvas.getContext('2d', { willReadFrequently: true });
+				activeCanvas.width = bitmap.width;
+				activeCanvas.height = bitmap.height;
+				const context = activeCanvas.getContext('2d', { willReadFrequently: true });
 				if (!context) {
 					throw new Error('Could not acquire 2D canvas context for upright image rotation.');
 				}
-				context.drawImage(bitmap, 0, 0);
+				try {
+					context.drawImage(bitmap, 0, 0);
+				} finally {
+					bitmapClosed = true;
+					bitmap.close();
+				}
 
-				const quality = mimeType === 'image/jpeg' ? 0.92 : undefined;
-				const outputBlob = await new Promise<Blob>((resolve, reject) => {
-					canvas.toBlob(
+				const quality = mimeType === 'image/jpeg' ? 0.85 : undefined;
+				let outputBlob: Blob | null = await new Promise<Blob>((resolve, reject) => {
+					activeCanvas.toBlob(
 						(encoded) => {
 							if (!encoded) {
 								reject(new Error('Canvas image re-encoding returned null output.'));
@@ -135,11 +263,21 @@ export function createBrowserCanvasImageRotator(
 					);
 				});
 
-				return new Uint8Array(await outputBlob.arrayBuffer());
+				canvasReleased = true;
+				activeCanvas.width = 0;
+				activeCanvas.height = 0;
+
+				const outBuffer = await outputBlob.arrayBuffer();
+				outputBlob = null;
+				return new Uint8Array(outBuffer);
 			} finally {
-				bitmap.close();
-				canvas.width = 0;
-				canvas.height = 0;
+				if (!bitmapClosed) {
+					bitmap.close();
+				}
+				if (canvas && !canvasReleased) {
+					canvas.width = 0;
+					canvas.height = 0;
+				}
 			}
 		},
 	};
@@ -207,8 +345,12 @@ export class MediaPipeline {
 				computeDeterministicAssetName(posixBasename(vaultPath), outputSha256, 8));
 
 		// Read, pin, and process one vault asset at a time so multi-MB source buffers are not kept simultaneously.
-		for (const vaultPath of assetPaths) {
-			const rawBytes = await readAssetBytes(vaultPath);
+		for (let index = 0; index < assetPaths.length; index += 1) {
+			const vaultPath = assetPaths[index];
+			if (vaultPath === undefined) {
+				continue;
+			}
+			let rawBytes = await readAssetBytes(vaultPath);
 			if (rawBytes === null) {
 				continue;
 			}
@@ -224,6 +366,16 @@ export class MediaPipeline {
 				emittedByTargetPath,
 				targetPathBySourceVaultPath,
 			);
+			rawBytes = null;
+			if (index < assetPaths.length - 1 && typeof window !== 'undefined') {
+				const lastAsset = outputAssets[outputAssets.length - 1];
+				const wasRotated = lastAsset?.sourceVaultPath === vaultPath
+					&& lastAsset.transformKind === 'oriented-srgb-reencode';
+				const yieldMs = wasRotated ? 150 : 0;
+				await new Promise<void>((resolve) => {
+					window.setTimeout(resolve, yieldMs);
+				});
+			}
 		}
 
 		return {

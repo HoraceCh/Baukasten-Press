@@ -330,10 +330,11 @@ export class BaukastenPressSettingTab extends PluginSettingTab {
 		new Setting(containerEl).setName('Astro site profile').setHeading();
 
 		if (isCorrupted) {
-			containerEl.createDiv({
+			const corruptionBanner = containerEl.createDiv({
 				text: `Plugin settings data is corrupted (${corruptedMessage}). Saving is locked until plugin data is repaired.`,
 				cls: 'bp-banner bp-banner--error',
 			});
+			corruptionBanner.id = 'bp-settings-corrupted-reason';
 		}
 		if (legacyArchiveNotice) {
 			containerEl.createDiv({
@@ -479,6 +480,9 @@ export class BaukastenPressSettingTab extends PluginSettingTab {
 				button.setButtonText('Save profile');
 				button.setCta();
 				button.setDisabled(isCorrupted);
+				if (isCorrupted) {
+					button.buttonEl.setAttribute('aria-describedby', 'bp-settings-corrupted-reason');
+				}
 				button.onClick(() => {
 					if (isCorrupted) {
 						saveStatusEl.setText('Cannot save while plugin settings data is corrupted.');

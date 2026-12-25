@@ -1,18 +1,43 @@
-import { requireApiVersion, type App, type Plugin } from 'obsidian';
+import { normalizePath, requireApiVersion, type App, type Plugin } from 'obsidian';
 
 import type { SecretCredentialPort, SiteProfileStorePort } from '../../application/ports';
+import {
+	isSafeManifestId,
+	resolvePluginDataFromDisk,
+} from '../../contracts/plugin-data-disk-fallback';
 import {
 	parsePluginDataEnvelope,
 	type PluginDataLoadResult,
 	type PluginSettingsEnvelopeV3,
 } from '../../contracts/site-profile';
-import { GITHUB_PAT_SECRET_ID, validateGitHubPatInput } from '../../contracts/v422-security';
+import {
+	GITHUB_PAT_SECRET_ID,
+	validateGitHubPatInput,
+} from '../../contracts/v422-security';
+import { isPosixRelativePath } from '../../domain/v422-types';
+
+type SiteProfilePluginLike = Pick<Plugin, 'loadData' | 'saveData'> & {
+	readonly app?: Pick<App, 'vault'>;
+	readonly manifest?: { readonly id: string };
+};
 
 export class ObsidianSiteProfileStore implements SiteProfileStorePort {
-	public constructor(private readonly plugin: Pick<Plugin, 'loadData' | 'saveData'>) {}
+	public constructor(private readonly plugin: SiteProfilePluginLike) {}
 
 	public async loadEnvelope(): Promise<PluginDataLoadResult> {
 		const rawData: unknown = await this.plugin.loadData();
+		const app = this.plugin.app;
+		const manifestId = this.plugin.manifest?.id;
+		if ((rawData === null || rawData === undefined) && app?.vault?.adapter && typeof manifestId === 'string') {
+			const configDir = normalizePath(app.vault.configDir).replace(/^\/+|\/+$/g, '');
+			if (isPosixRelativePath(configDir) && isSafeManifestId(manifestId)) {
+				const dataPath = normalizePath(`${configDir}/plugins/${manifestId}/data.json`);
+				const fromDisk = await resolvePluginDataFromDisk(app.vault.adapter, dataPath);
+				if (fromDisk !== null) {
+					return fromDisk;
+				}
+			}
+		}
 		return parsePluginDataEnvelope(rawData);
 	}
 

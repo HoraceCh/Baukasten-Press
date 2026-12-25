@@ -143,6 +143,7 @@ export class PrivateLinkResolutionModal extends Modal {
 			text: 'Choose an explicit action for every unpublished reference before continuing.',
 			cls: 'bp-disabled-reason',
 		});
+		helperEl.id = 'bp-private-link-disabled-reason';
 
 		const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
 		const cancelButton = actions.createEl('button', {
@@ -160,6 +161,11 @@ export class PrivateLinkResolutionModal extends Modal {
 			const allSelected = this.items.every((item) => this.selections.has(item.refId));
 			applyButton.disabled = !allSelected;
 			helperEl.hidden = allSelected;
+			if (!allSelected) {
+				applyButton.setAttribute('aria-describedby', 'bp-private-link-disabled-reason');
+			} else {
+				applyButton.removeAttribute('aria-describedby');
+			}
 		};
 
 		for (const item of this.items) {
@@ -337,6 +343,7 @@ export class PublicationConfirmModal extends Modal {
 				text: 'Check the overwrite acknowledgement box above to enable commit confirmation.',
 				cls: 'bp-disabled-reason',
 			});
+			conflictHelper.id = 'bp-confirm-overwrite-disabled-reason';
 		}
 
 		contentEl.createDiv({
@@ -362,12 +369,18 @@ export class PublicationConfirmModal extends Modal {
 		const syncConfirmState = (): void => {
 			if (!this.summary.hasConflict || overwriteAckCheckbox === null) {
 				confirmButton.disabled = false;
+				confirmButton.removeAttribute('aria-describedby');
 				return;
 			}
 			const acked = overwriteAckCheckbox.checked;
 			confirmButton.disabled = !acked;
 			if (conflictHelper) {
 				conflictHelper.hidden = acked;
+				if (!acked) {
+					confirmButton.setAttribute('aria-describedby', 'bp-confirm-overwrite-disabled-reason');
+				} else {
+					confirmButton.removeAttribute('aria-describedby');
+				}
 			}
 		};
 

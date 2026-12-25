@@ -1,7 +1,7 @@
 {
 	"id": "baukasten-press",
 	"name": "Baukasten Press",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"minAppVersion": "1.11.5",
 	"description": "Creates controlled public copies from vault notes and publishes them to GitHub Astro repositories.",
 	"author": "Baukasten Press contributors",

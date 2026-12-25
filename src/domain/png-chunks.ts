@@ -687,18 +687,6 @@ export function findJpegStartOfScanOffset(bytes: Uint8Array): number | null {
 	return scan.valid ? scan.firstSosOffset : null;
 }
 
-export function hasStrippableJpegMetadataMarker(bytes: Uint8Array, startOffset: number): boolean {
-	for (let index = startOffset; index < bytes.byteLength - 1; index += 1) {
-		if (u8(bytes, index) === 0xff) {
-			const next = u8(bytes, index + 1);
-			if ((next >= 0xe1 && next <= 0xed) || next === 0xef || next === 0xfe) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
 export function hasMalformedJpegExifHeader(bytes: Uint8Array): boolean {
 	return !parseJpegExifOrientationStrict(bytes).ok;
 }

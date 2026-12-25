@@ -29,6 +29,10 @@ import {
 	type PublicationIndexRecordV1,
 } from '../src/contracts/publication-index';
 import {
+	isSafeManifestId,
+	resolvePluginDataFromDisk,
+} from '../src/contracts/plugin-data-disk-fallback';
+import {
 	DEFAULT_ASTRO_SITE_PROFILE,
 	parseAstroSiteProfileV1,
 	parsePluginDataEnvelope,
@@ -250,8 +254,13 @@ test('P1-00 & checkAccess handle empty repositories (404/409) and valid repo per
 		targetBranch: 'main',
 	});
 
-	// 404 on branch ref also detects empty repository.
-	const transport404 = new FakeHttpTransport(() => makeResponse(404, { message: 'Not Found' }));
+	// 404 on branch ref also detects empty repository when repo metadata itself is readable.
+	const transport404 = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/repos/horace/astro-blog')) {
+			return makeResponse(200, { default_branch: 'main', permissions: { push: true } });
+		}
+		return makeResponse(404, { message: 'Not Found' });
+	});
 	const provider404 = new GitHubProvider(transport404, makeFixedClock(), registry);
 	assert.deepEqual(await provider404.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, null), {
 		kind: 'empty-repository',
@@ -372,6 +381,8 @@ test('P1-02 & P1-03 checkRemoteSyncStatus handles NO_OP, C-07 asset collisions, 
 		}
 		if (req.url.includes('/contents/src/content/blog/hello.md')) {
 			return makeResponse(200, {
+				type: 'file',
+				path: remotePath,
 				sha: noteSha,
 				content: bytesToBase64(new TextEncoder().encode(markdownContent)),
 			});
@@ -498,7 +509,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(200, { object: { sha: openPrHead } });
 		}
 		if (req.method === 'GET' && req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_PR_HEAD}`)) {
-			return makeResponse(200, { sha: BLOB_OLD, content: bytesToBase64(new TextEncoder().encode('# Draft')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_OLD, content: bytesToBase64(new TextEncoder().encode('# Draft')) });
 		}
 		if (req.method === 'GET' && req.url.endsWith(`/git/commits/${COMMIT_PR_HEAD}`)) {
 			return makeResponse(200, { sha: COMMIT_PR_HEAD, tree: { sha: 'tree-pr-cur' } });
@@ -564,7 +575,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return prDeleted ? makeResponse(404, { message: 'Not Found' }) : makeResponse(200, { object: { sha: COMMIT_NEXT } });
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
-			return makeResponse(200, { sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# External')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# External')) });
 		}
 		throw new Error(`Unexpected: ${req.url}`);
 	});
@@ -598,14 +609,14 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(200, { tree: [{ path: remotePath, type: 'blob', sha: targetBlobAtMain }] });
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_TARGET_ADV}`)) {
-			return makeResponse(200, { sha: targetBlobAtMain, content: bytesToBase64(new TextEncoder().encode('# Merged')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: targetBlobAtMain, content: bytesToBase64(new TextEncoder().encode('# Merged')) });
 		}
 		if (req.url.endsWith('/pulls/42')) {
 			return makeResponse(200, prStatePayload);
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_MERGED}`)) {
 			return mergeCommitStatus === 200
-				? makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
+				? makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
 				: makeResponse(mergeCommitStatus, { message: 'No commit found' });
 		}
 		throw new Error(`Unexpected: ${req.url}`);
@@ -743,7 +754,7 @@ test('P1-09..P1-11 (C-06) pendingPublish WAL reconciliation, bounded scan cap, z
 				return makeResponse(200, { status: 'ahead', ahead_by: 15, commits: compareCommits });
 			}
 			if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
-				return makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
+				return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
 			}
 			throw new Error(`Unexpected: ${req.url}`);
 		}),
@@ -774,7 +785,7 @@ test('P1-09..P1-11 (C-06) pendingPublish WAL reconciliation, bounded scan cap, z
 			if (req.url.includes('page=2')) return makeResponse(200, makePage(2, false));
 			if (req.url.includes('page=3')) return makeResponse(200, makePage(3, true));
 			if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
-				return makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
+				return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
 			}
 			throw new Error(`Unexpected: ${req.url}`);
 		}),
@@ -810,7 +821,7 @@ test('P1-09..P1-11 (C-06) pendingPublish WAL reconciliation, bounded scan cap, z
 			return makeResponse(200, { sha: COMMIT_NEXT, html_url: `https://github.com/horace/astro-blog/commit/${COMMIT_NEXT}` });
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_NEXT}`)) {
-			return makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Sync')) });
 		}
 		return makeResponse(404, { message: 'Not Found' });
 	});
@@ -1037,6 +1048,113 @@ test('SiteProfileService fails closed on corrupted data, preserves legacyQueueAr
 	await assert.rejects(() => service.saveProfile(profile), /corrupted/i);
 });
 
+test('G4 regression: resolvePluginDataFromDisk and isSafeManifestId fail closed for malformed, empty, or unreadable data.json', async () => {
+	const profile = makeProfile({ targetRepo: 'horace/astro-blog' });
+	const dataPath = 'vault-cfg/plugins/baukasten-press/data.json';
+	const secrets: SecretCredentialPort = {
+		getGitHubPat: async () => null,
+		setGitHubPat: async () => {},
+		clearGitHubPat: async () => {},
+	};
+
+	// Safe vs unsafe manifest IDs.
+	assert.equal(isSafeManifestId('baukasten-press'), true);
+	for (const unsafeId of ['', '.', '..', 'a/b', 'a\\b', 'bad..id', 'bad\nid', 'bad\0id']) {
+		assert.equal(isSafeManifestId(unsafeId), false, `expected unsafe manifest id: ${JSON.stringify(unsafeId)}`);
+	}
+
+	// Absent file returns null so caller falls back to parsePluginDataEnvelope(rawData).
+	const absentResult = await resolvePluginDataFromDisk({
+		exists: async () => false,
+		read: async () => {
+			throw new Error('read must not be called when file does not exist');
+		},
+	}, dataPath);
+	assert.equal(absentResult, null);
+
+	// Literal JSON null returns fresh-empty.
+	const literalNullResult = await resolvePluginDataFromDisk({
+		exists: async () => true,
+		read: async () => 'null',
+	}, dataPath);
+	assert.equal(literalNullResult?.kind, 'fresh-empty');
+
+	// Valid v3 JSON returns v3 envelope.
+	const validV3Json = JSON.stringify({
+		schemaVersion: 3,
+		activeProfile: profile,
+	});
+	const validV3Result = await resolvePluginDataFromDisk({
+		exists: async () => true,
+		read: async () => validV3Json,
+	}, dataPath);
+	assert.equal(validV3Result?.kind, 'v3');
+	if (validV3Result?.kind === 'v3') {
+		assert.deepEqual(validV3Result.envelope.activeProfile, profile);
+	}
+
+	// Corrupted outcomes (empty/whitespace, malformed JSON, unsupported schema, exists throws, read throws).
+	const corruptedCases: Array<{ readonly label: string; readonly run: () => Promise<PluginDataLoadResult | null>; readonly expectRawDataNull?: boolean }> = [
+		{
+			label: 'empty',
+			run: () => resolvePluginDataFromDisk({ exists: async () => true, read: async () => '' }, dataPath),
+		},
+		{
+			label: 'whitespace',
+			run: () => resolvePluginDataFromDisk({ exists: async () => true, read: async () => '   \n\t  ' }, dataPath),
+		},
+		{
+			label: 'malformed-json',
+			run: () => resolvePluginDataFromDisk({ exists: async () => true, read: async () => '{not-valid-json' }, dataPath),
+			expectRawDataNull: true,
+		},
+		{
+			label: 'unsupported-schema',
+			run: () => resolvePluginDataFromDisk({ exists: async () => true, read: async () => JSON.stringify({ schemaVersion: 99 }) }, dataPath),
+		},
+		{
+			label: 'exists-throws',
+			run: () => resolvePluginDataFromDisk({
+				exists: async () => {
+					throw new Error('EACCES inspecting data.json');
+				},
+				read: async () => '{}',
+			}, dataPath),
+			expectRawDataNull: true,
+		},
+		{
+			label: 'read-throws',
+			run: () => resolvePluginDataFromDisk({
+				exists: async () => true,
+				read: async () => {
+					throw new Error('EACCES reading data.json');
+				},
+			}, dataPath),
+			expectRawDataNull: true,
+		},
+	];
+
+	for (const testCase of corruptedCases) {
+		const loaded = await testCase.run();
+		assert.ok(loaded !== null, testCase.label);
+		assert.equal(loaded.kind, 'corrupted', testCase.label);
+		if (testCase.expectRawDataNull && loaded.kind === 'corrupted') {
+			assert.equal(loaded.rawData, null, testCase.label);
+		}
+
+		let saveCalls = 0;
+		const service = new SiteProfileService({
+			loadEnvelope: async () => loaded,
+			saveEnvelope: async () => {
+				saveCalls += 1;
+			},
+		}, secrets);
+		assert.equal(await service.getActiveProfile(), null, testCase.label);
+		await assert.rejects(() => service.saveProfile(profile), /corrupted/i, testCase.label);
+		assert.equal(saveCalls, 0, testCase.label);
+	}
+});
+
 test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallback PR branch, refuses expectedBlobSha fabrication, and reads pr-merged strictly from merge_commit_sha', async () => {
 	const registry = new ConfirmationSessionRegistry(() => T0);
 	const remotePath = asPosixRelativePath('src/content/blog/hello.md');
@@ -1108,10 +1226,17 @@ test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallb
 			});
 		}
 		if (req.url.includes('/pulls?head=horace%3Abaukasten%2Fhello-12345678')) {
-			return makeResponse(200, [{ number: 77, state: 'open', merged: false, merge_commit_sha: null }]);
+			return makeResponse(200, [{
+				number: 77,
+				state: 'open',
+				merged: false,
+				merge_commit_sha: null,
+				head: { ref: 'baukasten/hello-12345678', sha: COMMIT_PR_HEAD, repo: { full_name: 'horace/astro-blog' } },
+				base: { ref: 'main', sha: COMMIT_BASE },
+			}]);
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_PR_HEAD}`)) {
-			return makeResponse(200, { sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# Hello')) });
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_DRIFT, content: bytesToBase64(new TextEncoder().encode('# Hello')) });
 		}
 		throw new Error(`Unexpected: ${req.method} ${req.url}`);
 	});
@@ -1179,6 +1304,8 @@ test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallb
 				state: 'closed',
 				merged: true,
 				merge_commit_sha: mergeCommitShaValue,
+				head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'horace/astro-blog' } },
+				base: { ref: 'main', sha: COMMIT_BASE },
 			}]);
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_PR_HEAD}`)) {
@@ -1186,7 +1313,7 @@ test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallb
 		}
 		if (req.url.includes(`/contents/src/content/blog/hello.md?ref=${COMMIT_MERGED}`)) {
 			return mergeCommitFileStatus === 200
-				? makeResponse(200, { sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
+				? makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) })
 				: makeResponse(mergeCommitFileStatus, { message: 'Not Found' });
 		}
 		throw new Error(`Unexpected: ${req.method} ${req.url}`);
@@ -1216,6 +1343,9 @@ test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallb
 		if (idx >= 0) {
 			queriedBranches.push(req.url.slice(idx + prefix.length));
 			return makeResponse(404, { message: 'Not Found' });
+		}
+		if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-base' } });
 		}
 		throw new Error(`Unexpected: ${req.method} ${req.url}`);
 	});
@@ -1257,4 +1387,591 @@ test('R3 Defects 4 & 5 (C-01 / C-06): reconcilePending scans deterministic fallb
 		.reconcilePending(prProfile, VALID_PAT, specialIntentRecord);
 	assert.equal(specialRes.status, 'not-found-cleared');
 	assert.deepEqual(queriedBranches, ['baukasten/hello', 'baukasten/hello-abcdef12']);
+});
+
+test('G1.2: truncated recursive trees verify candidate asset paths at pinned commit SHA and fail closed on invalid responses', async () => {
+	const profile = makeProfile({ publishMode: 'direct' });
+	const registry = new ConfirmationSessionRegistry(() => T0);
+	const remotePath = asPosixRelativePath('src/content/blog/hello.md');
+	const noteSha = computeGitBlobSha1Sync(new TextEncoder().encode('# Hello\n'));
+	const assetPresent = asPosixRelativePath('src/assets/blog/hello/present-11111111.png');
+	const assetMissing = asPosixRelativePath('src/assets/blog/hello/missing-22222222.png');
+	const assetInTree = asPosixRelativePath('src/assets/blog/hello/intree-33333333.png');
+	const existing = makeFakeRecord({ lastMergedBlobSha: noteSha, lastSubmittedBlobSha: noteSha });
+
+	// Unsafe candidateAssetPaths fail closed with 0 HTTP calls.
+	const zeroTransport = new FakeHttpTransport(() => {
+		throw new Error('Must not make HTTP calls for unsafe candidateAssetPaths');
+	});
+	const zeroProvider = new GitHubProvider(zeroTransport, makeFixedClock(), registry);
+	for (const unsafePath of ['../escape.png', '.github/workflows/ci.yml', 'src/assets/%2e%2e/x.png']) {
+		await assert.rejects(
+			() => zeroProvider.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, [unsafePath as PosixRelativePath]),
+			(err: unknown) => err instanceof GitHubProviderError && err.code === 'validation-error',
+		);
+	}
+	assert.equal(zeroTransport.calls.length, 0);
+
+	// Configurable tree/contents mock.
+	let treeResponse: Record<string, unknown> = {
+		truncated: true,
+		tree: [
+			{ path: assetInTree, type: 'blob', mode: '100644', sha: BLOB_OLD },
+			{ path: '__proto__', type: 'blob', mode: '100644', sha: BLOB_DRIFT },
+			{ path: 'src/assets/blog/hello/link.png', type: 'blob', mode: '120000', sha: BLOB_MERGED },
+		],
+	};
+	let assetPresentHandler = (): HttpResponseData => makeResponse(200, {
+		type: 'file',
+		path: assetPresent,
+		sha: BLOB_DRIFT,
+	});
+	let assetMissingHandler = (): HttpResponseData => makeResponse(404, { message: 'Not Found' });
+	const contentsUrls: string[] = [];
+
+	const transport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/main')) {
+			return makeResponse(200, { object: { sha: COMMIT_BASE } });
+		}
+		if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) {
+			return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-big' } });
+		}
+		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_BASE}`)) {
+			return makeResponse(200, { type: 'file', path: remotePath, sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Hello\n')) });
+		}
+		if (req.url.endsWith('/git/trees/tree-big?recursive=1')) {
+			return makeResponse(200, treeResponse);
+		}
+		if (req.url.includes(`/contents/${assetPresent}`)) {
+			contentsUrls.push(req.url);
+			return assetPresentHandler();
+		}
+		if (req.url.includes(`/contents/${assetMissing}`)) {
+			contentsUrls.push(req.url);
+			return assetMissingHandler();
+		}
+		throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+	});
+	const provider = new GitHubProvider(transport, makeFixedClock(), registry);
+
+	// truncated: true without candidateAssetPaths -> fails closed.
+	await assert.rejects(
+		() => provider.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing),
+		(err: unknown) => err instanceof GitHubProviderError && err.code === 'api-error',
+	);
+
+	// truncated: true with candidateAssetPaths: [] -> succeeds with 0 extra /contents calls; ignores __proto__ and symlink mode 120000.
+	contentsUrls.length = 0;
+	const emptyCandidatesSync = await provider.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, []);
+	assert.equal(emptyCandidatesSync.kind, 'ready-direct');
+	assert.equal(contentsUrls.length, 0);
+	if (emptyCandidatesSync.kind === 'ready-direct') {
+		assert.equal(Object.getPrototypeOf(emptyCandidatesSync.remoteTreeBlobs), null);
+		assert.equal(Object.prototype.hasOwnProperty.call(emptyCandidatesSync.remoteTreeBlobs, '__proto__'), false);
+		assert.equal(Object.prototype.hasOwnProperty.call(emptyCandidatesSync.remoteTreeBlobs, 'src/assets/blog/hello/link.png'), false);
+		assert.equal(emptyCandidatesSync.remoteTreeBlobs?.[assetInTree], BLOB_OLD);
+	}
+
+	// truncated: true with colliding omitted asset + missing 404 asset + already-in-tree asset (deduplicated).
+	contentsUrls.length = 0;
+	const fallbackSync = await provider.checkRemoteSyncStatus(
+		profile,
+		VALID_PAT,
+		remotePath,
+		existing,
+		[assetPresent, assetPresent, assetMissing, assetInTree],
+	);
+	assert.equal(fallbackSync.kind, 'ready-direct');
+	assert.equal(contentsUrls.length, 2);
+	assert.equal(contentsUrls.every((url) => url.endsWith(`?ref=${COMMIT_BASE}`)), true);
+	if (fallbackSync.kind === 'ready-direct') {
+		assert.equal(fallbackSync.remoteTreeBlobs?.[assetPresent], BLOB_DRIFT);
+		assert.equal(Object.prototype.hasOwnProperty.call(fallbackSync.remoteTreeBlobs, assetMissing), false);
+		assert.equal(fallbackSync.remoteTreeBlobs?.[assetInTree], BLOB_OLD);
+	}
+
+	// 404 indicating missing ref fails closed instead of treating asset as absent.
+	assetMissingHandler = () => makeResponse(404, { message: 'No commit found for the ref' });
+	await assert.rejects(
+		() => provider.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, [assetMissing]),
+		(err: unknown) => err instanceof GitHubProviderError && err.code === 'not-found',
+	);
+	assetMissingHandler = () => makeResponse(404, { message: 'Not Found' });
+
+	// 200 directory array, symlink, 422, and 500 fail closed.
+	for (const badResponse of [
+		() => makeResponse(200, [{ type: 'file', path: assetPresent, sha: BLOB_DRIFT }]),
+		() => makeResponse(200, { type: 'symlink', path: assetPresent, sha: BLOB_DRIFT }),
+		() => makeResponse(422, { message: 'Unprocessable Entity' }),
+		() => makeResponse(500, { message: 'Server Error' }),
+	]) {
+		assetPresentHandler = badResponse;
+		await assert.rejects(
+			() => provider.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, [assetPresent]),
+			(err: unknown) => err instanceof GitHubProviderError,
+		);
+	}
+
+	// Non-boolean truncated flag fails closed.
+	treeResponse = { truncated: 'true', tree: [] };
+	await assert.rejects(
+		() => provider.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, []),
+		(err: unknown) => err instanceof GitHubProviderError && err.code === 'api-error',
+	);
+
+	// Truncated tree on open PR pins exact-path lookup to actualPrHeadSha.
+	const prProfile = makeProfile({ publishMode: 'pr' });
+	const prContentsUrls: string[] = [];
+	const prTransport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_BASE } });
+		if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-main' } });
+		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_BASE}`)) return makeResponse(404, { message: 'Not Found' });
+		if (req.url.endsWith('/pulls/42')) return makeResponse(200, { state: 'open', merged: false, head: { ref: 'baukasten/hello' }, base: { sha: COMMIT_BASE } });
+		if (req.url.endsWith('/git/ref/heads/baukasten/hello')) return makeResponse(200, { object: { sha: COMMIT_PR_HEAD } });
+		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_PR_HEAD}`)) return makeResponse(200, { type: 'file', path: remotePath, sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Draft')) });
+		if (req.url.endsWith(`/git/commits/${COMMIT_PR_HEAD}`)) return makeResponse(200, { sha: COMMIT_PR_HEAD, tree: { sha: 'tree-pr' } });
+		if (req.url.endsWith('/git/trees/tree-pr?recursive=1')) return makeResponse(200, { truncated: true, tree: [] });
+		if (req.url.includes(`/contents/${assetPresent}`)) {
+			prContentsUrls.push(req.url);
+			return makeResponse(200, { type: 'file', path: assetPresent, sha: BLOB_MERGED });
+		}
+		if (req.url.includes('/compare/')) return makeResponse(200, { status: 'identical', ahead_by: 0, commits: [] });
+		throw new Error(`Unexpected PR request: ${req.method} ${req.url}`);
+	});
+	const prRecord = makeFakeRecord({
+		lastMergedBlobSha: null,
+		lastSubmittedBlobSha: noteSha,
+		lastPrNumber: 42,
+		prBranch: 'baukasten/hello',
+		prHeadSha: COMMIT_PR_HEAD,
+	});
+	const prSync = await new GitHubProvider(prTransport, makeFixedClock(), registry)
+		.checkRemoteSyncStatus(prProfile, VALID_PAT, remotePath, prRecord, [assetPresent]);
+	assert.equal(prSync.kind, 'ready-pr');
+	assert.deepEqual(prContentsUrls, [`https://api.github.com/repos/horace/astro-blog/contents/${assetPresent}?ref=${COMMIT_PR_HEAD}`]);
+	if (prSync.kind === 'ready-pr') {
+		assert.equal(prSync.remoteTreeBlobs?.[assetPresent], BLOB_MERGED);
+	}
+});
+
+test('G1.3: verifyCommitBySha PR association validation, base/repo/branch guards, URL pinning, and exact trailer matching', async () => {
+	const registry = new ConfirmationSessionRegistry(() => T0);
+	const remotePath = asPosixRelativePath('src/content/blog/hello.md');
+	const prProfile = makeProfile({ publishMode: 'pr' });
+	const intentId = 'intent-1';
+
+	// Exact trailer matching: intent-1 must NOT match intent-10 in reconcilePending.
+	const trailerRecord = makeFakeRecord({
+		pendingPublish: {
+			intentId,
+			publishMode: 'direct',
+			targetRepo: 'horace/astro-blog',
+			targetBranch: 'main',
+			remotePath,
+			expectedBlobSha: BLOB_MERGED,
+			snapshotHash: SHA_SNAP,
+			prBranch: null,
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	});
+	const prefixTrailerTransport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+		if (req.url.includes(`/compare/${COMMIT_BASE}...${COMMIT_NEXT}`)) {
+			return makeResponse(200, {
+				status: 'ahead',
+				ahead_by: 1,
+				commits: [{ sha: COMMIT_NEXT, commit: { message: 'Publish\n\nBaukasten-Publish-Id: intent-10' } }],
+			});
+		}
+		throw new Error(`Unexpected: ${req.url}`);
+	});
+	const trailerRes = await new GitHubProvider(prefixTrailerTransport, makeFixedClock(), registry)
+		.reconcilePending(makeProfile({ publishMode: 'direct' }), VALID_PAT, trailerRecord);
+	assert.equal(trailerRes.status, 'not-found-cleared');
+
+	const prContext = {
+		intentId: 'intent-pr-verify',
+		publishMode: 'pr' as const,
+		targetRepo: 'horace/astro-blog',
+		targetBranch: 'main',
+		prBranch: 'baukasten/hello',
+		expectedPrNumber: null as number | null,
+		baseCommitSha: COMMIT_BASE,
+	};
+
+	// Target repo/branch mismatch and baseCommitSha rejection happen with 0 HTTP calls.
+	const zeroTransport = new FakeHttpTransport(() => {
+		throw new Error('Should not make HTTP calls on mismatched context');
+	});
+	const zeroProvider = new GitHubProvider(zeroTransport, makeFixedClock(), registry);
+	const driftedRepo = await zeroProvider.verifyCommitBySha(
+		makeProfile({ publishMode: 'pr', targetRepo: 'other/repo' }),
+		VALID_PAT,
+		COMMIT_PR_HEAD,
+		remotePath,
+		prContext,
+	);
+	assert.equal(driftedRepo.ok, false);
+	const baseShaRejected = await zeroProvider.verifyCommitBySha(
+		prProfile,
+		VALID_PAT,
+		COMMIT_BASE,
+		remotePath,
+		prContext,
+	);
+	assert.equal(baseShaRejected.ok, false);
+	assert.equal(zeroTransport.calls.length, 0);
+
+	// Configurable PR verification mock.
+	let pullsListStatus = 200;
+	let pullsListBody: unknown = [];
+	let liveBranchHead: string | null = COMMIT_PR_HEAD;
+	let commitHtmlUrl = `https://github.com/evil/repo/commit/${COMMIT_PR_HEAD}`;
+	const verifyPrTransport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith(`/commits/${COMMIT_PR_HEAD}`) || req.url.endsWith(`/commits/${COMMIT_MERGED}`)) {
+			const requestedSha = req.url.endsWith(COMMIT_MERGED) ? COMMIT_MERGED : COMMIT_PR_HEAD;
+			return makeResponse(200, { sha: requestedSha, html_url: commitHtmlUrl });
+		}
+		if (req.url.includes('/pulls?head=')) {
+			return makeResponse(pullsListStatus, pullsListBody);
+		}
+		if (req.url.endsWith('/git/ref/heads/baukasten/hello')) {
+			return liveBranchHead === null
+				? makeResponse(404, { message: 'Not Found' })
+				: makeResponse(200, { object: { sha: liveBranchHead } });
+		}
+		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_PR_HEAD}`)) {
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_OLD, content: bytesToBase64(new TextEncoder().encode('# Open')) });
+		}
+		if (req.url.includes(`/contents/${remotePath}?ref=${COMMIT_MERGED}`)) {
+			return makeResponse(200, { type: 'file', path: remotePath, sha: BLOB_MERGED, content: bytesToBase64(new TextEncoder().encode('# Merged')) });
+		}
+		throw new Error(`Unexpected PR verify request: ${req.url}`);
+	});
+	const verifyPrProvider = new GitHubProvider(verifyPrTransport, makeFixedClock(), registry);
+
+	// 1. Open PR valid tip pins spoofed html_url and returns associatedPr.
+	pullsListBody = [{
+		number: 12,
+		state: 'open',
+		merged: false,
+		merge_commit_sha: null,
+		head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'horace/astro-blog' } },
+		base: { ref: 'main', sha: COMMIT_BASE },
+	}];
+	const openOk = await verifyPrProvider.verifyCommitBySha(prProfile, VALID_PAT, COMMIT_PR_HEAD, remotePath, prContext);
+	assert.equal(openOk.ok, true);
+	if (openOk.ok) {
+		assert.equal(openOk.commitUrl, `https://github.com/horace/astro-blog/commit/${COMMIT_PR_HEAD}`);
+		assert.equal(openOk.associatedPr?.prNumber, 12);
+		assert.equal(openOk.associatedPr?.state, 'open');
+		assert.equal(openOk.associatedPr?.merged, false);
+		assert.equal(openOk.blobSha, BLOB_OLD);
+	}
+
+	// 2. Reject stale non-tip SHA on open PR.
+	liveBranchHead = COMMIT_NEXT;
+	const staleRes = await verifyPrProvider.verifyCommitBySha(prProfile, VALID_PAT, COMMIT_PR_HEAD, remotePath, prContext);
+	assert.equal(staleRes.ok, false);
+	liveBranchHead = COMMIT_PR_HEAD;
+
+	// 3. Reject fork PR.
+	pullsListBody = [{
+		number: 13,
+		state: 'open',
+		merged: false,
+		merge_commit_sha: null,
+		head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'forker/astro-blog' } },
+		base: { ref: 'main', sha: COMMIT_BASE },
+	}];
+	const forkRes = await verifyPrProvider.verifyCommitBySha(prProfile, VALID_PAT, COMMIT_PR_HEAD, remotePath, prContext);
+	assert.equal(forkRes.ok, false);
+
+	// 4. Reject closed-unmerged PR.
+	pullsListBody = [{
+		number: 14,
+		state: 'closed',
+		merged: false,
+		merge_commit_sha: null,
+		head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'horace/astro-blog' } },
+		base: { ref: 'main', sha: COMMIT_BASE },
+	}];
+	const closedRes = await verifyPrProvider.verifyCommitBySha(prProfile, VALID_PAT, COMMIT_PR_HEAD, remotePath, prContext);
+	assert.equal(closedRes.ok, false);
+
+	// 5. Reject unrelated commit (no PR matches).
+	pullsListBody = [{
+		number: 15,
+		state: 'open',
+		merged: false,
+		merge_commit_sha: null,
+		head: { ref: 'baukasten/hello', sha: COMMIT_TARGET_ADV, repo: { full_name: 'horace/astro-blog' } },
+		base: { ref: 'main', sha: COMMIT_BASE },
+	}];
+	liveBranchHead = COMMIT_TARGET_ADV;
+	const unrelatedRes = await verifyPrProvider.verifyCommitBySha(prProfile, VALID_PAT, COMMIT_PR_HEAD, remotePath, prContext);
+	assert.equal(unrelatedRes.ok, false);
+	liveBranchHead = COMMIT_PR_HEAD;
+
+	// 6. Reject missing merge_commit_sha on merged PR.
+	pullsListBody = [{
+		number: 16,
+		state: 'closed',
+		merged: true,
+		merge_commit_sha: null,
+		head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'horace/astro-blog' } },
+		base: { ref: 'main', sha: COMMIT_BASE },
+	}];
+	const missingMergeShaRes = await verifyPrProvider.verifyCommitBySha(prProfile, VALID_PAT, COMMIT_PR_HEAD, remotePath, prContext);
+	assert.equal(missingMergeShaRes.ok, false);
+
+	// 7. Merged PR promotes mergedBlobSha strictly from merge_commit_sha.
+	pullsListBody = [{
+		number: 17,
+		state: 'closed',
+		merged: true,
+		merge_commit_sha: COMMIT_MERGED,
+		head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'horace/astro-blog' } },
+		base: { ref: 'main', sha: COMMIT_BASE },
+	}];
+	commitHtmlUrl = `https://github.com/horace/astro-blog/commit/${COMMIT_PR_HEAD}`;
+	const mergedRes = await verifyPrProvider.verifyCommitBySha(prProfile, VALID_PAT, COMMIT_PR_HEAD, remotePath, prContext);
+	assert.equal(mergedRes.ok, true);
+	if (mergedRes.ok) {
+		assert.equal(mergedRes.associatedPr?.merged, true);
+		assert.equal(mergedRes.associatedPr?.mergeCommitSha, COMMIT_MERGED);
+		assert.equal(mergedRes.associatedPr?.mergedBlobSha, BLOB_MERGED);
+	}
+
+	// 8. Reject PR lookup HTTP error (must not swallow to null).
+	pullsListStatus = 500;
+	pullsListBody = { message: 'GitHub outage' };
+	const prHttpErrRes = await verifyPrProvider.verifyCommitBySha(prProfile, VALID_PAT, COMMIT_PR_HEAD, remotePath, prContext);
+	assert.equal(prHttpErrRes.ok, false);
+	if (!prHttpErrRes.ok) {
+		assert.equal(prHttpErrRes.code, 'api-error');
+	}
+});
+
+test('Section 9: symlink/submodule contents & tree ancestor guards, 404 disambiguation, and strict reconcilePending PR/trailer checks', async () => {
+	const profile = makeProfile({ publishMode: 'direct' });
+	const prProfile = makeProfile({ publishMode: 'pr' });
+	const registry = new ConfirmationSessionRegistry(() => T0);
+	const remotePath = asPosixRelativePath('src/content/blog/hello.md');
+	const assetPath = asPosixRelativePath('src/assets/blog/hello/img.png');
+	const noteSha = computeGitBlobSha1Sync(new TextEncoder().encode('# Hello\n'));
+	const existing = makeFakeRecord({ lastMergedBlobSha: noteSha, lastSubmittedBlobSha: noteSha });
+
+	// 1. Followed-symlink /contents/ responses fail closed in both getTreeBlobs and decodeRemoteFileBody.
+	for (const badAssetBody of [
+		{ type: 'file', path: 'README.md', sha: BLOB_DRIFT },
+		{ type: 'file', sha: BLOB_DRIFT },
+		{ type: 'file', path: assetPath, sha: BLOB_DRIFT, target: '../secret.png' },
+		{ type: 'file', path: assetPath, sha: BLOB_DRIFT, submodule_git_url: 'https://example.com/sub.git' },
+	]) {
+		const transport = new FakeHttpTransport((req) => {
+			if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_BASE } });
+			if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-s9' } });
+			if (req.url.includes(`/contents/${remotePath}`)) {
+				return makeResponse(200, { type: 'file', path: remotePath, sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Hello\n')) });
+			}
+			if (req.url.includes('/git/trees/tree-s9')) return makeResponse(200, { truncated: true, tree: [] });
+			if (req.url.includes(`/contents/${assetPath}`)) return makeResponse(200, badAssetBody);
+			throw new Error(`Unexpected: ${req.url}`);
+		});
+		await assert.rejects(
+			() => new GitHubProvider(transport, makeFixedClock(), registry).checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, [assetPath]),
+			(err: unknown) => err instanceof GitHubProviderError && err.code === 'api-error',
+		);
+	}
+
+	for (const badNoteBody of [
+		{ type: 'file', path: 'README.md', sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Evil\n')) },
+		{ path: remotePath, sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Missing type\n')) },
+		{ type: 'file', sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Missing path\n')) },
+		{ type: 'file', path: remotePath, sha: noteSha, target: '../secret.md', content: bytesToBase64(new TextEncoder().encode('# Evil\n')) },
+		{ type: 'file', path: remotePath, sha: noteSha, submodule_git_url: 'https://example.com/sub.git', content: bytesToBase64(new TextEncoder().encode('# Evil\n')) },
+	]) {
+		const transport = new FakeHttpTransport((req) => {
+			if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_BASE } });
+			if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-s9' } });
+			if (req.url.includes(`/contents/${remotePath}`)) return makeResponse(200, badNoteBody);
+			throw new Error(`Unexpected: ${req.url}`);
+		});
+		await assert.rejects(
+			() => new GitHubProvider(transport, makeFixedClock(), registry).checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, []),
+			(err: unknown) => err instanceof GitHubProviderError && err.code === 'api-error',
+		);
+	}
+
+	// 2. Parent-directory symlink and submodule block descendant assets in both non-truncated and truncated trees.
+	for (const truncated of [false, true]) {
+		for (const treeEntry of [
+			{ path: 'src/assets/blog', type: 'blob', mode: '120000', sha: BLOB_OLD },
+			{ path: 'src/assets/blog', type: 'commit', mode: '160000', sha: COMMIT_BASE },
+		]) {
+			const transport = new FakeHttpTransport((req) => {
+				if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_BASE } });
+				if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-sym' } });
+				if (req.url.includes(`/contents/${remotePath}`)) {
+					return makeResponse(200, { type: 'file', path: remotePath, sha: noteSha, content: bytesToBase64(new TextEncoder().encode('# Hello\n')) });
+				}
+				if (req.url.includes('/git/trees/tree-sym')) return makeResponse(200, { truncated, tree: [treeEntry] });
+				throw new Error(`Should not fall back to /contents/ for non-directory ancestor: ${req.url}`);
+			});
+			await assert.rejects(
+				() => new GitHubProvider(transport, makeFixedClock(), registry).checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, [assetPath]),
+				(err: unknown) => err instanceof GitHubProviderError && err.code === 'api-error',
+			);
+		}
+	}
+
+	// 3. Ambiguous HTML 404 on /contents/ and permission-masked 404 on /repos or /git/commits/{base} fail closed.
+	const html404Transport = new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_BASE } });
+		if (req.url.endsWith(`/git/commits/${COMMIT_BASE}`)) return makeResponse(200, { sha: COMMIT_BASE, tree: { sha: 'tree-html' } });
+		if (req.url.includes(`/contents/${remotePath}`)) {
+			return { status: 404, headers: {}, text: '<html><body>404 Not Found</body></html>', json: undefined };
+		}
+		throw new Error(`Unexpected: ${req.url}`);
+	});
+	await assert.rejects(
+		() => new GitHubProvider(html404Transport, makeFixedClock(), registry).checkRemoteSyncStatus(profile, VALID_PAT, remotePath, existing, []),
+		(err: unknown) => err instanceof GitHubProviderError && err.code === 'not-found',
+	);
+
+	const maskedRepoTransport = new FakeHttpTransport(() => makeResponse(404, { message: 'Not Found' }));
+	await assert.rejects(
+		() => new GitHubProvider(maskedRepoTransport, makeFixedClock(), registry).checkRemoteSyncStatus(profile, VALID_PAT, remotePath, null),
+		(err: unknown) => err instanceof GitHubProviderError && err.code === 'not-found',
+	);
+
+	const prPendingRecord = makeFakeRecord({
+		pendingPublish: {
+			intentId: 'intent-s9-pr',
+			publishMode: 'pr',
+			targetRepo: 'horace/astro-blog',
+			targetBranch: 'main',
+			remotePath,
+			expectedBlobSha: BLOB_MERGED,
+			snapshotHash: SHA_SNAP,
+			prBranch: 'baukasten/hello',
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	});
+	const maskedCommitReconcile = await new GitHubProvider(maskedRepoTransport, makeFixedClock(), registry)
+		.reconcilePending(prProfile, VALID_PAT, prPendingRecord);
+	assert.equal(maskedCommitReconcile.status, 'failed');
+
+	// 4. reconcilePending rejects fork PRs, stale merged PRs from reused branch names, profile drift, and CRLF intentId trailers.
+	const baseReconcilePrTransport = (pullsBody: unknown) => new FakeHttpTransport((req) => {
+		if (req.url.endsWith('/git/ref/heads/baukasten/hello')) return makeResponse(200, { object: { sha: COMMIT_PR_HEAD } });
+		if (req.url.endsWith(`/compare/${COMMIT_BASE}...${COMMIT_PR_HEAD}`)) {
+			return makeResponse(200, {
+				status: 'ahead',
+				ahead_by: 1,
+				commits: [{ sha: COMMIT_PR_HEAD, commit: { message: 'Publish\n\nBaukasten-Publish-Id: intent-s9-pr' } }],
+			});
+		}
+		if (req.url.includes('/pulls?head=horace%3Abaukasten%2Fhello')) {
+			return makeResponse(200, pullsBody);
+		}
+		throw new Error(`Unexpected: ${req.url}`);
+	});
+
+	const forkPrOutcome = await new GitHubProvider(
+		baseReconcilePrTransport([{
+			number: 91,
+			state: 'open',
+			merged: false,
+			merge_commit_sha: null,
+			head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'forker/astro-blog' } },
+			base: { ref: 'main', sha: COMMIT_BASE },
+		}]),
+		makeFixedClock(),
+		registry,
+	).reconcilePending(prProfile, VALID_PAT, prPendingRecord);
+	assert.equal(forkPrOutcome.status, 'unresolved-reconciliation-required');
+
+	const staleMergedOutcome = await new GitHubProvider(
+		baseReconcilePrTransport([{
+			number: 92,
+			state: 'closed',
+			merged: true,
+			merge_commit_sha: COMMIT_TARGET_ADV,
+			head: { ref: 'baukasten/hello', sha: COMMIT_NEXT, repo: { full_name: 'horace/astro-blog' } },
+			base: { ref: 'main', sha: COMMIT_BASE },
+		}]),
+		makeFixedClock(),
+		registry,
+	).reconcilePending(prProfile, VALID_PAT, prPendingRecord);
+	assert.equal(staleMergedOutcome.status, 'unresolved-reconciliation-required');
+
+	const multiOpenOutcome = await new GitHubProvider(
+		baseReconcilePrTransport([
+			{
+				number: 93,
+				state: 'open',
+				merged: false,
+				merge_commit_sha: null,
+				head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'horace/astro-blog' } },
+				base: { ref: 'main', sha: COMMIT_BASE },
+			},
+			{
+				number: 94,
+				state: 'open',
+				merged: false,
+				merge_commit_sha: null,
+				head: { ref: 'baukasten/hello', sha: COMMIT_PR_HEAD, repo: { full_name: 'horace/astro-blog' } },
+				base: { ref: 'main', sha: COMMIT_BASE },
+			},
+		]),
+		makeFixedClock(),
+		registry,
+	).reconcilePending(prProfile, VALID_PAT, prPendingRecord);
+	assert.equal(multiOpenOutcome.status, 'unresolved-reconciliation-required');
+	if (multiOpenOutcome.status === 'unresolved-reconciliation-required') {
+		assert.match(multiOpenOutcome.reason, /Multiple pull requests/i);
+	}
+
+	const zeroTransport = new FakeHttpTransport(() => {
+		throw new Error('Must not call network on drifted profile');
+	});
+	const driftedProfileOutcome = await new GitHubProvider(zeroTransport, makeFixedClock(), registry)
+		.reconcilePending(makeProfile({ publishMode: 'pr', targetRepo: 'other/repo' }), VALID_PAT, prPendingRecord);
+	assert.equal(driftedProfileOutcome.status, 'failed');
+	assert.equal(zeroTransport.calls.length, 0);
+
+	const crlfTrailerRecord = makeFakeRecord({
+		pendingPublish: {
+			intentId: 'intent-a\nBaukasten-Publish-Id: spoof',
+			publishMode: 'direct',
+			targetRepo: 'horace/astro-blog',
+			targetBranch: 'main',
+			remotePath,
+			expectedBlobSha: BLOB_MERGED,
+			snapshotHash: SHA_SNAP,
+			prBranch: null,
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	});
+	const crlfTrailerOutcome = await new GitHubProvider(
+		new FakeHttpTransport((req) => {
+			if (req.url.endsWith('/git/ref/heads/main')) return makeResponse(200, { object: { sha: COMMIT_NEXT } });
+			if (req.url.includes(`/compare/${COMMIT_BASE}...${COMMIT_NEXT}`)) {
+				return makeResponse(200, {
+					status: 'ahead',
+					ahead_by: 1,
+					commits: [{ sha: COMMIT_NEXT, commit: { message: 'Publish\n\nBaukasten-Publish-Id: intent-a\nBaukasten-Publish-Id: spoof' } }],
+				});
+			}
+			throw new Error(`Unexpected: ${req.url}`);
+		}),
+		makeFixedClock(),
+		registry,
+	).reconcilePending(profile, VALID_PAT, crlfTrailerRecord);
+	assert.equal(crlfTrailerOutcome.status, 'not-found-cleared');
 });
