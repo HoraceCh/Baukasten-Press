@@ -13,6 +13,17 @@ import {
 export const GITHUB_PAT_SECRET_ID = 'baukasten-press-github-pat' as const;
 export const GITHUB_PAT_SCOPED_SECRET_PREFIX = 'baukasten-press-pat-' as const;
 export const MAX_OBSIDIAN_SECRET_ID_LENGTH = 64 as const;
+export const MAX_BATCH_NOTES = 20 as const;
+export const MAX_BATCH_TOTAL_FILES = 60 as const;
+export const MAX_BATCH_ASSET_READS = 80 as const;
+export const MAX_BATCH_NOTE_BYTES = 1 * 1024 * 1024;
+export const MAX_BATCH_TOTAL_MARKDOWN_BYTES = 5 * 1024 * 1024;
+export const MAX_BATCH_TOTAL_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const MAX_BATCH_TOTAL_MEDIA_BYTES = 50 * 1024 * 1024;
+export const MAX_BATCH_ROTATED_IMAGES = 5 as const;
+export const MAX_COMMIT_MESSAGE_LENGTH = 2_000 as const;
+export const MAX_PR_TITLE_LENGTH = 256 as const;
+export const MAX_PR_BODY_LENGTH = 16_384 as const;
 const HASHED_SECRET_SUFFIX_HEX_LENGTH = 42;
 
 const STATIC_CONFIG_DIR_FALLBACK = `.${'obsidian'}`;
@@ -50,6 +61,122 @@ function replaceControlCharactersWithSpace(value: string): string {
 		}
 	}
 	return out;
+}
+
+function hasControlCharacterExceptLf(value: string): boolean {
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code === 0x7f || (code <= 0x1f && code !== 0x0a)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isBidiControlCode(code: number): boolean {
+	return (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
+}
+
+export function stripBidiAndControlChars(value: string): string {
+	let out = '';
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (isBidiControlCode(code)) {
+			continue;
+		}
+		if (code <= 0x1f || code === 0x7f) {
+			out += ' ';
+		} else {
+			out += value[index] ?? '';
+		}
+	}
+	return out.replace(/\s+/g, ' ').trim();
+}
+
+const COMMIT_TEXT_CREDENTIAL_PATTERNS: readonly RegExp[] = [
+	/github_pat_[A-Za-z0-9_]+/,
+	/gh[pousr]_[A-Za-z0-9_]+/,
+	/\bAuthorization:/i,
+	/\bBearer /i,
+];
+
+function hasSpoofedPublishIdTrailer(value: string): boolean {
+	for (const line of value.split('\n')) {
+		if (line.trim().toLowerCase().startsWith('baukasten-publish-id:')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function hasCredentialPattern(value: string): boolean {
+	return COMMIT_TEXT_CREDENTIAL_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+export function validateBatchCommitText(input: {
+	readonly commitMessage: string;
+	readonly prTitle?: string;
+	readonly prBody?: string;
+}): { readonly ok: true } | { readonly ok: false; readonly error: string } {
+	if (typeof input.commitMessage !== 'string') {
+		return { ok: false, error: 'Commit message must be a string.' };
+	}
+	if (hasControlCharacterExceptLf(input.commitMessage)) {
+		return { ok: false, error: 'Commit message cannot contain control characters other than line feeds.' };
+	}
+	if (input.commitMessage.length > MAX_COMMIT_MESSAGE_LENGTH) {
+		return { ok: false, error: `Commit message must be ${MAX_COMMIT_MESSAGE_LENGTH} characters or fewer.` };
+	}
+	if (input.commitMessage.trim().length === 0) {
+		return { ok: false, error: 'Commit message cannot be empty.' };
+	}
+	if (hasSpoofedPublishIdTrailer(input.commitMessage)) {
+		return { ok: false, error: 'Commit message cannot contain a Baukasten-Publish-Id trailer line.' };
+	}
+	if (hasCredentialPattern(input.commitMessage)) {
+		return { ok: false, error: 'Commit message cannot contain credential tokens or authorization headers.' };
+	}
+
+	if (input.prTitle !== undefined) {
+		if (typeof input.prTitle !== 'string') {
+			return { ok: false, error: 'Pull request title must be a string.' };
+		}
+		if (hasControlCharacter(input.prTitle)) {
+			return { ok: false, error: 'Pull request title cannot contain line breaks or control characters.' };
+		}
+		if (input.prTitle.length > MAX_PR_TITLE_LENGTH) {
+			return { ok: false, error: `Pull request title must be ${MAX_PR_TITLE_LENGTH} characters or fewer.` };
+		}
+		if (input.prTitle.trim().length === 0) {
+			return { ok: false, error: 'Pull request title cannot be empty.' };
+		}
+		if (hasSpoofedPublishIdTrailer(input.prTitle)) {
+			return { ok: false, error: 'Pull request title cannot contain a Baukasten-Publish-Id trailer.' };
+		}
+		if (hasCredentialPattern(input.prTitle)) {
+			return { ok: false, error: 'Pull request title cannot contain credential tokens or authorization headers.' };
+		}
+	}
+
+	if (input.prBody !== undefined) {
+		if (typeof input.prBody !== 'string') {
+			return { ok: false, error: 'Pull request description must be a string.' };
+		}
+		if (hasControlCharacterExceptLf(input.prBody)) {
+			return { ok: false, error: 'Pull request description cannot contain control characters other than line feeds.' };
+		}
+		if (input.prBody.length > MAX_PR_BODY_LENGTH) {
+			return { ok: false, error: `Pull request description must be ${MAX_PR_BODY_LENGTH} characters or fewer.` };
+		}
+		if (hasSpoofedPublishIdTrailer(input.prBody)) {
+			return { ok: false, error: 'Pull request description cannot contain a Baukasten-Publish-Id trailer line.' };
+		}
+		if (hasCredentialPattern(input.prBody)) {
+			return { ok: false, error: 'Pull request description cannot contain credential tokens or authorization headers.' };
+		}
+	}
+
+	return { ok: true };
 }
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -168,6 +295,12 @@ export function safeRepoTargetPath(
 	if (!isPosixRelativePath(repoPath)) {
 		return false;
 	}
+	if (/%(?:2e%2e|2f|5c)/i.test(repoPath)) {
+		return false;
+	}
+	if (repoPath !== repoPath.normalize('NFC')) {
+		return false;
+	}
 	for (const segment of repoPath.split('/')) {
 		const lower = segment.toLowerCase();
 		if (lower === '.git' || lower === '.github') {
@@ -175,6 +308,13 @@ export function safeRepoTargetPath(
 		}
 	}
 	return true;
+}
+
+export function isSafeBatchRepoTargetPath(value: unknown): value is PosixRelativePath {
+	if (typeof value !== 'string' || !safeRepoTargetPath(value)) {
+		return false;
+	}
+	return !value.split('/').some((segment) => segment.startsWith('.'));
 }
 
 export function hasUnsafeKeysDeep(
@@ -490,10 +630,11 @@ function cloneDestination(destination: PublishConfirmationDestination): PublishC
 
 function normalizeArtifactPins(pins: readonly PublishConfirmationArtifactPin[]): readonly PublishConfirmationArtifactPin[] | null {
 	const rawPins: unknown = pins;
-	if (!Array.isArray(rawPins) || pins.length === 0) {
+	if (!Array.isArray(rawPins) || pins.length === 0 || pins.length > MAX_BATCH_TOTAL_FILES) {
 		return null;
 	}
 	const seenPaths = new Set<string>();
+	const seenLowerPaths = new Set<string>();
 	const copied: PublishConfirmationArtifactPin[] = [];
 	for (const pin of pins) {
 		const rawPin: unknown = pin;
@@ -507,7 +648,12 @@ function normalizeArtifactPins(pins: readonly PublishConfirmationArtifactPin[]):
 		) {
 			return null;
 		}
+		const lowerPath = pin.repoPath.normalize('NFC').toLowerCase();
+		if (seenLowerPaths.has(lowerPath)) {
+			return null;
+		}
 		seenPaths.add(pin.repoPath);
+		seenLowerPaths.add(lowerPath);
 		copied.push({
 			repoPath: pin.repoPath,
 			contentSha256: pin.contentSha256,

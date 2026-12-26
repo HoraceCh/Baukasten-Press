@@ -1,20 +1,29 @@
 import { Modal, type App } from 'obsidian';
 
 import type { UnresolvedRefAction } from '../application/content-pipeline';
+import type { VaultSourcePort } from '../application/ports';
 import type {
+	BatchConfirmationSummary,
+	BatchPreparedNote,
+	BatchWorkflowState,
 	PublishConfirmationSummary,
+	PublishWorkflowCoordinator,
 	UnresolvedPrivateLinkItem,
 } from '../application/publish-workflow';
 import type { PendingPublishIntentV1 } from '../contracts/publication-index';
 import type { AstroSiteProfileV1 } from '../contracts/site-profile';
 import {
+	MAX_BATCH_NOTES,
 	isSafeHttpsUrl,
 	isValidGitBranchName,
 	isValidGitHubRepoSlug,
 	isValidNewProfileId,
 	safeRepoTargetPath,
 	sanitizeErrorSummary,
+	stripBidiAndControlChars,
+	validateBatchCommitText,
 } from '../contracts/v422-security';
+import { posixDirname } from '../domain/astro-paths';
 import {
 	asPosixRelativePath,
 	isGitBlobSha1,
@@ -464,6 +473,7 @@ export class TimeoutReconcileModal extends Modal {
 		private readonly commitsScanned: number,
 		private readonly handlers: TimeoutReconcileHandlers,
 		private readonly onDidClose?: () => void,
+		private readonly siblingPendingCount?: number,
 	) {
 		super(app);
 	}
@@ -474,7 +484,14 @@ export class TimeoutReconcileModal extends Modal {
 		contentEl.addClass('baukasten-press', 'bp-modal');
 
 		contentEl.createEl('h3', { text: 'Reconcile pending GitHub publish', cls: 'bp-modal-title' });
-		contentEl.createEl('p', { text: this.reason, cls: 'bp-modal-lead' });
+		contentEl.createEl('p', { text: stripBidiAndControlChars(this.reason), cls: 'bp-modal-lead' });
+
+		if (this.siblingPendingCount !== undefined && this.siblingPendingCount > 1) {
+			contentEl.createDiv({
+				text: `This note belongs to a batch publish with ${this.siblingPendingCount} notes sharing the same pending intent. Reconciling updates all sibling notes together.`,
+				cls: 'bp-banner bp-banner--warning',
+			});
+		}
 
 		const kvList = contentEl.createEl('dl', { cls: 'bp-kv-list' });
 		appendKvPair(kvList, 'Profile', this.profileId);
@@ -950,4 +967,970 @@ function appendKvPair(container: HTMLElement, label: string, value: string): voi
 	const item = container.createDiv({ cls: 'bp-kv-item' });
 	item.createEl('dt', { text: label, cls: 'bp-kv-key' });
 	item.createEl('dd', { text: value, cls: 'bp-kv-value bp-mono' });
+}
+
+export interface BatchConfirmModalOutcome {
+	readonly confirmed: true;
+	readonly commitMessage: string;
+	readonly prTitle: string;
+	readonly acknowledgedConflictPaths: readonly PosixRelativePath[];
+}
+
+const ALL_FOLDERS_VALUE = '__all__';
+
+function formatByteCount(bytes: number): string {
+	if (bytes < 1024) {
+		return `${bytes} B`;
+	}
+	if (bytes < 1024 * 1024) {
+		return `${(bytes / 1024).toFixed(1)} KiB`;
+	}
+	return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function batchClassificationBadge(classification: BatchPreparedNote['classification']): {
+	readonly label: string;
+	readonly dataState: string;
+} {
+	switch (classification) {
+		case 'ready':
+			return { label: 'Ready', dataState: 'awaiting-publish-confirmation' };
+		case 'conflict':
+			return { label: 'Conflict', dataState: 'needs-human-intervention' };
+		case 'unchanged':
+			return { label: 'Unchanged', dataState: 'idle' };
+		case 'blocked':
+			return { label: 'Blocked', dataState: 'error' };
+	}
+}
+
+export class BatchPublishConfirmModal extends Modal {
+	private settled = false;
+
+	public constructor(
+		app: App,
+		private readonly summary: BatchConfirmationSummary,
+		private readonly onResolve: (outcome: BatchConfirmModalOutcome | null) => void,
+	) {
+		super(app);
+	}
+
+	public onOpen(): void {
+		const { contentEl } = this;
+		this.modalEl.addClass('baukasten-press', 'bp-batch-modal-shell');
+		contentEl.empty();
+		contentEl.addClass('baukasten-press', 'bp-modal', 'bp-batch-modal');
+
+		const title = this.summary.publishMode === 'direct'
+			? `Confirm batch commit to ${stripBidiAndControlChars(this.summary.targetBranch)}`
+			: 'Confirm batch pull request creation';
+		contentEl.createEl('h3', { text: title, cls: 'bp-modal-title' });
+
+		const kvList = contentEl.createEl('dl', { cls: 'bp-kv-list' });
+		appendKvPair(kvList, 'Profile', stripBidiAndControlChars(this.summary.profileId));
+		appendKvPair(kvList, 'Action', this.summary.actionLabel);
+		appendKvPair(kvList, 'Mode', this.summary.publishMode === 'direct' ? 'Direct commit' : 'Pull request');
+		appendKvPair(kvList, 'Destination', stripBidiAndControlChars(this.summary.destinationSummary));
+		appendKvPair(kvList, 'Notes to publish', String(this.summary.notesToPublish.length));
+		appendKvPair(kvList, 'Skipped', String(this.summary.skippedNotes.length));
+		appendKvPair(
+			kvList,
+			'Assets',
+			`${this.summary.assetCounts.totalAssetPaths} path(s) (${this.summary.assetCounts.uploadBlobs} upload, ${this.summary.assetCounts.reusableRemoteBlobs} reused, ${this.summary.assetCounts.deduplicatedWithinBatch} dedup)`,
+		);
+		appendKvPair(kvList, 'Batch snapshot', this.summary.batchSnapshotHash.slice(0, 12));
+
+		const filesSection = contentEl.createDiv({ cls: 'bp-modal-section' });
+		filesSection.createDiv({
+			text: `Files to write (${this.summary.filesToWrite.length})`,
+			cls: 'bp-field-label',
+		});
+		const fileList = filesSection.createEl('ul', { cls: 'bp-simple-list bp-mono bp-batch-file-list' });
+		for (const filePath of this.summary.filesToWrite) {
+			fileList.createEl('li', { text: stripBidiAndControlChars(filePath) });
+		}
+
+		if (this.summary.skippedNotes.length > 0) {
+			const skippedDetails = contentEl.createEl('details', { cls: 'bp-modal-section bp-batch-details' });
+			skippedDetails.createEl('summary', {
+				text: `Skipped notes (${this.summary.skippedNotes.length})`,
+				cls: 'bp-field-label',
+			});
+			const skippedList = skippedDetails.createEl('ul', { cls: 'bp-simple-list bp-mono' });
+			for (const skipped of this.summary.skippedNotes) {
+				const reason = skipped.conflictReason ?? skipped.diagnostics[0]?.message ?? skipped.classification;
+				skippedList.createEl('li', {
+					text: `${stripBidiAndControlChars(skipped.localPath)} — ${skipped.classification}: ${stripBidiAndControlChars(reason)}`,
+				});
+			}
+		}
+
+		if (this.summary.advisories.length > 0) {
+			const advBox = contentEl.createDiv({ cls: 'bp-modal-section bp-advisory-box' });
+			advBox.createDiv({ text: 'Advisories', cls: 'bp-field-label' });
+			const advList = advBox.createEl('ul', { cls: 'bp-simple-list' });
+			for (const adv of this.summary.advisories) {
+				advList.createEl('li', { text: stripBidiAndControlChars(adv.message) });
+			}
+		}
+
+		const validationEl = contentEl.createEl('p', { cls: 'bp-error-inline' });
+		validationEl.id = 'bp-batch-confirm-text-error';
+		validationEl.setAttribute('aria-live', 'polite');
+		validationEl.hidden = true;
+
+		const commitField = contentEl.createDiv({ cls: 'bp-field' });
+		const commitLabel = commitField.createEl('label', { text: 'Commit message', cls: 'bp-field-label' });
+		commitLabel.htmlFor = 'bp-batch-confirm-commit-message';
+		const commitInput = commitField.createEl('input', { cls: 'bp-input' });
+		commitInput.type = 'text';
+		commitInput.value = this.summary.defaultCommitMessage;
+		commitInput.id = 'bp-batch-confirm-commit-message';
+
+		let prTitleInput: HTMLInputElement | null = null;
+		if (this.summary.publishMode === 'pr') {
+			const prField = contentEl.createDiv({ cls: 'bp-field' });
+			const prLabel = prField.createEl('label', { text: 'Pull request title', cls: 'bp-field-label' });
+			prLabel.htmlFor = 'bp-batch-confirm-pr-title';
+			prTitleInput = prField.createEl('input', { cls: 'bp-input' });
+			prTitleInput.type = 'text';
+			prTitleInput.value = this.summary.defaultPrTitle;
+			prTitleInput.id = 'bp-batch-confirm-pr-title';
+		}
+
+		const conflictChecks = new Map<PosixRelativePath, HTMLInputElement>();
+		let conflictHelper: HTMLParagraphElement | null = null;
+		if (this.summary.includedConflictPaths.length > 0) {
+			const conflictBox = contentEl.createDiv({ cls: 'bp-modal-section bp-conflict-box' });
+			conflictBox.createEl('p', {
+				text: 'Acknowledge each conflicting remote note individually before confirming overwrite.',
+				cls: 'bp-conflict-reason',
+			});
+			this.summary.includedConflictPaths.forEach((conflictPath, index) => {
+				const note = this.summary.notesToPublish.find((entry) => entry.localPath === conflictPath);
+				const checkLabel = conflictBox.createEl('label', { cls: 'bp-checkbox-row' });
+				const checkbox = checkLabel.createEl('input');
+				checkbox.type = 'checkbox';
+				checkbox.checked = false;
+				checkbox.id = `bp-batch-confirm-conflict-${index}`;
+				const reasonSuffix = note?.conflictReason ? ` (${stripBidiAndControlChars(note.conflictReason)})` : '';
+				checkLabel.createSpan({
+					text: `Overwrite ${stripBidiAndControlChars(note?.targetNotePath ?? conflictPath)}${reasonSuffix}`,
+				});
+				conflictChecks.set(conflictPath, checkbox);
+			});
+			conflictHelper = conflictBox.createEl('p', {
+				text: 'Check every conflict overwrite box above to enable batch confirmation.',
+				cls: 'bp-disabled-reason',
+			});
+			conflictHelper.id = 'bp-batch-confirm-conflict-helper';
+		}
+
+		contentEl.createDiv({
+			text: this.summary.deploymentTruthNotice,
+			cls: 'bp-banner bp-banner--neutral',
+		});
+
+		const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+		const backButton = actions.createEl('button', {
+			text: 'Back to review',
+			cls: 'bp-button',
+		});
+		backButton.type = 'button';
+
+		const confirmButton = actions.createEl('button', {
+			text: this.summary.publishMode === 'direct'
+				? 'Confirm batch direct commit'
+				: 'Confirm batch pull request',
+			cls: this.summary.includedConflictPaths.length > 0 ? 'bp-button mod-warning' : 'bp-button mod-cta',
+		});
+		confirmButton.type = 'button';
+
+		const syncState = (): void => {
+			const commitMessage = commitInput.value;
+			const prTitle = prTitleInput ? prTitleInput.value : undefined;
+			const textCheck = validateBatchCommitText({
+				commitMessage,
+				...(prTitle !== undefined ? { prTitle } : {}),
+			});
+			const allConflictsAcked = this.summary.includedConflictPaths.every(
+				(conflictPath) => conflictChecks.get(conflictPath)?.checked === true,
+			);
+
+			if (!textCheck.ok) {
+				validationEl.hidden = false;
+				validationEl.setText(textCheck.error);
+			} else {
+				validationEl.hidden = true;
+				validationEl.setText('');
+			}
+			if (conflictHelper) {
+				conflictHelper.hidden = allConflictsAcked;
+			}
+
+			const describedBy: string[] = [];
+			if (!textCheck.ok) {
+				describedBy.push(validationEl.id);
+			}
+			if (!allConflictsAcked && conflictHelper) {
+				describedBy.push(conflictHelper.id);
+			}
+			const enabled = textCheck.ok && allConflictsAcked;
+			confirmButton.disabled = !enabled;
+			if (describedBy.length > 0) {
+				confirmButton.setAttribute('aria-describedby', describedBy.join(' '));
+			} else {
+				confirmButton.removeAttribute('aria-describedby');
+			}
+		};
+
+		commitInput.addEventListener('input', syncState);
+		if (prTitleInput) {
+			prTitleInput.addEventListener('input', syncState);
+		}
+		for (const checkbox of conflictChecks.values()) {
+			checkbox.addEventListener('change', syncState);
+		}
+		syncState();
+
+		backButton.addEventListener('click', () => {
+			this.finish(null);
+		});
+		confirmButton.addEventListener('click', () => {
+			const textCheck = validateBatchCommitText({
+				commitMessage: commitInput.value,
+				...(prTitleInput ? { prTitle: prTitleInput.value } : {}),
+			});
+			const acknowledgedConflictPaths = this.summary.includedConflictPaths.filter(
+				(conflictPath) => conflictChecks.get(conflictPath)?.checked === true,
+			);
+			if (!textCheck.ok || acknowledgedConflictPaths.length !== this.summary.includedConflictPaths.length) {
+				syncState();
+				return;
+			}
+			this.finish({
+				confirmed: true,
+				commitMessage: commitInput.value,
+				prTitle: prTitleInput ? prTitleInput.value : this.summary.defaultPrTitle,
+				acknowledgedConflictPaths,
+			});
+		});
+	}
+
+	public onClose(): void {
+		this.modalEl.removeClass('baukasten-press', 'bp-batch-modal-shell');
+		this.contentEl.empty();
+		if (!this.settled) {
+			this.settled = true;
+			this.onResolve(null);
+		}
+	}
+
+	private finish(outcome: BatchConfirmModalOutcome | null): void {
+		if (!this.settled) {
+			this.settled = true;
+			this.close();
+			this.onResolve(outcome);
+		}
+	}
+}
+
+export class BatchPublishModal extends Modal {
+	private unsubscribe: (() => void) | null = null;
+	private phase: 'selection' | 'workflow' = 'selection';
+	private allNotes: readonly PosixRelativePath[] = [];
+	private selectedPaths = new Set<PosixRelativePath>();
+	private includedConflictPaths = new Set<PosixRelativePath>();
+	private folderFilter: string = ALL_FOLDERS_VALUE;
+	private searchQuery = '';
+	private childConfirmModal: BatchPublishConfirmModal | null = null;
+
+	public constructor(
+		app: App,
+		private readonly coordinator: PublishWorkflowCoordinator,
+		private readonly vault: VaultSourcePort | undefined,
+		private readonly onDidClose?: () => void,
+	) {
+		super(app);
+	}
+
+	public onOpen(): void {
+		this.modalEl.addClass('baukasten-press', 'bp-batch-modal-shell');
+		this.allNotes = this.vault?.listMarkdownNotes ? this.vault.listMarkdownNotes() : [];
+		const activePath = this.coordinator.getState().context.activeSourcePath;
+		if (activePath !== null && this.allNotes.includes(activePath)) {
+			this.folderFilter = posixDirname(activePath);
+			this.selectedPaths.add(activePath);
+		} else {
+			this.folderFilter = ALL_FOLDERS_VALUE;
+		}
+
+		const currentBatch = this.coordinator.getBatchState();
+		if (currentBatch.kind !== 'idle') {
+			this.phase = 'workflow';
+		}
+
+		this.unsubscribe = this.coordinator.subscribeBatch((state) => {
+			if (state.kind !== 'idle') {
+				this.phase = 'workflow';
+			}
+			this.render();
+		});
+		this.render();
+	}
+
+	public onClose(): void {
+		if (this.unsubscribe) {
+			this.unsubscribe();
+			this.unsubscribe = null;
+		}
+		if (this.childConfirmModal) {
+			const child = this.childConfirmModal;
+			this.childConfirmModal = null;
+			child.close();
+		}
+		const state = this.coordinator.getBatchState();
+		if (state.kind === 'preparing') {
+			this.coordinator.cancelBatchPreflight();
+		} else if (state.kind === 'confirming') {
+			this.coordinator.resetBatchState();
+		} else if (
+			state.kind === 'review-ready'
+			|| state.kind === 'stale'
+			|| state.kind === 'error'
+			|| state.kind === 'completed'
+		) {
+			this.coordinator.resetBatchState();
+		}
+		this.modalEl.removeClass('baukasten-press', 'bp-batch-modal-shell');
+		this.contentEl.empty();
+		this.onDidClose?.();
+	}
+
+	private render(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass('baukasten-press', 'bp-modal', 'bp-batch-modal');
+
+		const batchState = this.coordinator.getBatchState();
+		if (this.phase === 'selection' || batchState.kind === 'idle') {
+			this.renderSelectionPhase(contentEl);
+			return;
+		}
+		this.renderWorkflowPhase(contentEl, batchState);
+	}
+
+	private getFilteredNotes(): readonly PosixRelativePath[] {
+		const query = this.searchQuery.trim().toLowerCase();
+		return this.allNotes.filter((notePath) => {
+			if (this.folderFilter !== ALL_FOLDERS_VALUE && posixDirname(notePath) !== this.folderFilter) {
+				return false;
+			}
+			if (query.length > 0 && !notePath.toLowerCase().includes(query)) {
+				return false;
+			}
+			return true;
+		});
+	}
+
+	private renderSelectionPhase(contentEl: HTMLElement): void {
+		const profile = this.coordinator.getState().context.profile;
+		contentEl.setAttribute('aria-busy', 'false');
+		contentEl.createEl('h3', { text: 'Batch publish notes', cls: 'bp-modal-title' });
+
+		if (profile !== null) {
+			const headerKv = contentEl.createEl('dl', { cls: 'bp-kv-list' });
+			appendKvPair(headerKv, 'Profile', stripBidiAndControlChars(profile.profileId));
+			appendKvPair(headerKv, 'Destination', stripBidiAndControlChars(`${profile.targetRepo}@${profile.targetBranch}`));
+			appendKvPair(headerKv, 'Mode', profile.publishMode === 'direct' ? 'Direct commit' : 'Pull request');
+		} else {
+			contentEl.createDiv({
+				text: 'Configure an active Astro site profile and GitHub token in settings before preparing a batch.',
+				cls: 'bp-banner bp-banner--warning',
+			});
+		}
+
+		contentEl.createDiv({
+			text: 'Source notes are read-only inputs.',
+			cls: 'bp-banner bp-banner--neutral',
+		});
+
+		const counterEl = contentEl.createDiv({ cls: 'bp-batch-counter bp-mono' });
+		counterEl.setAttribute('aria-live', 'polite');
+
+		const maxBanner = contentEl.createDiv({
+			text: `Maximum of ${MAX_BATCH_NOTES} notes selected. Uncheck a note to select another.`,
+			cls: 'bp-banner bp-banner--warning',
+		});
+
+		const folderSet = new Set<string>();
+		for (const notePath of this.allNotes) {
+			folderSet.add(posixDirname(notePath));
+		}
+		const folders = Array.from(folderSet).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+
+		const toolbar = contentEl.createDiv({ cls: 'bp-batch-toolbar' });
+		const folderField = toolbar.createDiv({ cls: 'bp-batch-filter-field' });
+		const folderLabel = folderField.createEl('label', { text: 'Folder', cls: 'bp-field-label' });
+		folderLabel.htmlFor = 'bp-batch-folder-filter';
+		const folderSelect = folderField.createEl('select', { cls: 'dropdown bp-select' });
+		folderSelect.id = 'bp-batch-folder-filter';
+		const allOpt = folderSelect.createEl('option', { text: 'All folders' });
+		allOpt.value = ALL_FOLDERS_VALUE;
+		for (const folder of folders) {
+			const opt = folderSelect.createEl('option', {
+				text: folder === '' ? 'Vault root' : stripBidiAndControlChars(folder),
+			});
+			opt.value = folder;
+		}
+		folderSelect.value = this.folderFilter;
+
+		const searchField = toolbar.createDiv({ cls: 'bp-batch-filter-field' });
+		const searchLabel = searchField.createEl('label', { text: 'Search notes', cls: 'bp-field-label' });
+		searchLabel.htmlFor = 'bp-batch-search-input';
+		const searchInput = searchField.createEl('input', { cls: 'bp-input' });
+		searchInput.type = 'search';
+		searchInput.id = 'bp-batch-search-input';
+		searchInput.value = this.searchQuery;
+		searchInput.placeholder = 'Filter by note path';
+
+		const toolbarBtns = toolbar.createDiv({ cls: 'bp-actions' });
+		const selectAllBtn = toolbarBtns.createEl('button', {
+			text: 'Select all in folder',
+			cls: 'bp-button',
+		});
+		selectAllBtn.type = 'button';
+		const clearBtn = toolbarBtns.createEl('button', {
+			text: 'Clear selection',
+			cls: 'bp-button',
+		});
+		clearBtn.type = 'button';
+
+		const listWrap = contentEl.createDiv({ cls: 'bp-batch-picker-list' });
+		const helperEl = contentEl.createEl('p', {
+			text: 'Select at least one Markdown note to prepare the batch.',
+			cls: 'bp-disabled-reason',
+		});
+		helperEl.id = 'bp-batch-prepare-disabled-reason';
+
+		const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+		const cancelBtn = actions.createEl('button', { text: 'Cancel', cls: 'bp-button' });
+		cancelBtn.type = 'button';
+		const prepareBtn = actions.createEl('button', {
+			cls: 'bp-button mod-cta',
+		});
+		prepareBtn.type = 'button';
+
+		const syncControls = (): void => {
+			const count = this.selectedPaths.size;
+			counterEl.setText(`Selected: ${count} of ${MAX_BATCH_NOTES} notes`);
+			maxBanner.hidden = count < MAX_BATCH_NOTES;
+			prepareBtn.setText(`Prepare batch (${count} notes)`);
+			const canPrepare = count > 0 && profile !== null && this.coordinator.getState().context.hasPat;
+			prepareBtn.disabled = !canPrepare;
+			helperEl.hidden = canPrepare;
+			if (!canPrepare) {
+				helperEl.setText(
+					profile === null || !this.coordinator.getState().context.hasPat
+						? 'Configure an active profile and GitHub token in settings before preparing.'
+						: 'Select at least one Markdown note to prepare the batch.',
+				);
+				prepareBtn.setAttribute('aria-describedby', helperEl.id);
+			} else {
+				prepareBtn.removeAttribute('aria-describedby');
+			}
+		};
+
+		const checkboxEntries: Array<{ readonly notePath: PosixRelativePath; readonly checkbox: HTMLInputElement }> = [];
+		const syncCheckboxDisabledStates = (): void => {
+			const atMax = this.selectedPaths.size >= MAX_BATCH_NOTES;
+			for (const entry of checkboxEntries) {
+				const isChecked = this.selectedPaths.has(entry.notePath);
+				entry.checkbox.checked = isChecked;
+				entry.checkbox.disabled = atMax && !isChecked;
+			}
+		};
+
+		const renderList = (): void => {
+			listWrap.empty();
+			checkboxEntries.length = 0;
+			const filtered = this.getFilteredNotes();
+			if (filtered.length === 0) {
+				listWrap.createEl('p', {
+					text: this.allNotes.length === 0
+						? 'No publishable Markdown notes were found in this vault.'
+						: 'No Markdown notes match the current folder and search filter.',
+					cls: 'bp-muted',
+				});
+				return;
+			}
+			const atMax = this.selectedPaths.size >= MAX_BATCH_NOTES;
+			filtered.forEach((notePath, index) => {
+				const isChecked = this.selectedPaths.has(notePath);
+				const rowLabel = listWrap.createEl('label', { cls: 'bp-checkbox-row bp-batch-picker-row' });
+				const checkbox = rowLabel.createEl('input');
+				checkbox.type = 'checkbox';
+				checkbox.id = `bp-batch-item-${index}`;
+				checkbox.checked = isChecked;
+				checkbox.disabled = atMax && !isChecked;
+				checkbox.addEventListener('change', () => {
+					if (checkbox.checked) {
+						if (this.selectedPaths.size < MAX_BATCH_NOTES) {
+							this.selectedPaths.add(notePath);
+						} else {
+							checkbox.checked = false;
+						}
+					} else {
+						this.selectedPaths.delete(notePath);
+					}
+					syncControls();
+					syncCheckboxDisabledStates();
+				});
+				checkboxEntries.push({ notePath, checkbox });
+				rowLabel.createSpan({
+					text: stripBidiAndControlChars(notePath),
+					cls: 'bp-mono',
+				});
+			});
+		};
+
+		folderSelect.addEventListener('change', () => {
+			this.folderFilter = folderSelect.value;
+			renderList();
+		});
+		searchInput.addEventListener('input', () => {
+			this.searchQuery = searchInput.value;
+			renderList();
+		});
+		selectAllBtn.addEventListener('click', () => {
+			const filtered = this.getFilteredNotes();
+			for (const notePath of filtered) {
+				if (this.selectedPaths.size >= MAX_BATCH_NOTES) {
+					break;
+				}
+				this.selectedPaths.add(notePath);
+			}
+			syncControls();
+			syncCheckboxDisabledStates();
+		});
+		clearBtn.addEventListener('click', () => {
+			this.selectedPaths.clear();
+			syncControls();
+			syncCheckboxDisabledStates();
+		});
+		cancelBtn.addEventListener('click', () => {
+			this.close();
+		});
+		prepareBtn.addEventListener('click', () => {
+			if (this.selectedPaths.size === 0) {
+				return;
+			}
+			this.includedConflictPaths.clear();
+			this.phase = 'workflow';
+			void this.coordinator.prepareBatch(Array.from(this.selectedPaths));
+		});
+
+		syncControls();
+		renderList();
+	}
+
+	private renderWorkflowPhase(contentEl: HTMLElement, state: BatchWorkflowState): void {
+		switch (state.kind) {
+			case 'idle':
+				this.renderSelectionPhase(contentEl);
+				return;
+			case 'preparing': {
+				contentEl.setAttribute('aria-busy', 'true');
+				contentEl.createEl('h3', { text: 'Preparing batch pre-flight', cls: 'bp-modal-title' });
+				const liveEl = contentEl.createEl('p', {
+					text: `Checking ${state.currentIndex} of ${state.totalCount} notes...`,
+					cls: 'bp-modal-lead',
+				});
+				liveEl.setAttribute('aria-live', 'polite');
+				if (state.currentPath) {
+					contentEl.createDiv({
+						text: stripBidiAndControlChars(state.currentPath),
+						cls: 'bp-mono bp-muted',
+					});
+				}
+				const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+				const cancelBtn = actions.createEl('button', {
+					text: 'Cancel pre-flight',
+					cls: 'bp-button',
+				});
+				cancelBtn.type = 'button';
+				cancelBtn.addEventListener('click', () => {
+					cancelBtn.disabled = true;
+					cancelBtn.setText('Cancelling...');
+					this.coordinator.cancelBatchPreflight();
+					this.phase = 'selection';
+				});
+				return;
+			}
+			case 'review-ready':
+			case 'confirming': {
+				const { review } = state;
+				contentEl.setAttribute('aria-busy', 'false');
+				contentEl.createEl('h3', { text: 'Review batch publication', cls: 'bp-modal-title' });
+
+				const counts = contentEl.createDiv({ cls: 'bp-batch-counts' });
+				const badges: readonly { readonly text: string; readonly dataState: string }[] = [
+					{ text: `Ready: ${review.summary.readyCount}`, dataState: 'awaiting-publish-confirmation' },
+					{ text: `Conflict: ${review.summary.conflictCount}`, dataState: 'needs-human-intervention' },
+					{ text: `Unchanged: ${review.summary.unchangedCount}`, dataState: 'idle' },
+					{ text: `Blocked: ${review.summary.blockedCount}`, dataState: 'error' },
+				];
+				for (const item of badges) {
+					const badge = counts.createSpan({ text: item.text, cls: 'bp-status' });
+					badge.setAttribute('data-state', item.dataState);
+				}
+
+				contentEl.createDiv({
+					text: `Assets: ${review.summary.totalAssetPaths} path(s) (${review.summary.uploadAssetBlobs} upload, ${review.summary.reusableRemoteBlobs} reused remotely, ${review.summary.deduplicatedWithinBatch} dedup) · Markdown ${formatByteCount(review.summary.totalMarkdownBytes)} · Media ${formatByteCount(review.summary.totalMediaBytes)}`,
+					cls: 'bp-muted bp-mono',
+				});
+
+				const tableWrap = contentEl.createDiv({ cls: 'bp-table-wrap bp-batch-review-table' });
+				const table = tableWrap.createEl('table', { cls: 'bp-table bp-batch-table' });
+				const headRow = table.createEl('thead').createEl('tr');
+				headRow.createEl('th', { text: 'Include', attr: { scope: 'col' } });
+				headRow.createEl('th', { text: 'Status', attr: { scope: 'col' } });
+				headRow.createEl('th', { text: 'Source note (read-only)', attr: { scope: 'col' } });
+				headRow.createEl('th', { text: 'Target path', attr: { scope: 'col' } });
+				headRow.createEl('th', { text: 'Assets', attr: { scope: 'col' } });
+				headRow.createEl('th', { text: 'Details', attr: { scope: 'col' } });
+
+				const tbody = table.createEl('tbody');
+				const helperEl = contentEl.createEl('p', { cls: 'bp-disabled-reason' });
+				helperEl.id = 'bp-batch-review-disabled-reason';
+
+				const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+				const backBtn = actions.createEl('button', {
+					text: 'Back to selection',
+					cls: 'bp-button',
+				});
+				backBtn.type = 'button';
+				backBtn.disabled = state.kind === 'confirming';
+
+				const confirmBtn = actions.createEl('button', { cls: 'bp-button' });
+				confirmBtn.type = 'button';
+
+				const syncReviewFooter = (): void => {
+					const activeConflictCount = review.notes.filter(
+						(note) => note.classification === 'conflict' && this.includedConflictPaths.has(note.localPath),
+					).length;
+					const totalToPublish = review.summary.readyCount + activeConflictCount;
+					confirmBtn.setText(`Review and confirm ${totalToPublish} notes...`);
+					confirmBtn.className = activeConflictCount > 0 ? 'bp-button mod-warning' : 'bp-button mod-cta';
+					const enabled = totalToPublish > 0 && state.kind === 'review-ready';
+					confirmBtn.disabled = !enabled;
+					if (totalToPublish === 0) {
+						helperEl.hidden = false;
+						helperEl.setText('No ready or selected conflict notes are available to publish.');
+						confirmBtn.setAttribute('aria-describedby', helperEl.id);
+					} else if (state.kind === 'confirming') {
+						helperEl.hidden = false;
+						helperEl.setText('Confirmation dialog is open.');
+						confirmBtn.setAttribute('aria-describedby', helperEl.id);
+					} else {
+						helperEl.hidden = true;
+						confirmBtn.removeAttribute('aria-describedby');
+					}
+				};
+
+				review.notes.forEach((note, index) => {
+					const row = tbody.createEl('tr');
+					const includeCell = row.createEl('td');
+					if (note.classification === 'conflict') {
+						const checkbox = includeCell.createEl('input');
+						checkbox.type = 'checkbox';
+						checkbox.id = `bp-batch-item-${index}`;
+						checkbox.checked = this.includedConflictPaths.has(note.localPath);
+						checkbox.disabled = state.kind === 'confirming';
+						checkbox.setAttribute('aria-label', `Include conflicting note ${stripBidiAndControlChars(note.localPath)}`);
+						checkbox.addEventListener('change', () => {
+							if (checkbox.checked) {
+								this.includedConflictPaths.add(note.localPath);
+							} else {
+								this.includedConflictPaths.delete(note.localPath);
+							}
+							syncReviewFooter();
+						});
+					} else {
+						includeCell.setText(note.classification === 'ready' ? 'Auto' : 'Skip');
+					}
+
+					const statusCell = row.createEl('td');
+					const badgeInfo = batchClassificationBadge(note.classification);
+					const statusBadge = statusCell.createSpan({ text: badgeInfo.label, cls: 'bp-status' });
+					statusBadge.setAttribute('data-state', badgeInfo.dataState);
+
+					row.createEl('td', { text: stripBidiAndControlChars(note.localPath), cls: 'bp-mono' });
+					row.createEl('td', {
+						text: note.targetNotePath ? stripBidiAndControlChars(note.targetNotePath) : '—',
+						cls: 'bp-mono',
+					});
+					row.createEl('td', { text: String(note.processedAssets.length), cls: 'bp-mono' });
+
+					const detailParts: string[] = [];
+					if (note.conflictReason) {
+						detailParts.push(stripBidiAndControlChars(note.conflictReason));
+					}
+					if (note.openPrAdvisory) {
+						detailParts.push(stripBidiAndControlChars(note.openPrAdvisory));
+					}
+					for (const diag of note.diagnostics) {
+						if (diag.severity !== 'advisory' || detailParts.length === 0) {
+							detailParts.push(`${diag.code}: ${stripBidiAndControlChars(diag.message)}`);
+						}
+					}
+					row.createEl('td', { text: detailParts.join(' · ') || 'Ready to publish.' });
+				});
+
+				backBtn.addEventListener('click', () => {
+					this.phase = 'selection';
+					this.coordinator.resetBatchState();
+				});
+				confirmBtn.addEventListener('click', () => {
+					void this.openConfirmStep();
+				});
+				syncReviewFooter();
+				return;
+			}
+			case 'publishing': {
+				contentEl.setAttribute('aria-busy', 'true');
+				contentEl.createEl('h3', { text: 'Publishing batch to GitHub', cls: 'bp-modal-title' });
+				const message = state.progress
+					? `${stripBidiAndControlChars(state.progress.label)} (${state.progress.currentIndex}/${state.progress.totalCount})`
+					: 'Writing local batch intent and uploading blobs serially...';
+				const statusEl = contentEl.createEl('p', { text: message, cls: 'bp-modal-lead' });
+				statusEl.setAttribute('aria-live', 'polite');
+				return;
+			}
+			case 'completed': {
+				const { outcome } = state;
+				contentEl.setAttribute('aria-busy', 'false');
+				contentEl.createEl('h3', { text: 'Batch publish recorded on GitHub', cls: 'bp-modal-title' });
+
+				const kv = contentEl.createEl('dl', { cls: 'bp-kv-list' });
+				appendKvPair(kv, 'Mode', outcome.mode === 'direct' ? 'Direct commit' : 'Pull request');
+				appendKvPair(kv, 'Commit hash', outcome.commitSha);
+				if (outcome.prNumber !== null) {
+					appendKvPair(kv, 'Pull request', `#${outcome.prNumber}`);
+				}
+				if (outcome.prBranch !== null) {
+					appendKvPair(kv, 'Branch', outcome.prBranch);
+				}
+				appendKvPair(
+					kv,
+					'Asset transfer',
+					`${outcome.assetTransfer.totalAssetPaths} path(s) (${outcome.assetTransfer.uploadedBlobs} uploaded, ${outcome.assetTransfer.reusedRemoteBlobs} reused, ${outcome.assetTransfer.deduplicatedWithinBatch} dedup)`,
+				);
+
+				if (outcome.prUrl && isSafeHttpsUrl(outcome.prUrl, 'github.com')) {
+					const prLink = contentEl.createEl('a', { text: 'Open pull request on GitHub', cls: 'bp-link' });
+					prLink.href = outcome.prUrl;
+					prLink.target = '_blank';
+					prLink.rel = 'noopener noreferrer';
+				}
+				if (outcome.commitUrl && isSafeHttpsUrl(outcome.commitUrl, 'github.com')) {
+					const commitLink = contentEl.createEl('a', { text: 'Open commit on GitHub', cls: 'bp-link' });
+					commitLink.href = outcome.commitUrl;
+					commitLink.target = '_blank';
+					commitLink.rel = 'noopener noreferrer';
+				}
+
+				const pubSection = contentEl.createDiv({ cls: 'bp-modal-section' });
+				pubSection.createDiv({
+					text: `Published notes (${outcome.publishedRemotePaths.length})`,
+					cls: 'bp-field-label',
+				});
+				const pubList = pubSection.createEl('ul', { cls: 'bp-simple-list bp-mono bp-batch-file-list' });
+				for (const remotePath of outcome.publishedRemotePaths) {
+					pubList.createEl('li', { text: stripBidiAndControlChars(remotePath) });
+				}
+
+				if (outcome.skippedNotes.length > 0) {
+					const skipDetails = contentEl.createEl('details', { cls: 'bp-modal-section bp-batch-details' });
+					skipDetails.createEl('summary', {
+						text: `Skipped notes (${outcome.skippedNotes.length})`,
+						cls: 'bp-field-label',
+					});
+					const skipList = skipDetails.createEl('ul', { cls: 'bp-simple-list bp-mono' });
+					for (const skipped of outcome.skippedNotes) {
+						skipList.createEl('li', {
+							text: `${stripBidiAndControlChars(skipped.localPath)} — ${skipped.classification}: ${stripBidiAndControlChars(skipped.reason)}`,
+						});
+					}
+				}
+
+				contentEl.createDiv({
+					text: outcome.deploymentTruthNotice,
+					cls: 'bp-banner bp-banner--neutral',
+				});
+
+				const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+				const closeBtn = actions.createEl('button', { text: 'Close', cls: 'bp-button mod-cta' });
+				closeBtn.type = 'button';
+				closeBtn.addEventListener('click', () => {
+					this.close();
+				});
+				return;
+			}
+			case 'stale': {
+				contentEl.setAttribute('aria-busy', 'false');
+				contentEl.createEl('h3', { text: 'Batch aborted due to changed files', cls: 'bp-modal-title' });
+				contentEl.createEl('p', { text: stripBidiAndControlChars(state.reason), cls: 'bp-modal-lead' });
+				if (state.driftedPaths.length > 0) {
+					const list = contentEl.createEl('ul', { cls: 'bp-simple-list bp-mono' });
+					for (const drifted of state.driftedPaths) {
+						list.createEl('li', { text: stripBidiAndControlChars(drifted) });
+					}
+				}
+				const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+				const backBtn = actions.createEl('button', { text: 'Back to selection', cls: 'bp-button' });
+				backBtn.type = 'button';
+				backBtn.addEventListener('click', () => {
+					this.phase = 'selection';
+					this.coordinator.resetBatchState();
+				});
+				const closeBtn = actions.createEl('button', { text: 'Close', cls: 'bp-button' });
+				closeBtn.type = 'button';
+				closeBtn.addEventListener('click', () => {
+					this.close();
+				});
+				return;
+			}
+			case 'reconciling': {
+				contentEl.setAttribute('aria-busy', 'true');
+				contentEl.createEl('h3', { text: 'Reconciling batch publish', cls: 'bp-modal-title' });
+				contentEl.createEl('p', { text: stripBidiAndControlChars(state.reason), cls: 'bp-modal-lead' });
+				return;
+			}
+			case 'reconciliation-required': {
+				contentEl.setAttribute('aria-busy', 'false');
+				contentEl.createEl('h3', { text: 'Batch reconciliation required', cls: 'bp-modal-title' });
+				contentEl.createEl('p', { text: stripBidiAndControlChars(state.reason), cls: 'bp-modal-lead' });
+				contentEl.createDiv({
+					text: `${state.pendingRecords.length} notes share pending intent ${state.pendingPublish.intentId.slice(0, 8)}. Reconciling updates all sibling notes together.`,
+					cls: 'bp-banner bp-banner--warning',
+				});
+				if (state.actionError) {
+					contentEl.createEl('p', { text: stripBidiAndControlChars(state.actionError), cls: 'bp-error-inline' });
+				}
+				if (isSafeHttpsUrl(state.historyUrl, 'github.com')) {
+					const link = contentEl.createEl('a', { text: 'Open GitHub branch commit history', cls: 'bp-link' });
+					link.href = state.historyUrl;
+					link.target = '_blank';
+					link.rel = 'noopener noreferrer';
+				}
+				const statusEl = contentEl.createEl('p', { cls: 'bp-error-inline' });
+				statusEl.setAttribute('aria-live', 'polite');
+
+				const shaField = contentEl.createDiv({ cls: 'bp-field' });
+				const shaLabel = shaField.createEl('label', { text: 'Commit hash from GitHub', cls: 'bp-field-label' });
+				shaLabel.htmlFor = 'bp-batch-reconcile-sha';
+				const shaInput = shaField.createEl('input', { cls: 'bp-input bp-mono' });
+				shaInput.type = 'text';
+				shaInput.id = 'bp-batch-reconcile-sha';
+				shaInput.placeholder = 'Paste 40-character commit hash';
+
+				const actions = contentEl.createDiv({ cls: 'bp-modal-actions bp-modal-actions--wrap' });
+				const closeBtn = actions.createEl('button', { text: 'Close', cls: 'bp-button' });
+				closeBtn.type = 'button';
+				const autoBtn = actions.createEl('button', { text: 'Check GitHub automatically', cls: 'bp-button mod-cta' });
+				autoBtn.type = 'button';
+				const notLandedBtn = actions.createEl('button', { text: 'Confirm did not land', cls: 'bp-button' });
+				notLandedBtn.type = 'button';
+				const bindBtn = actions.createEl('button', { text: 'Confirm landed remotely', cls: 'bp-button' });
+				bindBtn.type = 'button';
+
+				closeBtn.addEventListener('click', () => {
+					this.close();
+				});
+				autoBtn.addEventListener('click', () => {
+					void this.coordinator.reconcilePendingBatch();
+				});
+				notLandedBtn.addEventListener('click', () => {
+					void this.coordinator.manualConfirmBatchNotLanded();
+				});
+				bindBtn.addEventListener('click', () => {
+					const normalized = shaInput.value.trim().toLowerCase();
+					if (!isGitCommitSha1(normalized)) {
+						statusEl.setText('Enter a valid 40-character lowercase hexadecimal commit hash.');
+						return;
+					}
+					statusEl.setText('');
+					void this.coordinator.manualBindBatchCommitSha(normalized);
+				});
+				return;
+			}
+			case 'index-corrupted': {
+				contentEl.setAttribute('aria-busy', 'false');
+				contentEl.createEl('h3', { text: 'Local publication index is locked', cls: 'bp-modal-title' });
+				contentEl.createEl('p', { text: `Primary error: ${stripBidiAndControlChars(state.primaryError)}`, cls: 'bp-mono' });
+				if (state.backupError) {
+					contentEl.createEl('p', { text: `Backup error: ${stripBidiAndControlChars(state.backupError)}`, cls: 'bp-mono' });
+				}
+				const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+				const closeBtn = actions.createEl('button', { text: 'Close', cls: 'bp-button' });
+				closeBtn.type = 'button';
+				closeBtn.addEventListener('click', () => {
+					this.close();
+				});
+				return;
+			}
+			case 'error': {
+				contentEl.setAttribute('aria-busy', 'false');
+				contentEl.createEl('h3', { text: 'Batch publish did not complete', cls: 'bp-modal-title' });
+				contentEl.createEl('p', { text: stripBidiAndControlChars(state.summary), cls: 'bp-error-inline' });
+				contentEl.createEl('p', { text: stripBidiAndControlChars(state.unchangedMessage), cls: 'bp-muted' });
+				const actions = contentEl.createDiv({ cls: 'bp-modal-actions' });
+				const backBtn = actions.createEl('button', { text: 'Back to selection', cls: 'bp-button' });
+				backBtn.type = 'button';
+				backBtn.addEventListener('click', () => {
+					this.phase = 'selection';
+					this.coordinator.resetBatchState();
+				});
+				const closeBtn = actions.createEl('button', { text: 'Close', cls: 'bp-button' });
+				closeBtn.type = 'button';
+				closeBtn.addEventListener('click', () => {
+					this.close();
+				});
+				return;
+			}
+		}
+	}
+
+	private async openConfirmStep(): Promise<void> {
+		if (this.childConfirmModal) {
+			return;
+		}
+		try {
+			const summary = await this.coordinator.requestBatchConfirmation(Array.from(this.includedConflictPaths));
+			const outcome = await new Promise<BatchConfirmModalOutcome | null>((resolve) => {
+				const modal = new BatchPublishConfirmModal(this.app, summary, resolve);
+				this.childConfirmModal = modal;
+				modal.open();
+			});
+			this.childConfirmModal = null;
+			if (outcome === null) {
+				this.coordinator.cancelBatchConfirmation();
+				return;
+			}
+			await this.coordinator.executeConfirmedBatchPublish(summary.session.sessionId, {
+				commitMessage: outcome.commitMessage,
+				prTitle: outcome.prTitle,
+				acknowledgedConflictPaths: outcome.acknowledgedConflictPaths,
+			});
+		} catch (error: unknown) {
+			this.childConfirmModal = null;
+			this.coordinator.cancelBatchConfirmation();
+			const statusBox = this.contentEl.createEl('p', {
+				text: sanitizeErrorSummary(error),
+				cls: 'bp-error-inline',
+			});
+			statusBox.setAttribute('aria-live', 'assertive');
+		}
+	}
 }

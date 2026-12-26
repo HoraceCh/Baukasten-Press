@@ -28,6 +28,7 @@ import {
 	type PosixRelativePath,
 } from './domain/v422-types';
 import { BaukastenPressSettingTab } from './ui/settings-tab';
+import { BatchPublishModal } from './ui/modals';
 import {
 	PUBLISHING_WORKSPACE_VIEW_TYPE,
 	PublishingWorkspaceView,
@@ -59,6 +60,8 @@ function hasSettingManager(value: unknown): value is AppWithSettingManager {
 }
 
 export default class BaukastenPressPlugin extends Plugin {
+	private activeBatchModal: BatchPublishModal | null = null;
+
 	public async onload(): Promise<void> {
 		const clock: ClockPort = {
 			nowIso: () => asIsoUtcTimestamp(new Date().toISOString()),
@@ -109,6 +112,7 @@ export default class BaukastenPressPlugin extends Plugin {
 				() => {
 					this.openPluginSettings();
 				},
+				vault,
 			),
 		);
 
@@ -168,9 +172,34 @@ export default class BaukastenPressPlugin extends Plugin {
 			},
 		});
 
+		this.addCommand({
+			id: 'batch-publish-notes',
+			name: 'Batch publish notes...',
+			callback: () => {
+				if (this.activeBatchModal !== null) {
+					return;
+				}
+				const modal = new BatchPublishModal(this.app, coordinator, vault, () => {
+					if (this.activeBatchModal === modal) {
+						this.activeBatchModal = null;
+					}
+				});
+				this.activeBatchModal = modal;
+				try {
+					modal.open();
+				} catch (error: unknown) {
+					this.activeBatchModal = null;
+					new Notice(sanitizeErrorSummary(error));
+				}
+			},
+		});
+
 		this.registerEvent(
 			this.app.workspace.on('active-leaf-change', (leaf) => {
 				if (leaf?.view instanceof PublishingWorkspaceView) {
+					return;
+				}
+				if (coordinator.getBatchState().kind !== 'idle') {
 					return;
 				}
 				const activePath = this.resolveActiveMarkdownNotePath();

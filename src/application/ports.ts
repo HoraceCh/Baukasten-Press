@@ -3,7 +3,14 @@ import type {
 	LayerADeploymentResult,
 } from '../contracts/deployment-verification';
 import type {
+	BatchCommitVerificationResult,
+	BatchNoteSyncInput,
+	BatchPublishExecutionResult,
+	BatchPublishProgressEvent,
+	BatchReconcileResult,
+	BatchRemoteSyncResult,
 	CommitVerificationResult,
+	GitHubBatchPublishPayload,
 	GitHubPublishPayload,
 	ManualReconcileOutcome,
 	PendingCommitVerificationContext,
@@ -38,6 +45,7 @@ export interface VaultSourcePort {
 	readAssetBytes(vaultPath: PosixRelativePath): Promise<Uint8Array | null>;
 	exists(vaultPath: PosixRelativePath): Promise<boolean>;
 	resolveLinkTarget(linkPath: string, fromSourcePath: PosixRelativePath): PosixRelativePath | null;
+	listMarkdownNotes?(): readonly PosixRelativePath[];
 }
 
 export interface YamlCodecPort {
@@ -91,6 +99,13 @@ export type PersistVerifiedLiveResult =
 	}
 	| { readonly status: 'skipped-stale' };
 
+export interface BatchPendingPublishEntry {
+	readonly localPath: PosixRelativePath;
+	readonly profileId: string;
+	readonly baseRecord: PublicationIndexRecordV2;
+	readonly pending: PendingPublishIntentV1;
+}
+
 export interface LocalPublicationIndexPort {
 	load(): Promise<PublicationIndexFileV2>;
 	loadWithStatus(): Promise<{
@@ -107,6 +122,13 @@ export interface LocalPublicationIndexPort {
 		pending: PendingPublishIntentV1,
 	): Promise<PublicationIndexRecordV2>;
 	clearPendingPublish(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV2 | null>;
+	setBatchPendingPublish(entries: readonly BatchPendingPublishEntry[]): Promise<void>;
+	applyBatchPublishResult(expectedIntentId: string, nextRecords: readonly PublicationIndexRecordV2[]): Promise<void>;
+	clearBatchPendingPublish(
+		expectedIntentId: string,
+		targets: readonly { readonly localPath: PosixRelativePath; readonly profileId: string }[],
+	): Promise<void>;
+	getRecordsByPendingIntentId(intentId: string, profileId: string): Promise<readonly PublicationIndexRecordV2[]>;
 	rekeyOnRename(oldPath: PosixRelativePath, newPath: PosixRelativePath): Promise<boolean>;
 	manualRelink(input: {
 		readonly localPath: PosixRelativePath;
@@ -167,6 +189,32 @@ export interface GitProviderPort {
 		remotePath: PosixRelativePath,
 		pendingContext?: PendingCommitVerificationContext,
 	): Promise<CommitVerificationResult>;
+	checkRemoteSyncStatusBatch?(
+		profile: AstroSiteProfileV1,
+		token: string,
+		items: readonly BatchNoteSyncInput[],
+		candidateAssetPaths?: readonly PosixRelativePath[],
+	): Promise<BatchRemoteSyncResult>;
+	publishBatch?(
+		payload: GitHubBatchPublishPayload,
+		token: string,
+		options?: {
+			readonly onProgress?: (event: BatchPublishProgressEvent) => void;
+			readonly shouldAbortBeforeTree?: () => boolean;
+		},
+	): Promise<BatchPublishExecutionResult>;
+	reconcilePendingBatch?(
+		profile: AstroSiteProfileV1,
+		token: string,
+		records: readonly (PublicationIndexRecordV1 | PublicationIndexRecordV2)[],
+	): Promise<BatchReconcileResult>;
+	verifyBatchCommitBySha?(
+		profile: AstroSiteProfileV1,
+		token: string,
+		commitSha: GitCommitSha1,
+		remotePaths: readonly PosixRelativePath[],
+		pendingContext?: PendingCommitVerificationContext,
+	): Promise<BatchCommitVerificationResult>;
 }
 
 export interface ReleaseBeaconTransportPort {

@@ -1,9 +1,11 @@
 import {
 	asPosixRelativePath,
+	isContentSha256,
 	isPosixRelativePath,
 	type ContentSha256,
 	type PosixRelativePath,
 } from './v422-types';
+import { isValidGitBranchName } from '../contracts/v422-security';
 import type { AstroSiteProfileV1 } from '../contracts/site-profile';
 import type { PublicationIndexRecordV1 } from '../contracts/publication-index';
 
@@ -283,4 +285,21 @@ export function deriveBranchSlug(remotePath: PosixRelativePath): string {
 
 export function deriveDefaultPrBranch(remotePath: PosixRelativePath): string {
 	return `baukasten/${deriveBranchSlug(remotePath)}`;
+}
+
+export const BATCH_PR_BRANCH_PATTERN = /^baukasten\/batch-[a-f0-9]{12}(?:-[A-Za-z0-9_-]{1,8})?$/;
+
+export function deriveDefaultBatchPrBranch(batchSnapshotHash: ContentSha256): string {
+	if (!isContentSha256(batchSnapshotHash)) {
+		throw new TypeError('deriveDefaultBatchPrBranch requires a valid ContentSha256 digest.');
+	}
+	return `baukasten/batch-${batchSnapshotHash.slice(0, 12)}`;
+}
+
+export function isValidBatchPrBranch(value: unknown): value is string {
+	return (
+		typeof value === 'string'
+		&& BATCH_PR_BRANCH_PATTERN.test(value)
+		&& isValidGitBranchName(value)
+	);
 }

@@ -1,4 +1,9 @@
-import { deriveBranchSlug } from '../../domain/astro-paths';
+import {
+	deriveBranchSlug,
+	deriveDefaultBatchPrBranch,
+	isValidBatchPrBranch,
+	posixExtname,
+} from '../../domain/astro-paths';
 import {
 	GIT_SHA1_PATTERN,
 	asGitBlobSha1,
@@ -7,11 +12,14 @@ import {
 	base64ToBytes,
 	bytesToBase64,
 	gitBlobSha1Bytes,
+	gitBlobSha1Text,
 	isContentSha256,
 	isGitBlobSha1,
 	isGitCommitSha1,
+	isPosixRelativePath,
 	normalizeLfText,
 	sha256Bytes,
+	sha256Text,
 	type GitBlobSha1,
 	type GitCommitSha1,
 	type IsoUtcTimestamp,
@@ -19,21 +27,39 @@ import {
 } from '../../domain/v422-types';
 import {
 	ConfirmationSessionRegistry,
+	MAX_BATCH_NOTES,
+	MAX_BATCH_NOTE_BYTES,
+	MAX_BATCH_TOTAL_FILES,
+	MAX_BATCH_TOTAL_MARKDOWN_BYTES,
+	MAX_BATCH_TOTAL_MEDIA_BYTES,
+	MAX_BATCH_TOTAL_UPLOAD_BYTES,
 	hasControlCharacter,
 	hasForbiddenOAuthScopes,
 	hasUnsafeKeysDeep,
 	isPlainRecord,
+	isSafeBatchRepoTargetPath,
 	isSafeHttpsUrl,
 	isValidGitBranchName,
 	isValidGitHubRepoSlug,
 	safeRepoTargetPath,
 	sanitizeErrorSummary,
+	validateBatchCommitText,
 	validateGitHubPatInput,
 	type PublishConfirmationArtifactPin,
 } from '../../contracts/v422-security';
 import {
 	evaluateRemoteTreeMatch,
+	type BatchAssetTransferSummary,
+	type BatchCommitVerificationResult,
+	type BatchNotePublishEntry,
+	type BatchNoteSyncInput,
+	type BatchPublishExecutionResult,
+	type BatchPublishProgressEvent,
+	type BatchReconcileResult,
+	type BatchRemoteSyncNoteResult,
+	type BatchRemoteSyncResult,
 	type CommitVerificationResult,
+	type GitHubBatchPublishPayload,
 	type GitHubPublishPayload,
 	type GitProviderErrorCode,
 	type ManualReconcileOutcome,
@@ -104,6 +130,8 @@ const FAILED_DEPLOYMENT_STATES: ReadonlySet<string> = new Set([
 	'error',
 ]);
 const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
+const SUPPORTED_BATCH_ASSET_EXTENSIONS: ReadonlySet<string> = new Set(['.jpg', '.jpeg', '.png']);
 
 export const DEFAULT_GITHUB_USER_AGENT = 'Baukasten-Press/unknown';
 
@@ -463,6 +491,85 @@ function buildConfirmationPins(payload: GitHubPublishPayload): PublishConfirmati
 		});
 	}
 	return pins;
+}
+
+function buildBatchConfirmationPins(payload: GitHubBatchPublishPayload): PublishConfirmationArtifactPin[] {
+	const pins: PublishConfirmationArtifactPin[] = [];
+	for (const note of payload.notes) {
+		pins.push({
+			repoPath: note.remotePath,
+			contentSha256: note.markdownSha256,
+			gitBlobSha1: note.markdownBlobSha1,
+		});
+	}
+	for (const asset of payload.assets) {
+		pins.push({
+			repoPath: asset.targetRepoPath,
+			contentSha256: asset.outputSha256,
+			gitBlobSha1: asset.gitBlobSha1,
+		});
+	}
+	return pins;
+}
+
+function detectBatchPathCollisions(paths: readonly PosixRelativePath[]): string | null {
+	const exactSeen = new Set<string>();
+	const lowerSeen = new Map<string, string>();
+	const fileLowerSet = new Set<string>();
+	const dirPrefixLowerSet = new Set<string>();
+
+	for (const p of paths) {
+		if (exactSeen.has(p)) {
+			return `Duplicate target path "${p}" in batch payload.`;
+		}
+		exactSeen.add(p);
+		const lower = p.normalize('NFC').toLowerCase();
+		const existingCanonical = lowerSeen.get(lower);
+		if (existingCanonical !== undefined) {
+			return `Case-insensitive target path collision between "${existingCanonical}" and "${p}".`;
+		}
+		lowerSeen.set(lower, p);
+		fileLowerSet.add(lower);
+
+		const segments = lower.split('/');
+		for (let index = 1; index < segments.length; index += 1) {
+			dirPrefixLowerSet.add(segments.slice(0, index).join('/'));
+		}
+	}
+
+	for (const fileLower of fileLowerSet) {
+		if (dirPrefixLowerSet.has(fileLower)) {
+			const canonical = lowerSeen.get(fileLower) ?? fileLower;
+			return `Target path "${canonical}" collides with a directory prefix of another file in the batch.`;
+		}
+	}
+
+	return null;
+}
+
+function buildSafeBatchPrBody(
+	notes: readonly BatchNotePublishEntry[],
+	assetTransfer: BatchAssetTransferSummary,
+	intentId: string,
+): string {
+	const sortedRemotePaths = [...notes]
+		.map((note) => note.remotePath)
+		.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+	const lines: string[] = [
+		`Batch publish of ${sortedRemotePaths.length} Markdown note(s) via Baukasten Press.`,
+		'',
+		'Published repository files:',
+		...sortedRemotePaths.map((remotePath) => `- \`${remotePath}\``),
+		'',
+		`Assets: ${assetTransfer.totalAssetPaths} path(s) (${assetTransfer.uploadedBlobs} uploaded, ${assetTransfer.reusedRemoteBlobs} reused remotely, ${assetTransfer.deduplicatedWithinBatch} deduplicated within batch).`,
+		`Intent: ${intentId}`,
+	];
+	return lines.join('\n');
+}
+
+function buildBatchHistoryUrl(slug: ParsedRepoSlug, branch: string): string {
+	const candidate = `https://github.com/${slug.encodedOwner}/${slug.encodedRepo}/commits/${encodePathSegments(branch)}`;
+	return isSafeHttpsUrl(candidate, 'github.com') ? candidate : 'https://github.com';
 }
 
 function toProviderError(error: unknown): GitHubProviderError {
@@ -3146,6 +3253,1277 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		};
 	}
 
+	public async checkRemoteSyncStatusBatch(
+		profile: AstroSiteProfileV1,
+		token: string,
+		items: readonly BatchNoteSyncInput[],
+		candidateAssetPaths?: readonly PosixRelativePath[],
+	): Promise<BatchRemoteSyncResult> {
+		const validatedToken = this.requireValidToken(token);
+		const validProfile = this.requireValidProfile(profile);
+		const rawItems: unknown = items;
+		if (!Array.isArray(rawItems) || items.length === 0 || items.length > MAX_BATCH_NOTES) {
+			throw new GitHubProviderError('validation-error', `Batch sync requires between 1 and ${MAX_BATCH_NOTES} notes.`);
+		}
+
+		const seenLocal = new Set<string>();
+		const seenRemoteLower = new Set<string>();
+		const allCandidatePaths: PosixRelativePath[] = [];
+
+		for (const item of items) {
+			if (!isSafeBatchRepoTargetPath(item.targetNotePath)) {
+				throw new GitHubProviderError('validation-error', 'Batch target note path is invalid or targets a hidden/protected directory.');
+			}
+			if (!isGitBlobSha1(item.expectedNoteBlobSha)) {
+				throw new GitHubProviderError('validation-error', 'Batch expectedNoteBlobSha must be a valid SHA-1.');
+			}
+			if (seenLocal.has(item.localPath)) {
+				throw new GitHubProviderError('validation-error', `Duplicate localPath "${item.localPath}" in batch sync.`);
+			}
+			seenLocal.add(item.localPath);
+			const lowerRemote = item.targetNotePath.normalize('NFC').toLowerCase();
+			if (seenRemoteLower.has(lowerRemote)) {
+				throw new GitHubProviderError('validation-error', `Colliding target note path "${item.targetNotePath}" in batch sync.`);
+			}
+			seenRemoteLower.add(lowerRemote);
+			allCandidatePaths.push(item.targetNotePath);
+		}
+
+		if (candidateAssetPaths !== undefined) {
+			for (const assetPath of candidateAssetPaths) {
+				if (!isSafeBatchRepoTargetPath(assetPath)) {
+					throw new GitHubProviderError('validation-error', 'Batch candidate asset path is invalid or targets a hidden/protected directory.');
+				}
+				allCandidatePaths.push(assetPath);
+			}
+		}
+
+		try {
+			const slug = parseRepoSlug(validProfile.targetRepo);
+			const targetLookup = await this.getBranchHeadLookup(slug, validProfile.targetBranch, validatedToken);
+			if (targetLookup.kind === 'empty-repo-409') {
+				return {
+					baseCommitSha: null,
+					baseTreeSha: null,
+					isEmptyRepository: true,
+					remoteTreeTruncated: false,
+					remoteTreeBlobs: new Map(),
+					notes: items.map((item) => {
+						const remoteSync: RemoteSyncStatus = item.existingRecord?.pendingPublish !== undefined
+							? {
+								kind: 'reconciliation-required',
+								pendingIntent: item.existingRecord.pendingPublish,
+								reason: 'A previous publish attempt is pending reconciliation; reconcile before publishing again.',
+								remoteHeadCommitSha: item.existingRecord.prHeadSha ?? item.existingRecord.lastCommitSha,
+								remoteBlobSha: item.existingRecord.lastSubmittedBlobSha ?? item.existingRecord.lastMergedBlobSha,
+								openPrNumber: item.existingRecord.lastPrNumber,
+							}
+							: {
+								kind: 'empty-repository',
+								targetBranch: validProfile.targetBranch,
+							};
+						return {
+							localPath: item.localPath,
+							remoteSync,
+							treeMatch: evaluateRemoteTreeMatch(remoteSync, item.expectedNoteBlobSha, []),
+							openPrAdvisory: false,
+							blockedByOpenPr: false,
+						};
+					}),
+				};
+			}
+			if (targetLookup.kind === 'missing-branch-404') {
+				await this.assertRepositoryReadable(slug, validatedToken);
+				return {
+					baseCommitSha: null,
+					baseTreeSha: null,
+					isEmptyRepository: true,
+					remoteTreeTruncated: false,
+					remoteTreeBlobs: new Map(),
+					notes: items.map((item) => {
+						const remoteSync: RemoteSyncStatus = item.existingRecord?.pendingPublish !== undefined
+							? {
+								kind: 'reconciliation-required',
+								pendingIntent: item.existingRecord.pendingPublish,
+								reason: 'A previous publish attempt is pending reconciliation; reconcile before publishing again.',
+								remoteHeadCommitSha: item.existingRecord.prHeadSha ?? item.existingRecord.lastCommitSha,
+								remoteBlobSha: item.existingRecord.lastSubmittedBlobSha ?? item.existingRecord.lastMergedBlobSha,
+								openPrNumber: item.existingRecord.lastPrNumber,
+							}
+							: {
+								kind: 'empty-repository',
+								targetBranch: validProfile.targetBranch,
+							};
+						return {
+							localPath: item.localPath,
+							remoteSync,
+							treeMatch: evaluateRemoteTreeMatch(remoteSync, item.expectedNoteBlobSha, []),
+							openPrAdvisory: false,
+							blockedByOpenPr: false,
+						};
+					}),
+				};
+			}
+
+			const targetRef = targetLookup.sha;
+			const targetTreeShaRaw = await this.fetchCommitTreeSha(slug, targetRef, validatedToken);
+			if (!isGitCommitSha1(targetTreeShaRaw)) {
+				throw new GitHubProviderError('api-error', 'GitHub commit response did not contain a valid SHA-1 tree digest.');
+			}
+			const baseTreeSha = asGitCommitSha1(targetTreeShaRaw);
+
+			const treeResult = await this.getTreeBlobsWithMeta(
+				slug,
+				baseTreeSha,
+				targetRef,
+				validatedToken,
+				allCandidatePaths,
+			);
+			const remoteTreeBlobsRecord = treeResult.blobs;
+			const remoteTreeBlobsMap = new Map<PosixRelativePath, GitBlobSha1>();
+			const remoteLowerToCanonical = new Map<string, string>();
+			for (const [repoPath, blobSha] of Object.entries(remoteTreeBlobsRecord)) {
+				if (isPosixRelativePath(repoPath)) {
+					remoteTreeBlobsMap.set(repoPath, blobSha);
+				}
+				const lower = repoPath.normalize('NFC').toLowerCase();
+				if (!remoteLowerToCanonical.has(lower)) {
+					remoteLowerToCanonical.set(lower, repoPath);
+				}
+			}
+
+			const noteResults: BatchRemoteSyncNoteResult[] = [];
+			for (const item of items) {
+				const existingRecord = item.existingRecord;
+				if (existingRecord?.pendingPublish !== undefined) {
+					const pendingSync: RemoteSyncStatus = {
+						kind: 'reconciliation-required',
+						pendingIntent: existingRecord.pendingPublish,
+						reason: 'A previous publish attempt is pending reconciliation; reconcile before publishing again.',
+						remoteHeadCommitSha: existingRecord.prHeadSha ?? existingRecord.lastCommitSha,
+						remoteBlobSha: existingRecord.lastSubmittedBlobSha ?? existingRecord.lastMergedBlobSha,
+						openPrNumber: existingRecord.lastPrNumber,
+					};
+					noteResults.push({
+						localPath: item.localPath,
+						remoteSync: pendingSync,
+						treeMatch: evaluateRemoteTreeMatch(pendingSync, item.expectedNoteBlobSha, []),
+						openPrAdvisory: false,
+						blockedByOpenPr: false,
+					});
+					continue;
+				}
+
+				const lowerNotePath = item.targetNotePath.normalize('NFC').toLowerCase();
+				const canonicalRemoteMatch = remoteLowerToCanonical.get(lowerNotePath);
+				if (canonicalRemoteMatch !== undefined && canonicalRemoteMatch !== item.targetNotePath) {
+					const caseConflictSync: RemoteSyncStatus = {
+						kind: 'conflict',
+						baseCommitSha: targetRef,
+						remoteBlobSha: null,
+						remoteContent: null,
+						expectedBaselineBlobSha: existingRecord?.lastMergedBlobSha ?? null,
+						conflictReason: 'REMOTE_CASE_VARIANT_PATH_COLLISION',
+					};
+					noteResults.push({
+						localPath: item.localPath,
+						remoteSync: caseConflictSync,
+						treeMatch: evaluateRemoteTreeMatch(caseConflictSync, item.expectedNoteBlobSha, []),
+						openPrAdvisory: false,
+						blockedByOpenPr: false,
+					});
+					continue;
+				}
+
+				let treeBlobSha: GitBlobSha1 | null = Object.prototype.hasOwnProperty.call(remoteTreeBlobsRecord, item.targetNotePath)
+					? (remoteTreeBlobsRecord[item.targetNotePath] ?? null)
+					: null;
+				let loadedRemoteFile: RemoteFileSnapshot | null | undefined;
+				const loadRemoteFile = async (): Promise<RemoteFileSnapshot | null> => {
+					if (loadedRemoteFile === undefined) {
+						loadedRemoteFile = await this.getRemoteFileAtRef(slug, item.targetNotePath, targetRef, validatedToken);
+						if (loadedRemoteFile !== null) {
+							treeBlobSha = loadedRemoteFile.blobSha;
+						}
+					}
+					return loadedRemoteFile;
+				};
+
+				if (treeResult.truncated && treeBlobSha === null) {
+					await loadRemoteFile();
+				}
+
+				let recoveredBaseline: RecoveredBaselineCleanup | undefined;
+				let openPrAdvisoryText: string | undefined;
+				let openPrAdvisory = false;
+				let blockedByOpenPr = false;
+				let existingOpenPrRef: { readonly prNumber: number; readonly prBranch: string; readonly prHeadSha: GitCommitSha1 } | null = null;
+				let effectiveLastMergedBlobSha: GitBlobSha1 | null = existingRecord?.lastMergedBlobSha ?? null;
+				let earlyConflict: RemoteSyncStatus | null = null;
+
+				if (existingRecord !== null && existingRecord.lastPrNumber !== null) {
+					const prState = await this.getPullRequest(slug, existingRecord.lastPrNumber, validatedToken);
+					const v2Fields = ensureRecordV2Fields(existingRecord);
+
+					if (prState.merged) {
+						const mergeCommitSha = prState.mergeCommitSha;
+						if (mergeCommitSha === null) {
+							const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
+							earlyConflict = {
+								kind: 'conflict',
+								baseCommitSha: targetRef,
+								remoteBlobSha: remoteSnap?.blobSha ?? treeBlobSha,
+								remoteContent: remoteSnap?.content ?? null,
+								expectedBaselineBlobSha: existingRecord.lastMergedBlobSha,
+								conflictReason: 'MERGE_COMMIT_UNREACHABLE',
+							};
+						} else {
+							const mergeFile = await this.tryGetRemoteFileAtRefStrict(slug, item.targetNotePath, mergeCommitSha, validatedToken);
+							if (mergeFile === null) {
+								const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
+								earlyConflict = {
+									kind: 'conflict',
+									baseCommitSha: targetRef,
+									remoteBlobSha: remoteSnap?.blobSha ?? treeBlobSha,
+									remoteContent: remoteSnap?.content ?? null,
+									expectedBaselineBlobSha: existingRecord.lastMergedBlobSha,
+									conflictReason: 'MERGE_COMMIT_UNREACHABLE',
+								};
+							} else {
+								const submittedMismatch = existingRecord.lastSubmittedBlobSha !== null
+									&& mergeFile.blobSha !== existingRecord.lastSubmittedBlobSha;
+								const postMergeDrift = treeBlobSha !== mergeFile.blobSha;
+								const advisoryMessage = postMergeDrift && submittedMismatch
+									? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}); the merged content differed from your last submitted draft and the target branch changed afterward.`
+									: postMergeDrift
+										? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}), and the target branch was modified afterward. Review remote drift before republishing.`
+										: submittedMismatch
+											? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}); the merged file differed from your last submitted draft. Local baseline updated to the merged commit.`
+											: `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}). Local baseline updated to match the merged commit.`;
+								const updatedRecord: PublicationIndexRecordV2 = {
+									...existingRecord,
+									...v2Fields,
+									lastMergedBlobSha: mergeFile.blobSha,
+									lastSubmittedBlobSha: mergeFile.blobSha,
+									lastCommitSha: mergeCommitSha,
+									lastPrNumber: null,
+									prBranch: null,
+									prHeadSha: null,
+									updatedAt: normalizeGitHubTimestampOrFallback(prState.mergedAt, this.clock.nowIso()),
+								};
+								recoveredBaseline = {
+									kind: 'pr-merged',
+									prNumber: existingRecord.lastPrNumber,
+									prBranch: existingRecord.prBranch ?? prState.headRef,
+									prHeadSha: existingRecord.prHeadSha ?? prState.headSha,
+									mergedCommitSha: mergeCommitSha,
+									promotedMergedBlobSha: mergeFile.blobSha,
+									submittedMismatch,
+									postMergeDrift,
+									advisoryMessage,
+									updatedRecord,
+								};
+								effectiveLastMergedBlobSha = mergeFile.blobSha;
+								if (postMergeDrift) {
+									const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
+									earlyConflict = {
+										kind: 'conflict',
+										baseCommitSha: targetRef,
+										remoteBlobSha: remoteSnap?.blobSha ?? treeBlobSha,
+										remoteContent: remoteSnap?.content ?? null,
+										expectedBaselineBlobSha: mergeFile.blobSha,
+										conflictReason: 'POST_MERGE_EXTERNAL_MODIFICATION_DETECTED',
+										recoveredBaseline,
+									};
+								}
+							}
+						}
+					} else if (prState.state === 'closed') {
+						const shouldClearLastCommitSha = existingRecord.lastMergedBlobSha === null
+							|| existingRecord.lastCommitSha === existingRecord.prHeadSha
+							|| existingRecord.prHeadSha === null;
+						const advisoryMessage = `Pull request #${existingRecord.lastPrNumber} was closed without merging. Stale pull request tracking was cleared; nothing was merged or republished automatically.`;
+						const updatedRecord: PublicationIndexRecordV2 = {
+							...existingRecord,
+							...v2Fields,
+							lastSubmittedBlobSha: existingRecord.lastMergedBlobSha,
+							lastCommitSha: shouldClearLastCommitSha ? null : existingRecord.lastCommitSha,
+							lastPrNumber: null,
+							prBranch: null,
+							prHeadSha: null,
+							updatedAt: this.clock.nowIso(),
+						};
+						recoveredBaseline = {
+							kind: 'pr-closed',
+							prNumber: existingRecord.lastPrNumber,
+							prBranch: existingRecord.prBranch ?? prState.headRef,
+							prHeadSha: existingRecord.prHeadSha ?? prState.headSha,
+							advisoryMessage,
+							updatedRecord,
+						};
+						effectiveLastMergedBlobSha = existingRecord.lastMergedBlobSha;
+					} else if (prState.state === 'open') {
+						const prBranch = existingRecord.prBranch ?? prState.headRef;
+						if (!prBranch || !isValidGitBranchName(prBranch)) {
+							const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
+							earlyConflict = {
+								kind: 'conflict',
+								baseCommitSha: targetRef,
+								remoteBlobSha: remoteSnap?.blobSha ?? treeBlobSha,
+								remoteContent: remoteSnap?.content ?? null,
+								expectedBaselineBlobSha: existingRecord.lastSubmittedBlobSha,
+								conflictReason: 'PR_BRANCH_DELETED',
+							};
+						} else {
+							const actualPrHeadSha = await this.getBranchHeadSha(slug, prBranch, validatedToken);
+							if (actualPrHeadSha === null) {
+								const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
+								earlyConflict = {
+									kind: 'conflict',
+									baseCommitSha: targetRef,
+									remoteBlobSha: remoteSnap?.blobSha ?? treeBlobSha,
+									remoteContent: remoteSnap?.content ?? null,
+									expectedBaselineBlobSha: existingRecord.lastSubmittedBlobSha,
+									conflictReason: 'PR_BRANCH_DELETED',
+								};
+							} else {
+								const prFile = await this.getRemoteFileAtRef(slug, item.targetNotePath, actualPrHeadSha, validatedToken);
+								const prBlobDrifted = existingRecord.lastSubmittedBlobSha !== null
+									&& (prFile?.blobSha ?? null) !== existingRecord.lastSubmittedBlobSha;
+								const prHeadDrifted = existingRecord.prHeadSha !== null && actualPrHeadSha !== existingRecord.prHeadSha;
+								if (prBlobDrifted || prHeadDrifted) {
+									earlyConflict = {
+										kind: 'conflict',
+										baseCommitSha: actualPrHeadSha,
+										remoteBlobSha: prFile?.blobSha ?? null,
+										remoteContent: prFile?.content ?? null,
+										expectedBaselineBlobSha: existingRecord.lastSubmittedBlobSha,
+										conflictReason: 'PR_BRANCH_EXTERNAL_MODIFICATION',
+									};
+								} else if (validProfile.publishMode === 'pr') {
+									blockedByOpenPr = true;
+									existingOpenPrRef = {
+										prNumber: existingRecord.lastPrNumber,
+										prBranch,
+										prHeadSha: actualPrHeadSha,
+									};
+								} else {
+									openPrAdvisory = true;
+									openPrAdvisoryText = `Open pull request #${existingRecord.lastPrNumber} on "${prBranch}" is still open on GitHub. Publishing in direct mode will not close or update that pull request.`;
+								}
+							}
+						}
+					}
+				}
+
+				if (earlyConflict !== null) {
+					noteResults.push({
+						localPath: item.localPath,
+						remoteSync: earlyConflict,
+						treeMatch: evaluateRemoteTreeMatch(earlyConflict, item.expectedNoteBlobSha, []),
+						openPrAdvisory: false,
+						blockedByOpenPr: false,
+					});
+					continue;
+				}
+
+				if (blockedByOpenPr && existingOpenPrRef !== null) {
+					const blockedPrSync: RemoteSyncStatus = {
+						kind: 'ready-pr',
+						baseCommitSha: targetRef,
+						baseTreeSha,
+						remoteBlobSha: treeBlobSha,
+						remoteContent: null,
+						remoteTreeBlobs: remoteTreeBlobsRecord,
+						existingOpenPr: existingOpenPrRef,
+					};
+					noteResults.push({
+						localPath: item.localPath,
+						remoteSync: blockedPrSync,
+						treeMatch: evaluateRemoteTreeMatch(blockedPrSync, item.expectedNoteBlobSha, []),
+						openPrAdvisory: false,
+						blockedByOpenPr: true,
+					});
+					continue;
+				}
+
+				if (effectiveLastMergedBlobSha === null && treeBlobSha !== null) {
+					const remoteSnap = await loadRemoteFile();
+					const conflictSync: RemoteSyncStatus = {
+						kind: 'conflict',
+						baseCommitSha: targetRef,
+						remoteBlobSha: remoteSnap?.blobSha ?? treeBlobSha,
+						remoteContent: remoteSnap?.content ?? null,
+						expectedBaselineBlobSha: null,
+						conflictReason: 'REMOTE_FILE_ALREADY_EXISTS',
+						...(recoveredBaseline ? { recoveredBaseline } : {}),
+					};
+					noteResults.push({
+						localPath: item.localPath,
+						remoteSync: conflictSync,
+						treeMatch: evaluateRemoteTreeMatch(conflictSync, item.expectedNoteBlobSha, []),
+						openPrAdvisory,
+						blockedByOpenPr: false,
+					});
+					continue;
+				}
+
+				if (effectiveLastMergedBlobSha !== null && treeBlobSha !== effectiveLastMergedBlobSha) {
+					const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
+					const conflictSync: RemoteSyncStatus = {
+						kind: 'conflict',
+						baseCommitSha: targetRef,
+						remoteBlobSha: remoteSnap?.blobSha ?? treeBlobSha,
+						remoteContent: remoteSnap?.content ?? null,
+						expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+						conflictReason: 'REMOTE_BASELINE_DRIFT',
+						...(recoveredBaseline ? { recoveredBaseline } : {}),
+					};
+					noteResults.push({
+						localPath: item.localPath,
+						remoteSync: conflictSync,
+						treeMatch: evaluateRemoteTreeMatch(conflictSync, item.expectedNoteBlobSha, []),
+						openPrAdvisory,
+						blockedByOpenPr: false,
+					});
+					continue;
+				}
+
+				const noteDiffers = treeBlobSha !== null && treeBlobSha !== item.expectedNoteBlobSha;
+				const remoteSnap = noteDiffers ? await loadRemoteFile() : null;
+				const readySync: RemoteSyncStatus = validProfile.publishMode === 'pr'
+					? {
+						kind: 'ready-pr',
+						baseCommitSha: targetRef,
+						baseTreeSha,
+						remoteBlobSha: treeBlobSha,
+						remoteContent: remoteSnap?.content ?? null,
+						remoteTreeBlobs: remoteTreeBlobsRecord,
+						existingOpenPr: null,
+						...(recoveredBaseline ? { recoveredBaseline } : {}),
+					}
+					: {
+						kind: 'ready-direct',
+						baseCommitSha: targetRef,
+						baseTreeSha,
+						remoteBlobSha: treeBlobSha,
+						remoteContent: remoteSnap?.content ?? null,
+						remoteTreeBlobs: remoteTreeBlobsRecord,
+						...(openPrAdvisoryText !== undefined ? { openPrAdvisory: openPrAdvisoryText } : {}),
+						...(recoveredBaseline ? { recoveredBaseline } : {}),
+					};
+				noteResults.push({
+					localPath: item.localPath,
+					remoteSync: readySync,
+					treeMatch: evaluateRemoteTreeMatch(readySync, item.expectedNoteBlobSha, []),
+					openPrAdvisory,
+					blockedByOpenPr: false,
+				});
+			}
+
+			return {
+				baseCommitSha: targetRef,
+				baseTreeSha,
+				isEmptyRepository: false,
+				remoteTreeTruncated: treeResult.truncated,
+				remoteTreeBlobs: remoteTreeBlobsMap,
+				notes: noteResults,
+			};
+		} catch (error: unknown) {
+			throw toProviderError(error);
+		}
+	}
+
+	public async publishBatch(
+		payload: GitHubBatchPublishPayload,
+		token: string,
+		options?: {
+			readonly onProgress?: (event: BatchPublishProgressEvent) => void;
+			readonly shouldAbortBeforeTree?: () => boolean;
+		},
+	): Promise<BatchPublishExecutionResult> {
+		const fail = (category: GitProviderErrorCode, reason: string): BatchPublishExecutionResult => ({
+			kind: 'failed',
+			category,
+			reason: sanitizeErrorSummary(reason),
+		});
+
+		const validatedToken = validateGitHubPatInput(token);
+		if (!validatedToken.ok) {
+			return fail('invalid-token', validatedToken.error);
+		}
+
+		const parsedProfile = parseAstroSiteProfileV1(payload.profile);
+		if (!parsedProfile.ok) {
+			return fail('validation-error', parsedProfile.error);
+		}
+		const profile = parsedProfile.value;
+
+		const commitTextCheck = validateBatchCommitText({
+			commitMessage: payload.commitMessage,
+			...(payload.prTitle !== undefined ? { prTitle: payload.prTitle } : {}),
+			...(payload.prBody !== undefined ? { prBody: payload.prBody } : {}),
+		});
+		if (!commitTextCheck.ok) {
+			return fail('validation-error', commitTextCheck.error);
+		}
+
+		if (
+			typeof payload.intentId !== 'string'
+			|| payload.intentId.trim().length === 0
+			|| hasControlCharacter(payload.intentId)
+		) {
+			return fail('validation-error', 'Batch publish intentId is invalid.');
+		}
+		if (!isContentSha256(payload.batchSnapshotHash)) {
+			return fail('validation-error', 'Batch publish batchSnapshotHash is invalid.');
+		}
+		const rawNotes: unknown = payload.notes;
+		if (!Array.isArray(rawNotes) || payload.notes.length === 0 || payload.notes.length > MAX_BATCH_NOTES) {
+			return fail('validation-error', `Batch publish requires between 1 and ${MAX_BATCH_NOTES} notes.`);
+		}
+		const rawAssets: unknown = payload.assets;
+		if (!Array.isArray(rawAssets)) {
+			return fail('validation-error', 'Batch publish assets must be an array.');
+		}
+		if (payload.notes.length + payload.assets.length > MAX_BATCH_TOTAL_FILES) {
+			return fail('validation-error', `Batch publish exceeds ${MAX_BATCH_TOTAL_FILES} total files.`);
+		}
+		if (payload.baseCommitSha !== null && !isGitCommitSha1(payload.baseCommitSha)) {
+			return fail('validation-error', 'Batch publish baseCommitSha is invalid.');
+		}
+		if (
+			payload.baseTreeSha !== undefined
+			&& payload.baseTreeSha !== null
+			&& !isGitCommitSha1(payload.baseTreeSha)
+		) {
+			return fail('validation-error', 'Batch publish baseTreeSha is invalid.');
+		}
+		if (profile.publishMode === 'pr' && payload.baseCommitSha === null) {
+			return fail('validation-error', 'Cannot open a batch pull request on an empty repository before the target branch exists.');
+		}
+
+		const contentPrefix = `${profile.contentDir}/`;
+		const assetsPrefix = `${profile.assetsDir}/`;
+		const allRepoPaths: PosixRelativePath[] = [];
+		const notePathsLower = new Set<string>();
+		let totalMarkdownBytes = 0;
+		let anyForceOverwrite = false;
+
+		for (const note of payload.notes) {
+			const rawNotePath: string = note.remotePath;
+			if (!isSafeBatchRepoTargetPath(rawNotePath)) {
+				return fail('validation-error', `Note target path "${rawNotePath}" is invalid or targets a hidden/protected path.`);
+			}
+			if (!note.remotePath.startsWith(contentPrefix) || !note.remotePath.toLowerCase().endsWith('.md')) {
+				return fail('validation-error', `Note target path "${note.remotePath}" must be a Markdown file inside "${profile.contentDir}/".`);
+			}
+			if (
+				!isContentSha256(note.markdownSha256)
+				|| !isGitBlobSha1(note.markdownBlobSha1)
+				|| !isContentSha256(note.snapshotHash)
+			) {
+				return fail('validation-error', `Note "${note.remotePath}" has invalid digest metadata.`);
+			}
+			const noteBytes = textEncoder.encode(note.markdownContent).byteLength;
+			if (noteBytes > MAX_BATCH_NOTE_BYTES) {
+				return fail('validation-error', `Note "${note.remotePath}" exceeds the 1 MiB batch note size limit.`);
+			}
+			totalMarkdownBytes += noteBytes;
+			if (totalMarkdownBytes > MAX_BATCH_TOTAL_MARKDOWN_BYTES) {
+				return fail('validation-error', `Batch Markdown exceeds the ${MAX_BATCH_TOTAL_MARKDOWN_BYTES} byte limit.`);
+			}
+			if (note.forceOverwriteConflict) {
+				anyForceOverwrite = true;
+			}
+			allRepoPaths.push(note.remotePath);
+			notePathsLower.add(note.remotePath.normalize('NFC').toLowerCase());
+		}
+
+		const assetByRepoPath = new Map<string, GitHubBatchPublishPayload['assets'][number]>();
+		let totalMediaBytes = 0;
+		for (const asset of payload.assets) {
+			const rawAssetPath: string = asset.targetRepoPath;
+			if (!isSafeBatchRepoTargetPath(rawAssetPath)) {
+				return fail('validation-error', `Asset target path "${rawAssetPath}" is invalid or targets a hidden/protected path.`);
+			}
+			if (!asset.targetRepoPath.startsWith(assetsPrefix)) {
+				return fail('validation-error', `Asset target path "${asset.targetRepoPath}" must be inside "${profile.assetsDir}/".`);
+			}
+			if (!SUPPORTED_BATCH_ASSET_EXTENSIONS.has(posixExtname(asset.targetRepoPath))) {
+				return fail('validation-error', `Asset target path "${asset.targetRepoPath}" must be a JPEG or PNG image.`);
+			}
+			if (!isContentSha256(asset.outputSha256) || !isGitBlobSha1(asset.gitBlobSha1)) {
+				return fail('validation-error', `Asset "${asset.targetRepoPath}" has invalid digest metadata.`);
+			}
+			if (!(asset.outputBytes instanceof Uint8Array)) {
+				return fail('validation-error', `Asset "${asset.targetRepoPath}" is missing binary output bytes.`);
+			}
+			totalMediaBytes += asset.outputBytes.byteLength;
+			if (totalMediaBytes > MAX_BATCH_TOTAL_MEDIA_BYTES) {
+				return fail('validation-error', `Batch media exceeds the ${MAX_BATCH_TOTAL_MEDIA_BYTES} byte limit.`);
+			}
+			assetByRepoPath.set(asset.targetRepoPath, asset);
+			allRepoPaths.push(asset.targetRepoPath);
+		}
+
+		const collisionError = detectBatchPathCollisions(allRepoPaths);
+		if (collisionError !== null) {
+			return fail('validation-error', collisionError);
+		}
+
+		const candidateReusablePaths: PosixRelativePath[] = [];
+		const candidateReusableShas = new Map<PosixRelativePath, GitBlobSha1>();
+		if (payload.reusableRemoteAssetBlobs !== undefined) {
+			const rawMap: unknown = payload.reusableRemoteAssetBlobs;
+			if (!isPlainRecord(rawMap) || hasUnsafeKeysDeep(rawMap)) {
+				return fail('validation-error', 'Batch reusableRemoteAssetBlobs must be a plain safe object.');
+			}
+			const reusableEntries = Object.entries(rawMap);
+			if (reusableEntries.length > 0) {
+				if (anyForceOverwrite) {
+					return fail('validation-error', 'Cannot reuse remote asset blobs when any note in the batch overwrites a remote conflict.');
+				}
+				if (payload.baseCommitSha === null) {
+					return fail('validation-error', 'Cannot reuse remote asset blobs without a pinned baseCommitSha.');
+				}
+				for (const [repoPath, sha] of reusableEntries) {
+					if (!isSafeBatchRepoTargetPath(repoPath)) {
+						return fail('validation-error', 'Reusable remote asset path is invalid or targets a hidden/protected path.');
+					}
+					if (notePathsLower.has(repoPath.normalize('NFC').toLowerCase())) {
+						return fail('validation-error', 'Note Markdown path cannot be reused as a remote asset blob.');
+					}
+					const matchingAsset = assetByRepoPath.get(repoPath);
+					if (!matchingAsset) {
+						return fail('validation-error', `Reusable remote asset path "${repoPath}" is not present in batch assets.`);
+					}
+					if (!isGitBlobSha1(sha) || sha !== matchingAsset.gitBlobSha1) {
+						return fail('validation-error', `Reusable remote asset SHA for "${repoPath}" does not match batch asset digest.`);
+					}
+					candidateReusablePaths.push(repoPath);
+					candidateReusableShas.set(repoPath, asGitBlobSha1(sha));
+				}
+			}
+		}
+
+		const seenUploadDigests = new Set<string>();
+		let uploadBytes = totalMarkdownBytes;
+		for (const asset of payload.assets) {
+			if (candidateReusableShas.has(asset.targetRepoPath)) {
+				continue;
+			}
+			if (seenUploadDigests.has(asset.gitBlobSha1)) {
+				continue;
+			}
+			seenUploadDigests.add(asset.gitBlobSha1);
+			uploadBytes += asset.outputBytes.byteLength;
+			if (uploadBytes > MAX_BATCH_TOTAL_UPLOAD_BYTES) {
+				return fail('validation-error', `Batch upload payload exceeds the ${MAX_BATCH_TOTAL_UPLOAD_BYTES} byte limit.`);
+			}
+		}
+
+		const slug = parseRepoSlug(profile.targetRepo);
+		const consumed = this.confirmationRegistry.consume(payload.confirmationSessionId, {
+			now: this.clock.nowIso(),
+			profileId: profile.profileId,
+			destination: {
+				owner: slug.owner,
+				repo: slug.repo,
+				targetBranch: profile.targetBranch,
+				publishMode: profile.publishMode,
+				contentDir: profile.contentDir,
+				assetsDir: profile.assetsDir,
+			},
+			snapshotHash: payload.batchSnapshotHash,
+			artifactPins: buildBatchConfirmationPins(payload),
+		});
+		if (!consumed.ok) {
+			return fail('validation-error', consumed.reason);
+		}
+
+		const totalCount = payload.notes.length + payload.assets.length;
+		const emitProgress = (
+			phase: BatchPublishProgressEvent['phase'],
+			currentIndex: number,
+			label: string,
+		): void => {
+			const onProgress = options?.onProgress;
+			if (!onProgress) {
+				return;
+			}
+			try {
+				onProgress({ phase, currentIndex, totalCount, label });
+			} catch {
+				// Observer isolation: progress listener failures must never abort publishing.
+			}
+		};
+
+		try {
+			emitProgress('checking-base', 0, 'Verifying base commit tree...');
+			let baseTreeSha: string | null = payload.baseTreeSha ?? null;
+			const verifiedReusablePaths = new Set<PosixRelativePath>();
+
+			if (candidateReusablePaths.length > 0 && payload.baseCommitSha !== null) {
+				const verifiedBaseTreeSha = await this.fetchCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
+				if (!GIT_SHA1_PATTERN.test(verifiedBaseTreeSha)) {
+					return fail('validation-error', 'Verified base commit tree SHA is invalid.');
+				}
+				if (payload.baseTreeSha !== undefined && payload.baseTreeSha !== null && payload.baseTreeSha !== verifiedBaseTreeSha) {
+					return fail('validation-error', 'Supplied baseTreeSha does not match the pinned base commit tree on GitHub.');
+				}
+				baseTreeSha = verifiedBaseTreeSha;
+				const liveTreeBlobs = await this.getTreeBlobs(
+					slug,
+					verifiedBaseTreeSha,
+					payload.baseCommitSha,
+					validatedToken.token,
+					candidateReusablePaths,
+				);
+				for (const repoPath of candidateReusablePaths) {
+					const expectedSha = candidateReusableShas.get(repoPath);
+					const remoteSha = Object.prototype.hasOwnProperty.call(liveTreeBlobs, repoPath)
+						? liveTreeBlobs[repoPath]
+						: undefined;
+					if (expectedSha === undefined || remoteSha === undefined || remoteSha !== expectedSha) {
+						return fail('validation-error', `Reusable remote asset "${repoPath}" could not be re-verified in the base commit tree.`);
+					}
+					verifiedReusablePaths.add(repoPath);
+				}
+			} else if (baseTreeSha === null && payload.baseCommitSha !== null) {
+				baseTreeSha = await this.fetchCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
+			}
+
+			let prBranch: string | null = null;
+			if (profile.publishMode === 'pr') {
+				prBranch = await this.chooseNonCollidingBatchPrBranch(
+					slug,
+					payload.batchSnapshotHash,
+					payload.intentId,
+					validatedToken.token,
+				);
+			}
+
+			for (const asset of payload.assets) {
+				if (!verifiedReusablePaths.has(asset.targetRepoPath)) {
+					continue;
+				}
+				const [actualBlobSha, actualSha256] = await Promise.all([
+					gitBlobSha1Bytes(asset.outputBytes),
+					sha256Bytes(asset.outputBytes),
+				]);
+				if (actualBlobSha !== asset.gitBlobSha1 || actualSha256 !== asset.outputSha256) {
+					return fail('validation-error', `Local integrity check failed for reusable asset "${asset.targetRepoPath}".`);
+				}
+			}
+
+			const publishedNoteBlobShas = Object.create(null) as Record<string, GitBlobSha1>;
+			const treeEntries: Array<{
+				readonly path: string;
+				readonly mode: '100644';
+				readonly type: 'blob';
+				readonly sha: GitBlobSha1;
+			}> = [];
+
+			let progressIndex = 0;
+			for (const note of payload.notes) {
+				progressIndex += 1;
+				emitProgress('uploading-note', progressIndex, `Uploading ${note.remotePath}`);
+				const [actualNoteSha256, actualNoteBlobSha1] = await Promise.all([
+					sha256Text(note.markdownContent),
+					gitBlobSha1Text(note.markdownContent),
+				]);
+				if (actualNoteSha256 !== note.markdownSha256 || actualNoteBlobSha1 !== note.markdownBlobSha1) {
+					return fail('validation-error', `Local integrity check failed for note "${note.remotePath}".`);
+				}
+				let noteBase64 = bytesToBase64(textEncoder.encode(note.markdownContent));
+				const createdNoteBlobSha = await this.createGitBlob(
+					slug,
+					noteBase64,
+					note.markdownBlobSha1,
+					validatedToken.token,
+				);
+				noteBase64 = '';
+				publishedNoteBlobShas[note.remotePath] = createdNoteBlobSha;
+				treeEntries.push({
+					path: note.remotePath,
+					mode: '100644',
+					type: 'blob',
+					sha: createdNoteBlobSha,
+				});
+			}
+
+			const uploadedBlobBySha1 = new Map<GitBlobSha1, GitBlobSha1>();
+			let uploadedBlobs = 0;
+			let reusedRemoteBlobs = 0;
+			let deduplicatedWithinBatch = 0;
+
+			for (const asset of payload.assets) {
+				progressIndex += 1;
+				if (verifiedReusablePaths.has(asset.targetRepoPath)) {
+					emitProgress('reusing-asset', progressIndex, `Reusing remote asset ${asset.targetRepoPath}`);
+					treeEntries.push({
+						path: asset.targetRepoPath,
+						mode: '100644',
+						type: 'blob',
+						sha: asset.gitBlobSha1,
+					});
+					reusedRemoteBlobs += 1;
+					continue;
+				}
+				const cachedBatchSha = uploadedBlobBySha1.get(asset.gitBlobSha1);
+				if (cachedBatchSha !== undefined) {
+					emitProgress('reusing-asset', progressIndex, `Deduplicating asset ${asset.targetRepoPath}`);
+					treeEntries.push({
+						path: asset.targetRepoPath,
+						mode: '100644',
+						type: 'blob',
+						sha: cachedBatchSha,
+					});
+					deduplicatedWithinBatch += 1;
+					continue;
+				}
+
+				const [actualAssetSha256, actualAssetBlobSha1] = await Promise.all([
+					sha256Bytes(asset.outputBytes),
+					gitBlobSha1Bytes(asset.outputBytes),
+				]);
+				if (actualAssetSha256 !== asset.outputSha256 || actualAssetBlobSha1 !== asset.gitBlobSha1) {
+					return fail('validation-error', `Local integrity check failed for asset "${asset.targetRepoPath}".`);
+				}
+				emitProgress('uploading-asset', progressIndex, `Uploading ${asset.targetRepoPath}`);
+				let assetBase64 = bytesToBase64(asset.outputBytes);
+				const createdAssetBlobSha = await this.createGitBlob(
+					slug,
+					assetBase64,
+					asset.gitBlobSha1,
+					validatedToken.token,
+				);
+				assetBase64 = '';
+				uploadedBlobBySha1.set(asset.gitBlobSha1, createdAssetBlobSha);
+				treeEntries.push({
+					path: asset.targetRepoPath,
+					mode: '100644',
+					type: 'blob',
+					sha: createdAssetBlobSha,
+				});
+				uploadedBlobs += 1;
+			}
+
+			if (options?.shouldAbortBeforeTree?.() === true) {
+				return fail('validation-error', 'Batch publish cancelled before creating Git tree.');
+			}
+
+			emitProgress('creating-tree', totalCount, 'Creating Git tree...');
+			const createdTreeSha = await this.createGitTree(slug, baseTreeSha, treeEntries, validatedToken.token);
+
+			emitProgress('creating-commit', totalCount, 'Creating atomic Git commit...');
+			const createdCommitSha = await this.createGitCommit(
+				slug,
+				formatCommitMessageWithIntent(payload.commitMessage, payload.intentId),
+				createdTreeSha,
+				payload.baseCommitSha !== null ? [payload.baseCommitSha] : [],
+				validatedToken.token,
+			);
+
+			const assetTransfer: BatchAssetTransferSummary = {
+				totalAssetPaths: payload.assets.length,
+				uploadedBlobs,
+				reusedRemoteBlobs,
+				deduplicatedWithinBatch,
+			};
+
+			if (profile.publishMode === 'direct') {
+				emitProgress('updating-ref', totalCount, `Updating ${profile.targetBranch}...`);
+				const refOutcome = payload.baseCommitSha === null
+					? await this.createGitRefWithOutcome(slug, `refs/heads/${profile.targetBranch}`, createdCommitSha, validatedToken.token)
+					: await this.patchGitRefWithOutcome(slug, profile.targetBranch, createdCommitSha, validatedToken.token);
+				if (refOutcome.kind === 'conflict') {
+					return { kind: 'conflict', reason: refOutcome.reason };
+				}
+				if (refOutcome.kind === 'uncertain') {
+					return {
+						kind: 'reconciliation-required',
+						reason: refOutcome.reason,
+						historyUrl: buildBatchHistoryUrl(slug, profile.targetBranch),
+					};
+				}
+				const commitUrlCandidate = `https://github.com/${slug.encodedOwner}/${slug.encodedRepo}/commit/${createdCommitSha}`;
+				return {
+					kind: 'succeeded-direct',
+					commitSha: createdCommitSha,
+					commitUrl: isSafeHttpsUrl(commitUrlCandidate, 'github.com') ? commitUrlCandidate : null,
+					publishedNoteBlobShas,
+					assetTransfer,
+				};
+			}
+
+			if (prBranch === null) {
+				return fail('validation-error', 'Batch pull request branch could not be determined.');
+			}
+
+			emitProgress('updating-ref', totalCount, `Creating branch ${prBranch}...`);
+			const createRefOutcome = await this.createGitRefWithOutcome(
+				slug,
+				`refs/heads/${prBranch}`,
+				createdCommitSha,
+				validatedToken.token,
+			);
+			if (createRefOutcome.kind === 'conflict') {
+				return { kind: 'conflict', reason: createRefOutcome.reason };
+			}
+			if (createRefOutcome.kind === 'uncertain') {
+				return {
+					kind: 'reconciliation-required',
+					reason: createRefOutcome.reason,
+					historyUrl: buildBatchHistoryUrl(slug, prBranch),
+					prBranch,
+				};
+			}
+
+			try {
+				emitProgress('creating-pr', totalCount, 'Creating batch pull request...');
+				const safeTitle = payload.prTitle && payload.prTitle.trim().length > 0
+					? payload.prTitle.trim()
+					: `Batch publish ${payload.notes.length} note(s)`;
+				const safeBody = payload.prBody !== undefined
+					? payload.prBody
+					: buildSafeBatchPrBody(payload.notes, assetTransfer, payload.intentId);
+				const createdPr = await this.createPullRequest(
+					slug,
+					{
+						title: safeTitle,
+						head: prBranch,
+						base: profile.targetBranch,
+						body: safeBody,
+					},
+					validatedToken.token,
+				);
+				const commitUrlCandidate = `https://github.com/${slug.encodedOwner}/${slug.encodedRepo}/commit/${createdCommitSha}`;
+				return {
+					kind: 'succeeded-pr',
+					commitSha: createdCommitSha,
+					commitUrl: isSafeHttpsUrl(commitUrlCandidate, 'github.com') ? commitUrlCandidate : null,
+					prNumber: createdPr.prNumber,
+					prUrl: createdPr.prUrl,
+					prBranch,
+					publishedNoteBlobShas,
+					assetTransfer,
+				};
+			} catch (error: unknown) {
+				const providerError = toProviderError(error);
+				return {
+					kind: 'reconciliation-required',
+					reason: providerError.message,
+					historyUrl: buildBatchHistoryUrl(slug, prBranch),
+					prBranch,
+				};
+			}
+		} catch (error: unknown) {
+			const providerError = toProviderError(error);
+			return fail(providerError.code, providerError.message);
+		}
+	}
+
+	public async reconcilePendingBatch(
+		profile: AstroSiteProfileV1,
+		token: string,
+		records: readonly (PublicationIndexRecordV1 | PublicationIndexRecordV2)[],
+	): Promise<BatchReconcileResult> {
+		const rawRecords: unknown = records;
+		if (!Array.isArray(rawRecords) || records.length === 0) {
+			return {
+				status: 'failed',
+				summary: 'No pending batch records were provided for reconciliation.',
+				retryable: false,
+			};
+		}
+		const representative = records[0];
+		const repPending = representative?.pendingPublish;
+		if (!representative || !repPending) {
+			return {
+				status: 'failed',
+				summary: 'Pending batch records are missing pendingPublish metadata.',
+				retryable: false,
+			};
+		}
+		const sharedBase = repPending.baseCommitSha ?? null;
+		const remotePaths: PosixRelativePath[] = [];
+		const seenLower = new Set<string>();
+		for (const record of records) {
+			const pending = record.pendingPublish;
+			if (!pending) {
+				return {
+					status: 'failed',
+					summary: `Record "${record.localPath}" is missing pendingPublish metadata.`,
+					retryable: false,
+				};
+			}
+			if (
+				pending.intentId !== repPending.intentId
+				|| pending.publishMode !== repPending.publishMode
+				|| pending.targetRepo !== repPending.targetRepo
+				|| pending.targetBranch !== repPending.targetBranch
+				|| pending.prBranch !== repPending.prBranch
+				|| (pending.baseCommitSha ?? null) !== sharedBase
+			) {
+				return {
+					status: 'failed',
+					summary: 'Batch records do not share matching pendingPublish intent metadata.',
+					retryable: false,
+				};
+			}
+			const rawPendingRemotePath: string = pending.remotePath;
+			if (!isSafeBatchRepoTargetPath(rawPendingRemotePath)) {
+				return {
+					status: 'failed',
+					summary: `Pending batch remotePath "${rawPendingRemotePath}" is invalid or targets a hidden/protected directory.`,
+					retryable: false,
+				};
+			}
+			const lower = pending.remotePath.normalize('NFC').toLowerCase();
+			if (seenLower.has(lower)) {
+				return {
+					status: 'failed',
+					summary: `Duplicate pending batch remotePath "${pending.remotePath}".`,
+					retryable: false,
+				};
+			}
+			seenLower.add(lower);
+			remotePaths.push(pending.remotePath);
+		}
+
+		const outcome = await this.reconcilePending(profile, token, representative);
+		if (
+			outcome.status === 'pr-closed-unmerged'
+			|| outcome.status === 'not-found-cleared'
+			|| outcome.status === 'unresolved-reconciliation-required'
+			|| outcome.status === 'failed'
+		) {
+			return outcome;
+		}
+
+		const validatedToken = validateGitHubPatInput(token);
+		if (!validatedToken.ok) {
+			return {
+				status: 'failed',
+				summary: validatedToken.error,
+				retryable: false,
+			};
+		}
+
+		const slug = parseRepoSlug(repPending.targetRepo);
+		const commitToInspect = outcome.status === 'pr-open' ? outcome.prHeadSha : outcome.commitSha;
+		const activeBranch = outcome.status === 'pr-open'
+			? outcome.prBranch
+			: outcome.status === 'pr-merged' && outcome.prBranch
+				? outcome.prBranch
+				: (repPending.publishMode === 'pr' && repPending.prBranch ? repPending.prBranch : repPending.targetBranch);
+		const historyUrl = buildBatchHistoryUrl(slug, activeBranch);
+
+		try {
+			const verifiedMap = await this.verifyBatchPathsInCommitTree(
+				slug,
+				commitToInspect,
+				remotePaths,
+				validatedToken.token,
+			);
+			if (!verifiedMap.ok) {
+				return {
+					status: 'unresolved-reconciliation-required',
+					reason: verifiedMap.reason,
+					historyUrl,
+					pagesFetched: 0,
+					commitsScanned: 0,
+					updatedAt: this.clock.nowIso(),
+				};
+			}
+			if (outcome.status === 'committed-and-merged') {
+				return {
+					status: 'committed-and-merged',
+					commitSha: outcome.commitSha,
+					verifiedNoteBlobShas: verifiedMap.blobs,
+					updatedAt: outcome.updatedAt,
+				};
+			}
+			if (outcome.status === 'pr-open') {
+				return {
+					status: 'pr-open',
+					prNumber: outcome.prNumber,
+					prBranch: outcome.prBranch,
+					prHeadSha: outcome.prHeadSha,
+					verifiedNoteBlobShas: verifiedMap.blobs,
+					updatedAt: outcome.updatedAt,
+				};
+			}
+			return {
+				status: 'pr-merged',
+				prNumber: outcome.prNumber,
+				...(outcome.prBranch !== undefined ? { prBranch: outcome.prBranch } : {}),
+				...(outcome.prHeadSha !== undefined ? { prHeadSha: outcome.prHeadSha } : {}),
+				commitSha: outcome.commitSha,
+				verifiedNoteBlobShas: verifiedMap.blobs,
+				updatedAt: outcome.updatedAt,
+			};
+		} catch (error: unknown) {
+			return {
+				status: 'unresolved-reconciliation-required',
+				reason: toProviderError(error).message,
+				historyUrl,
+				pagesFetched: 0,
+				commitsScanned: 0,
+				updatedAt: this.clock.nowIso(),
+			};
+		}
+	}
+
+	public async verifyBatchCommitBySha(
+		profile: AstroSiteProfileV1,
+		token: string,
+		commitSha: GitCommitSha1,
+		remotePaths: readonly PosixRelativePath[],
+		pendingContext?: PendingCommitVerificationContext,
+	): Promise<BatchCommitVerificationResult> {
+		const rawRemotePaths: unknown = remotePaths;
+		if (!Array.isArray(rawRemotePaths) || remotePaths.length === 0) {
+			return { ok: false, code: 'validation-error', summary: 'At least one remote path is required to verify a batch commit.' };
+		}
+		const seenLower = new Set<string>();
+		for (const remotePath of remotePaths) {
+			const rawRemotePath: string = remotePath;
+			if (!isSafeBatchRepoTargetPath(rawRemotePath)) {
+				return { ok: false, code: 'validation-error', summary: `Remote path "${rawRemotePath}" is invalid or targets a hidden/protected directory.` };
+			}
+			const lower = remotePath.normalize('NFC').toLowerCase();
+			if (seenLower.has(lower)) {
+				return { ok: false, code: 'validation-error', summary: `Duplicate remote path "${remotePath}" in batch commit verification.` };
+			}
+			seenLower.add(lower);
+		}
+		const firstPath = remotePaths[0];
+		if (!firstPath) {
+			return { ok: false, code: 'validation-error', summary: 'At least one remote path is required to verify a batch commit.' };
+		}
+
+		const singleResult = await this.verifyCommitBySha(profile, token, commitSha, firstPath, pendingContext);
+		if (!singleResult.ok) {
+			return singleResult;
+		}
+		const validatedToken = validateGitHubPatInput(token);
+		if (!validatedToken.ok) {
+			return { ok: false, code: 'invalid-token', summary: validatedToken.error };
+		}
+
+		const parsedProfile = parseAstroSiteProfileV1(profile);
+		if (!parsedProfile.ok) {
+			return { ok: false, code: 'validation-error', summary: parsedProfile.error };
+		}
+		const slug = parseRepoSlug(parsedProfile.value.targetRepo);
+		const shaToVerify = singleResult.associatedPr?.merged && singleResult.associatedPr.mergeCommitSha !== null
+			? singleResult.associatedPr.mergeCommitSha
+			: commitSha;
+
+		try {
+			const verified = await this.verifyBatchPathsInCommitTree(
+				slug,
+				shaToVerify,
+				remotePaths,
+				validatedToken.token,
+			);
+			if (!verified.ok) {
+				return {
+					ok: false,
+					code: 'validation-error',
+					summary: verified.reason,
+				};
+			}
+			return {
+				ok: true,
+				commitSha: singleResult.commitSha,
+				verifiedNoteBlobShas: verified.blobs,
+				commitUrl: singleResult.commitUrl,
+				...(singleResult.associatedPr
+					? {
+						associatedPr: {
+							prNumber: singleResult.associatedPr.prNumber,
+							state: singleResult.associatedPr.state,
+							merged: singleResult.associatedPr.merged,
+							headRef: singleResult.associatedPr.headRef,
+							headSha: singleResult.associatedPr.headSha,
+							baseRef: singleResult.associatedPr.baseRef,
+							mergeCommitSha: singleResult.associatedPr.mergeCommitSha,
+							mergedNoteBlobShas: singleResult.associatedPr.merged ? verified.blobs : null,
+						},
+					}
+					: {}),
+			};
+		} catch (error: unknown) {
+			const providerError = toProviderError(error);
+			return {
+				ok: false,
+				code: providerError.code,
+				summary: providerError.message,
+			};
+		}
+	}
+
+	private async verifyBatchPathsInCommitTree(
+		slug: ParsedRepoSlug,
+		commitSha: GitCommitSha1,
+		remotePaths: readonly PosixRelativePath[],
+		token: string,
+	): Promise<{ readonly ok: true; readonly blobs: Readonly<Record<string, GitBlobSha1>> } | { readonly ok: false; readonly reason: string }> {
+		const treeSha = await this.fetchCommitTreeSha(slug, commitSha, token);
+		const treeBlobs = await this.getTreeBlobs(slug, treeSha, commitSha, token, remotePaths);
+		const verified = Object.create(null) as Record<string, GitBlobSha1>;
+		const missing: string[] = [];
+		for (const remotePath of remotePaths) {
+			const blobSha = Object.prototype.hasOwnProperty.call(treeBlobs, remotePath)
+				? treeBlobs[remotePath]
+				: undefined;
+			if (blobSha === undefined || !isGitBlobSha1(blobSha)) {
+				missing.push(remotePath);
+			} else {
+				verified[remotePath] = blobSha;
+			}
+		}
+		if (missing.length > 0) {
+			return {
+				ok: false,
+				reason: `Commit ${commitSha.slice(0, 8)} is missing expected batch file(s): ${missing.join(', ')}.`,
+			};
+		}
+		return { ok: true, blobs: verified };
+	}
+
+	private async chooseNonCollidingBatchPrBranch(
+		slug: ParsedRepoSlug,
+		batchSnapshotHash: GitHubBatchPublishPayload['batchSnapshotHash'],
+		intentId: string,
+		token: string,
+	): Promise<string> {
+		const primaryCandidate = deriveDefaultBatchPrBranch(batchSnapshotHash);
+		if (!isValidBatchPrBranch(primaryCandidate)) {
+			throw new GitHubProviderError('validation-error', 'Derived batch PR branch name is invalid.');
+		}
+		const existingPrimary = await this.getBranchHeadSha(slug, primaryCandidate, token);
+		if (existingPrimary === null) {
+			return primaryCandidate;
+		}
+
+		const suffix = intentId.replace(/[^A-Za-z0-9_-]+/g, '').slice(0, 8) || 'publish';
+		const fallbackCandidate = `${primaryCandidate}-${suffix}`;
+		if (!isValidBatchPrBranch(fallbackCandidate)) {
+			throw new GitHubProviderError('validation-error', 'Fallback batch PR branch name is invalid.');
+		}
+		const existingFallback = await this.getBranchHeadSha(slug, fallbackCandidate, token);
+		if (existingFallback === null) {
+			return fallbackCandidate;
+		}
+
+		throw new GitHubProviderError('validation-error', `Batch PR branch "${fallbackCandidate}" already exists.`);
+	}
+
 	private async getTreeBlobs(
 		slug: ParsedRepoSlug,
 		treeSha: string,
@@ -3153,6 +4531,17 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		token: string,
 		candidateAssetPaths?: readonly PosixRelativePath[],
 	): Promise<Readonly<Record<string, GitBlobSha1>>> {
+		const result = await this.getTreeBlobsWithMeta(slug, treeSha, refSha, token, candidateAssetPaths);
+		return result.blobs;
+	}
+
+	private async getTreeBlobsWithMeta(
+		slug: ParsedRepoSlug,
+		treeSha: string,
+		refSha: GitCommitSha1,
+		token: string,
+		candidateAssetPaths?: readonly PosixRelativePath[],
+	): Promise<{ readonly blobs: Readonly<Record<string, GitBlobSha1>>; readonly truncated: boolean }> {
 		const res = await this.requestJson(
 			'GET',
 			`/repos/${slug.encodedOwner}/${slug.encodedRepo}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`,
@@ -3305,7 +4694,10 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			}
 		}
 
-		return blobs;
+		return {
+			blobs,
+			truncated: res.body.truncated === true,
+		};
 	}
 
 	private async getPullRequest(

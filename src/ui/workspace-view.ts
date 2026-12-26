@@ -1,6 +1,8 @@
 import { ItemView, Notice, type Modal, type WorkspaceLeaf } from 'obsidian';
 
+import type { VaultSourcePort } from '../application/ports';
 import type {
+	BatchWorkflowState,
 	CompletedPublishOutcome,
 	PreflightDiagnosticItem,
 	PreparedReviewData,
@@ -26,6 +28,7 @@ import type {
 import { isValidGitHubRepoSlug, sanitizeErrorSummary } from '../contracts/v422-security';
 import type { DiffLine, PosixRelativePath } from '../domain/v422-types';
 import {
+	BatchPublishModal,
 	ManualRelinkModal,
 	PrivateLinkResolutionModal,
 	PublicationConfirmModal,
@@ -84,6 +87,7 @@ let nextTruthRailInstanceId = 0;
 export class PublishingWorkspaceView extends ItemView {
 	private unsubscribe: (() => void) | null = null;
 	private unsubscribeObservation: (() => void) | null = null;
+	private unsubscribeBatch: (() => void) | null = null;
 	private truthRailHostEl: HTMLElement | null = null;
 	private truthRailDom: TruthRailDom | null = null;
 	private historyHostEl: HTMLElement | null = null;
@@ -100,6 +104,7 @@ export class PublishingWorkspaceView extends ItemView {
 		leaf: WorkspaceLeaf,
 		private readonly coordinator: PublishWorkflowCoordinator,
 		private readonly onOpenSettings: () => void,
+		private readonly vault?: VaultSourcePort,
 	) {
 		super(leaf);
 		nextTruthRailInstanceId += 1;
@@ -127,6 +132,9 @@ export class PublishingWorkspaceView extends ItemView {
 			this.patchTruthRail();
 			this.patchHistoryPanel();
 		});
+		this.unsubscribeBatch = this.coordinator.subscribeBatch(() => {
+			this.refreshView();
+		});
 		this.refreshView();
 		return Promise.resolve();
 	}
@@ -139,6 +147,10 @@ export class PublishingWorkspaceView extends ItemView {
 		if (this.unsubscribeObservation) {
 			this.unsubscribeObservation();
 			this.unsubscribeObservation = null;
+		}
+		if (this.unsubscribeBatch) {
+			this.unsubscribeBatch();
+			this.unsubscribeBatch = null;
 		}
 		this.truthRailHostEl = null;
 		this.truthRailDom = null;
@@ -181,6 +193,7 @@ export class PublishingWorkspaceView extends ItemView {
 
 		this.renderHeader(container, state);
 		this.renderLiveStatus(container, state);
+		this.renderBatchStatusBanner(container, this.coordinator.getBatchState());
 		this.renderContextBanners(container, state.context);
 		if (shouldShowTruthRail(state)) {
 			this.truthRailHostEl = container.createDiv({ cls: 'bp-truth-rail-host' });
@@ -799,6 +812,28 @@ export class PublishingWorkspaceView extends ItemView {
 			});
 		}
 
+		const batchState = this.coordinator.getBatchState();
+		const batchBtn = actionRow.createEl('button', {
+			text: 'Batch publish...',
+			cls: 'bp-button',
+		});
+		batchBtn.type = 'button';
+		const batchDisabledReason = resolveBatchButtonDisabledReason(state, batchState);
+		batchBtn.disabled = batchDisabledReason !== null;
+		batchBtn.addEventListener('click', () => {
+			if (batchDisabledReason === null) {
+				this.openBatchPublishModal();
+			}
+		});
+		if (batchDisabledReason !== null) {
+			const batchReasonEl = actionCol.createEl('p', {
+				text: batchDisabledReason,
+				cls: 'bp-disabled-reason',
+			});
+			batchReasonEl.id = 'bp-batch-action-disabled-reason';
+			batchBtn.setAttribute('aria-describedby', batchReasonEl.id);
+		}
+
 		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo) || !state.context.hasPat) {
 			const settingsBtn = actionRow.createEl('button', {
 				text: 'Open settings',
@@ -817,6 +852,71 @@ export class PublishingWorkspaceView extends ItemView {
 			});
 			disabledReasonEl.id = 'bp-primary-action-disabled-reason';
 			primaryBtn.setAttribute('aria-describedby', 'bp-primary-action-disabled-reason');
+		}
+	}
+
+	private renderBatchStatusBanner(container: HTMLElement, batchState: BatchWorkflowState): void {
+		if (batchState.kind === 'idle') {
+			return;
+		}
+		const isUrgent = batchState.kind === 'reconciliation-required'
+			|| batchState.kind === 'error'
+			|| batchState.kind === 'stale'
+			|| batchState.kind === 'index-corrupted';
+		const banner = container.createDiv({
+			cls: isUrgent ? 'bp-banner bp-banner--warning bp-batch-banner' : 'bp-banner bp-banner--accent bp-batch-banner',
+		});
+		banner.setAttribute('aria-live', isUrgent ? 'assertive' : 'polite');
+		const summaryText = batchState.kind === 'preparing'
+			? `Batch pre-flight running (${batchState.currentIndex}/${batchState.totalCount}).`
+			: batchState.kind === 'publishing'
+				? 'Batch publish in progress on GitHub.'
+				: batchState.kind === 'reconciling'
+					? 'Reconciling pending batch publish...'
+					: batchState.kind === 'reconciliation-required'
+						? `Batch publish requires reconciliation across ${batchState.pendingRecords.length} notes.`
+						: batchState.kind === 'completed'
+							? `Batch publish recorded (${batchState.outcome.publishedRemotePaths.length} notes).`
+							: batchState.kind === 'review-ready'
+								? 'Batch review is ready.'
+								: batchState.kind === 'confirming'
+									? 'Batch confirmation is active.'
+									: batchState.kind === 'stale'
+										? 'Batch publish aborted due to changed files.'
+										: batchState.kind === 'index-corrupted'
+											? 'Local publication index is locked.'
+											: `Batch publish did not complete: ${sanitizeDisplayText(batchState.summary, 180)}`;
+		banner.createSpan({ text: summaryText });
+		const openBtn = banner.createEl('button', {
+			text: 'Open batch publish...',
+			cls: 'bp-button',
+		});
+		openBtn.type = 'button';
+		openBtn.addEventListener('click', () => {
+			this.openBatchPublishModal();
+		});
+	}
+
+	private openBatchPublishModal(): void {
+		if (this.modalOpen) {
+			return;
+		}
+		this.modalOpen = true;
+		const profileId = this.coordinator.getState().context.profile?.profileId ?? null;
+		const modal = new BatchPublishModal(this.app, this.coordinator, this.vault, () => {
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
+			this.modalOpen = false;
+		});
+		this.activeWorkflowModal = modal;
+		this.activeModalProfileId = profileId;
+		try {
+			modal.open();
+		} catch (error: unknown) {
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
+			this.modalOpen = false;
+			new Notice(sanitizeErrorSummary(error));
 		}
 	}
 
@@ -1700,46 +1800,66 @@ export class PublishingWorkspaceView extends ItemView {
 		}
 		this.modalOpen = true;
 		const profileId = state.context.profile?.profileId ?? 'Unknown';
-		const modal = new TimeoutReconcileModal(
-			this.app,
-			profileId,
-			state.pendingPublish,
-			state.reason,
-			state.historyUrl,
-			state.pagesFetched,
-			state.commitsScanned,
-			{
-				onBindCommitSha: async (commitSha) => {
-					const updated = await this.coordinator.manualBindCommitSha(commitSha);
-					if (updated.kind === 'reconciliation-required' && updated.actionError) {
-						return updated.actionError;
+		const rawProfileId = state.context.profile?.profileId ?? null;
+		this.activeModalProfileId = rawProfileId;
+		void this.coordinator
+			.getSiblingPendingCount(state.pendingPublish, rawProfileId ?? '')
+			.then(
+				(siblingCount) => {
+					if (!this.modalOpen || (this.coordinator.getState().context.profile?.profileId ?? null) !== rawProfileId) {
+						this.activeModalProfileId = null;
+						this.modalOpen = false;
+						return;
 					}
-					return null;
-				},
-				onConfirmNotLanded: async () => {
-					const updated = await this.coordinator.manualConfirmNotLanded();
-					if (updated.kind === 'reconciliation-required' && updated.actionError) {
-						return updated.actionError;
+					const modal = new TimeoutReconcileModal(
+						this.app,
+						profileId,
+						state.pendingPublish,
+						state.reason,
+						state.historyUrl,
+						state.pagesFetched,
+						state.commitsScanned,
+						{
+							onBindCommitSha: async (commitSha) => {
+								const updated = await this.coordinator.manualBindCommitSha(commitSha);
+								if (updated.kind === 'reconciliation-required' && updated.actionError) {
+									return updated.actionError;
+								}
+								return null;
+							},
+							onConfirmNotLanded: async () => {
+								const updated = await this.coordinator.manualConfirmNotLanded();
+								if (updated.kind === 'reconciliation-required' && updated.actionError) {
+									return updated.actionError;
+								}
+								return null;
+							},
+						},
+						() => {
+							this.activeWorkflowModal = null;
+							this.activeModalProfileId = null;
+							this.modalOpen = false;
+						},
+						siblingCount > 1 ? siblingCount : undefined,
+					);
+					this.activeWorkflowModal = modal;
+					this.activeModalProfileId = rawProfileId;
+					try {
+						modal.open();
+					} catch (error: unknown) {
+						this.activeWorkflowModal = null;
+						this.activeModalProfileId = null;
+						this.modalOpen = false;
+						new Notice(sanitizeErrorSummary(error));
 					}
-					return null;
 				},
-			},
-			() => {
-				this.activeWorkflowModal = null;
-				this.activeModalProfileId = null;
-				this.modalOpen = false;
-			},
-		);
-		this.activeWorkflowModal = modal;
-		this.activeModalProfileId = state.context.profile?.profileId ?? null;
-		try {
-			modal.open();
-		} catch (error: unknown) {
-			this.activeWorkflowModal = null;
-			this.activeModalProfileId = null;
-			this.modalOpen = false;
-			new Notice(sanitizeErrorSummary(error));
-		}
+				(error: unknown) => {
+					this.activeWorkflowModal = null;
+					this.activeModalProfileId = null;
+					this.modalOpen = false;
+					new Notice(sanitizeErrorSummary(error));
+				},
+			);
 	}
 
 	private openRelinkModal(
@@ -1786,6 +1906,34 @@ export class PublishingWorkspaceView extends ItemView {
 			new Notice(sanitizeErrorSummary(error));
 		}
 	}
+}
+
+function resolveBatchButtonDisabledReason(
+	state: WorkflowViewState,
+	batchState: BatchWorkflowState,
+): string | null {
+	if (batchState.kind === 'preparing' || batchState.kind === 'publishing' || batchState.kind === 'reconciling') {
+		return null;
+	}
+	if (state.kind === 'index-corrupted' || batchState.kind === 'index-corrupted') {
+		return 'Repair the corrupted local publication index before batch publishing.';
+	}
+	if (
+		state.kind === 'preparing'
+		|| state.kind === 'confirming'
+		|| state.kind === 'publishing'
+		|| state.kind === 'reconciling'
+		|| state.kind === 'reconciliation-required'
+	) {
+		return 'Finish or reconcile the active single-note step before starting a batch publish.';
+	}
+	const hasValidSetup = state.context.profile !== null
+		&& isValidGitHubRepoSlug(state.context.profile.targetRepo)
+		&& state.context.hasPat;
+	if (!hasValidSetup && batchState.kind === 'idle') {
+		return 'Configure target repository and GitHub token in settings before batch publishing.';
+	}
+	return null;
 }
 
 function resolveStatusDisplay(state: WorkflowViewState): {

@@ -408,3 +408,190 @@ export function deriveReusableRemoteAssetBlobs(
 	}
 	return reusable;
 }
+
+export type RemoteSyncCheckResult = RemoteSyncStatus;
+export type RemoteTreeMatchSummary = RemoteTreeMatchResult;
+
+export interface BatchNoteSyncInput {
+	readonly localPath: PosixRelativePath;
+	readonly targetNotePath: PosixRelativePath;
+	readonly existingRecord: PublicationIndexRecordV2 | null;
+	readonly expectedNoteBlobSha: GitBlobSha1;
+}
+
+export interface BatchRemoteSyncNoteResult {
+	readonly localPath: PosixRelativePath;
+	readonly remoteSync: RemoteSyncCheckResult;
+	readonly treeMatch: RemoteTreeMatchSummary;
+	readonly openPrAdvisory: boolean;
+	readonly blockedByOpenPr: boolean;
+}
+
+export interface BatchRemoteSyncResult {
+	readonly baseCommitSha: GitCommitSha1 | null;
+	readonly baseTreeSha: GitCommitSha1 | null;
+	readonly isEmptyRepository: boolean;
+	readonly remoteTreeTruncated: boolean;
+	readonly remoteTreeBlobs: ReadonlyMap<PosixRelativePath, GitBlobSha1>;
+	readonly notes: readonly BatchRemoteSyncNoteResult[];
+}
+
+export interface BatchNotePublishEntry {
+	readonly localVaultPath: PosixRelativePath;
+	readonly remotePath: PosixRelativePath;
+	readonly markdownContent: string;
+	readonly markdownSha256: ContentSha256;
+	readonly markdownBlobSha1: GitBlobSha1;
+	readonly snapshotHash: ContentSha256;
+	readonly expectedRemoteBlobSha: GitBlobSha1 | null;
+	readonly forceOverwriteConflict: boolean;
+}
+
+export interface BatchAssetTransferSummary {
+	readonly totalAssetPaths: number;
+	readonly uploadedBlobs: number;
+	readonly reusedRemoteBlobs: number;
+	readonly deduplicatedWithinBatch: number;
+}
+
+export interface BatchPublishProgressEvent {
+	readonly phase:
+		| 'checking-base'
+		| 'uploading-note'
+		| 'uploading-asset'
+		| 'reusing-asset'
+		| 'creating-tree'
+		| 'creating-commit'
+		| 'updating-ref'
+		| 'creating-pr';
+	readonly currentIndex: number;
+	readonly totalCount: number;
+	readonly label: string;
+}
+
+export interface GitHubBatchPublishPayload {
+	readonly profile: AstroSiteProfileV1;
+	readonly notes: readonly BatchNotePublishEntry[];
+	readonly assets: readonly GitPublishAssetEntry[];
+	readonly reusableRemoteAssetBlobs?: Readonly<Record<string, GitBlobSha1>>;
+	readonly baseCommitSha: GitCommitSha1 | null;
+	readonly baseTreeSha?: GitCommitSha1 | null;
+	readonly commitMessage: string;
+	readonly prTitle?: string;
+	readonly prBody?: string;
+	readonly intentId: string;
+	readonly batchSnapshotHash: ContentSha256;
+	readonly confirmationSessionId: string;
+}
+
+export type BatchPublishExecutionResult =
+	| {
+		readonly kind: 'succeeded-direct';
+		readonly commitSha: GitCommitSha1;
+		readonly commitUrl: string | null;
+		readonly publishedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
+		readonly assetTransfer: BatchAssetTransferSummary;
+	}
+	| {
+		readonly kind: 'succeeded-pr';
+		readonly commitSha: GitCommitSha1;
+		readonly commitUrl: string | null;
+		readonly prNumber: number;
+		readonly prUrl: string | null;
+		readonly prBranch: string;
+		readonly publishedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
+		readonly assetTransfer: BatchAssetTransferSummary;
+	}
+	| {
+		readonly kind: 'reconciliation-required';
+		readonly reason: string;
+		readonly historyUrl: string;
+		readonly prBranch?: string;
+		readonly prNumber?: number;
+		readonly prUrl?: string;
+	}
+	| {
+		readonly kind: 'conflict';
+		readonly reason: string;
+	}
+	| {
+		readonly kind: 'failed';
+		readonly reason: string;
+		readonly category: GitProviderErrorCode;
+	};
+
+export type BatchReconcileResult =
+	| {
+		readonly status: 'committed-and-merged';
+		readonly commitSha: GitCommitSha1;
+		readonly verifiedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'pr-open';
+		readonly prNumber: number;
+		readonly prBranch: string;
+		readonly prHeadSha: GitCommitSha1;
+		readonly verifiedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'pr-merged';
+		readonly prNumber: number;
+		readonly prBranch?: string | null;
+		readonly prHeadSha?: GitCommitSha1 | null;
+		readonly commitSha: GitCommitSha1;
+		readonly verifiedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'pr-closed-unmerged';
+		readonly prNumber: number;
+		readonly prBranch: string | null;
+		readonly prHeadSha: GitCommitSha1 | null;
+		readonly reason: string;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'not-found-cleared';
+		readonly reason: string;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'unresolved-reconciliation-required';
+		readonly reason: string;
+		readonly historyUrl: string;
+		readonly pagesFetched: number;
+		readonly commitsScanned: number;
+		readonly updatedAt: IsoUtcTimestamp;
+	}
+	| {
+		readonly status: 'failed';
+		readonly summary: string;
+		readonly retryable: boolean;
+	};
+
+export interface VerifiedBatchCommitPullRequest {
+	readonly prNumber: number;
+	readonly state: 'open' | 'closed';
+	readonly merged: boolean;
+	readonly headRef: string;
+	readonly headSha: GitCommitSha1;
+	readonly baseRef: string;
+	readonly mergeCommitSha: GitCommitSha1 | null;
+	readonly mergedNoteBlobShas: Readonly<Record<string, GitBlobSha1>> | null;
+}
+
+export type BatchCommitVerificationResult =
+	| {
+		readonly ok: true;
+		readonly commitSha: GitCommitSha1;
+		readonly verifiedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
+		readonly commitUrl: string | null;
+		readonly associatedPr?: VerifiedBatchCommitPullRequest | null;
+	}
+	| {
+		readonly ok: false;
+		readonly code: GitProviderErrorCode;
+		readonly summary: string;
+	};

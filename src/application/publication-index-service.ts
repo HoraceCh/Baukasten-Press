@@ -32,6 +32,7 @@ import {
 	type PosixRelativePath,
 } from '../domain/v422-types';
 import type {
+	BatchPendingPublishEntry,
 	ClockPort,
 	LocalPublicationIndexPort,
 	PersistVerifiedLiveInput,
@@ -234,6 +235,245 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			};
 			await this.persistIndexInternal(nextIndex);
 			return nextRecord;
+		});
+	}
+
+	public setBatchPendingPublish(entries: readonly BatchPendingPublishEntry[]): Promise<void> {
+		const rawEntries: unknown = entries;
+		if (!Array.isArray(rawEntries) || entries.length === 0) {
+			return Promise.reject(new TypeError('setBatchPendingPublish requires at least one entry.'));
+		}
+		const first = entries[0];
+		if (!first) {
+			return Promise.reject(new TypeError('setBatchPendingPublish requires at least one entry.'));
+		}
+		const sharedProfileId = first.profileId;
+		const sharedIntentId = first.pending.intentId;
+		const sharedPublishMode = first.pending.publishMode;
+		const sharedTargetRepo = first.pending.targetRepo;
+		const sharedTargetBranch = first.pending.targetBranch;
+		const sharedPrBranch = first.pending.prBranch;
+		const sharedBaseCommitSha = first.pending.baseCommitSha ?? null;
+		const sharedStartedAt = first.pending.startedAt;
+
+		const seenKeys = new Set<string>();
+		const seenRemoteLower = new Set<string>();
+
+		for (const entry of entries) {
+			if (entry.baseRecord.localPath !== entry.localPath || entry.baseRecord.profileId !== entry.profileId) {
+				return Promise.reject(new TypeError('Batch baseline record localPath and profileId must match entry target.'));
+			}
+			if (
+				entry.profileId !== sharedProfileId
+				|| entry.pending.intentId !== sharedIntentId
+				|| entry.pending.publishMode !== sharedPublishMode
+				|| entry.pending.targetRepo !== sharedTargetRepo
+				|| entry.pending.targetBranch !== sharedTargetBranch
+				|| entry.pending.prBranch !== sharedPrBranch
+				|| (entry.pending.baseCommitSha ?? null) !== sharedBaseCommitSha
+				|| entry.pending.startedAt !== sharedStartedAt
+			) {
+				return Promise.reject(new TypeError('All entries in setBatchPendingPublish must share identical batch intent metadata.'));
+			}
+			const key = indexRecordKey(entry.localPath, entry.profileId);
+			if (seenKeys.has(key)) {
+				return Promise.reject(new TypeError(`Duplicate batch pending entry key "${key}".`));
+			}
+			seenKeys.add(key);
+
+			const remoteLower = entry.pending.remotePath.normalize('NFC').toLowerCase();
+			if (seenRemoteLower.has(remoteLower)) {
+				return Promise.reject(new TypeError(`Duplicate batch pending remotePath "${entry.pending.remotePath}".`));
+			}
+			seenRemoteLower.add(remoteLower);
+		}
+
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			const nextRecords: Record<string, PublicationIndexRecordV2> = { ...index.records };
+
+			for (const entry of entries) {
+				const key = indexRecordKey(entry.localPath, entry.profileId);
+				const existing = index.records[key];
+				if (
+					existing?.pendingPublish !== undefined
+					&& existing.pendingPublish.intentId !== entry.pending.intentId
+				) {
+					throw new Error(
+						`Cannot overwrite unresolved pending publish intent "${existing.pendingPublish.intentId}" for "${entry.localPath}" (${entry.profileId}).`,
+					);
+				}
+				nextRecords[key] = {
+					...entry.baseRecord,
+					lastVerifiedLive: existing ? existing.lastVerifiedLive : entry.baseRecord.lastVerifiedLive,
+					history: existing ? existing.history : entry.baseRecord.history,
+					pendingPublish: entry.pending,
+				};
+			}
+
+			await this.persistIndexInternal({
+				schemaVersion: 2,
+				records: nextRecords,
+			});
+		});
+	}
+
+	public applyBatchPublishResult(
+		expectedIntentId: string,
+		nextRecords: readonly PublicationIndexRecordV2[],
+	): Promise<void> {
+		if (typeof expectedIntentId !== 'string' || expectedIntentId.trim().length === 0) {
+			return Promise.reject(new TypeError('applyBatchPublishResult requires a non-empty expectedIntentId.'));
+		}
+		const rawNextRecords: unknown = nextRecords;
+		if (!Array.isArray(rawNextRecords) || nextRecords.length === 0) {
+			return Promise.reject(new TypeError('applyBatchPublishResult requires at least one record.'));
+		}
+		const first = nextRecords[0];
+		if (!first) {
+			return Promise.reject(new TypeError('applyBatchPublishResult requires at least one record.'));
+		}
+		const sharedProfileId = first.profileId;
+		const seenKeys = new Set<string>();
+		const seenRemoteLower = new Set<string>();
+
+		for (const rec of nextRecords) {
+			if (rec.profileId !== sharedProfileId) {
+				return Promise.reject(new TypeError('All records in applyBatchPublishResult must share the same profileId.'));
+			}
+			if (rec.pendingPublish !== undefined) {
+				return Promise.reject(new TypeError(`Record "${rec.localPath}" still contains pendingPublish.`));
+			}
+			const key = indexRecordKey(rec.localPath, rec.profileId);
+			if (seenKeys.has(key)) {
+				return Promise.reject(new TypeError(`Duplicate record key "${key}" in applyBatchPublishResult.`));
+			}
+			seenKeys.add(key);
+
+			const remoteLower = rec.remotePath.normalize('NFC').toLowerCase();
+			if (seenRemoteLower.has(remoteLower)) {
+				return Promise.reject(new TypeError(`Duplicate remotePath "${rec.remotePath}" in applyBatchPublishResult.`));
+			}
+			seenRemoteLower.add(remoteLower);
+		}
+
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			const matchingCount = Object.values(index.records).filter(
+				(record) => record.profileId === sharedProfileId && record.pendingPublish?.intentId === expectedIntentId,
+			).length;
+			if (matchingCount !== nextRecords.length) {
+				throw new Error(
+					`Batch settlement record count mismatch for intent "${expectedIntentId}": expected ${matchingCount}, received ${nextRecords.length}.`,
+				);
+			}
+			const updatedRecords: Record<string, PublicationIndexRecordV2> = { ...index.records };
+
+			for (const rec of nextRecords) {
+				const key = indexRecordKey(rec.localPath, rec.profileId);
+				const existing = index.records[key];
+				if (!existing || existing.pendingPublish?.intentId !== expectedIntentId) {
+					throw new Error(
+						`Pending publish intent mismatch for "${rec.localPath}" (${rec.profileId}); expected "${expectedIntentId}".`,
+					);
+				}
+				if (
+					existing.pendingPublish.publishMode === 'pr'
+					&& rec.lastPrNumber !== null
+					&& rec.lastMergedBlobSha !== existing.lastMergedBlobSha
+				) {
+					throw new Error(
+						`Cannot advance lastMergedBlobSha for "${rec.localPath}" while pull request #${rec.lastPrNumber} is open.`,
+					);
+				}
+				updatedRecords[key] = rec;
+			}
+
+			await this.persistIndexInternal({
+				schemaVersion: 2,
+				records: updatedRecords,
+			});
+		});
+	}
+
+	public clearBatchPendingPublish(
+		expectedIntentId: string,
+		targets: readonly { readonly localPath: PosixRelativePath; readonly profileId: string }[],
+	): Promise<void> {
+		if (typeof expectedIntentId !== 'string' || expectedIntentId.trim().length === 0) {
+			return Promise.reject(new TypeError('clearBatchPendingPublish requires a non-empty expectedIntentId.'));
+		}
+		const rawTargets: unknown = targets;
+		if (!Array.isArray(rawTargets) || targets.length === 0) {
+			return Promise.reject(new TypeError('clearBatchPendingPublish requires at least one target.'));
+		}
+		const firstTarget = targets[0];
+		if (!firstTarget) {
+			return Promise.reject(new TypeError('clearBatchPendingPublish requires at least one target.'));
+		}
+		const sharedProfileId = firstTarget.profileId;
+		const seenKeys = new Set<string>();
+		for (const target of targets) {
+			if (target.profileId !== sharedProfileId) {
+				return Promise.reject(new TypeError('All targets in clearBatchPendingPublish must share the same profileId.'));
+			}
+			const key = indexRecordKey(target.localPath, target.profileId);
+			if (seenKeys.has(key)) {
+				return Promise.reject(new TypeError(`Duplicate target key "${key}" in clearBatchPendingPublish.`));
+			}
+			seenKeys.add(key);
+		}
+
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			const matchingCount = Object.values(index.records).filter(
+				(record) => record.profileId === sharedProfileId && record.pendingPublish?.intentId === expectedIntentId,
+			).length;
+			if (matchingCount !== targets.length) {
+				throw new Error(
+					`Batch clear record count mismatch for intent "${expectedIntentId}": expected ${matchingCount}, received ${targets.length}.`,
+				);
+			}
+			const updatedRecords: Record<string, PublicationIndexRecordV2> = { ...index.records };
+			const nowIso = this.clock.nowIso();
+
+			for (const target of targets) {
+				const key = indexRecordKey(target.localPath, target.profileId);
+				const existing = index.records[key];
+				if (!existing || existing.pendingPublish?.intentId !== expectedIntentId) {
+					throw new Error(
+						`Pending publish intent mismatch for "${target.localPath}" (${target.profileId}); expected "${expectedIntentId}".`,
+					);
+				}
+				const { pendingPublish: _removed, ...rest } = existing;
+				updatedRecords[key] = {
+					...rest,
+					updatedAt: nowIso,
+				};
+			}
+
+			await this.persistIndexInternal({
+				schemaVersion: 2,
+				records: updatedRecords,
+			});
+		});
+	}
+
+	public getRecordsByPendingIntentId(
+		intentId: string,
+		profileId: string,
+	): Promise<readonly PublicationIndexRecordV2[]> {
+		if (typeof intentId !== 'string' || intentId.trim().length === 0) {
+			return Promise.reject(new TypeError('getRecordsByPendingIntentId requires a non-empty intentId.'));
+		}
+		if (!isValidProfileId(profileId)) {
+			return Promise.reject(new TypeError('getRecordsByPendingIntentId requires a valid profileId.'));
+		}
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			return Object.values(index.records)
+				.filter((record) => record.profileId === profileId && record.pendingPublish?.intentId === intentId)
+				.sort((left, right) => (left.localPath < right.localPath ? -1 : left.localPath > right.localPath ? 1 : 0));
 		});
 	}
 
