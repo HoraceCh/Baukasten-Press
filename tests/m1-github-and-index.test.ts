@@ -24,6 +24,7 @@ import {
 	PublicationIndexService,
 	type IndexStoragePort,
 } from '../src/application/publication-index-service';
+import { ContentPipeline } from '../src/application/content-pipeline';
 import { SiteProfileService } from '../src/application/site-profile-service';
 import type {
 	ClockPort,
@@ -32,6 +33,8 @@ import type {
 	HttpTransportPort,
 	SecretCredentialPort,
 	SiteProfileStorePort,
+	VaultSourcePort,
+	YamlCodecPort,
 } from '../src/application/ports';
 import {
 	deriveReusableRemoteAssetBlobs,
@@ -3014,4 +3017,185 @@ test('BAP-106 F1 & F3: tiered blob timeouts, zero write retries, transport clamp
 	);
 	assert.equal(scheduledMs, 1_000);
 	assert.deepEqual(clearedIds, [77]);
+});
+
+test('BAP-108 / BAP-112 / BAP-113: buildPublishedSlugMap strict eligibility, root stem ambiguity, rekey cleanup, and lookupPublishedUrl multi-match fail-closed', async () => {
+	let primary: string | null = null;
+	let backup: string | null = null;
+	const storage: IndexStoragePort = {
+		readPrimary: async () => primary,
+		readBackup: async () => backup,
+		writeBackup: async (content) => { backup = content; },
+		writePrimary: async (content) => { primary = content; },
+	};
+	const service = new PublicationIndexService(storage, { clock: makeFixedClock() });
+	const profile = makeProfile({ siteBase: '/notes/' });
+
+	// 1. First-time open PR (lastMergedBlobSha: null) is excluded.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/OpenPrOnly.md'),
+		remotePath: asPosixRelativePath('src/content/blog/open-pr-only.md'),
+		lastMergedBlobSha: null,
+		lastSubmittedBlobSha: BLOB_OLD,
+		lastPrNumber: 12,
+		prBranch: 'baukasten/open-pr-only',
+		prHeadSha: COMMIT_PR_HEAD,
+	}));
+
+	// 2. Migrating note with pendingMigration uses merged remotePath, NEVER pendingMigration.targetRemotePath.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/Migrating.md'),
+		remotePath: asPosixRelativePath('src/content/blog/old-mig.md'),
+		lastMergedBlobSha: BLOB_OLD,
+		lastPrNumber: 15,
+		prBranch: 'baukasten/mig',
+		prHeadSha: COMMIT_PR_HEAD,
+		pendingMigration: {
+			targetRemotePath: asPosixRelativePath('src/content/blog/new-mig.md'),
+			oldPathDisposition: 'keep-old',
+			expectedOldRemoteBlobSha: null,
+		},
+	}));
+
+	// 3. Non-.md, dotfile, outside-contentDir records are excluded.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/NotMd.txt'),
+		remotePath: asPosixRelativePath('src/content/blog/not-md.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/.md'),
+		remotePath: asPosixRelativePath('src/content/blog/dot-local.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/Outside.md'),
+		remotePath: asPosixRelativePath('src/content/other/outside.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/DotRemote.md'),
+		remotePath: asPosixRelativePath('src/content/blog/.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/HiddenDir.md'),
+		remotePath: asPosixRelativePath('src/content/blog/.hidden/file.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+
+	// 4. Root-level Shared.md + nested b/Shared.md suppress bare "Shared" while keeping path-qualified & .md keys.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Shared.md'),
+		remotePath: asPosixRelativePath('src/content/blog/root-shared.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('b/Shared.md'),
+		remotePath: asPosixRelativePath('src/content/blog/b-shared.md'),
+		lastMergedBlobSha: BLOB_MERGED,
+	}));
+
+	// 5. Index note URL handling.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/Home.md'),
+		remotePath: asPosixRelativePath('src/content/blog/index.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/Guide.md'),
+		remotePath: asPosixRelativePath('src/content/blog/guide/index.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+
+	// 6. Pending publish intent remotePath is ignored; merged remotePath wins.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/PendingUpdate.md'),
+		remotePath: asPosixRelativePath('src/content/blog/merged-update.md'),
+		lastMergedBlobSha: BLOB_OLD,
+		pendingPublish: {
+			intentId: 'pending-slug-intent',
+			publishMode: 'direct',
+			targetRepo: profile.targetRepo,
+			targetBranch: profile.targetBranch,
+			remotePath: asPosixRelativePath('src/content/blog/pending-target.md'),
+			expectedBlobSha: BLOB_DRIFT,
+			snapshotHash: SHA_SNAP,
+			prBranch: null,
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	}));
+
+	const slugMap = await service.buildPublishedSlugMap(profile);
+	assert.equal(slugMap.get('OpenPrOnly'), undefined);
+	assert.equal(slugMap.get('Migrating'), '/notes/old-mig/');
+	assert.equal(Array.from(slugMap.values()).includes('/notes/new-mig/'), false);
+	assert.equal(slugMap.get('NotMd'), undefined);
+	assert.equal(slugMap.get('Notes/NotMd.txt'), undefined);
+	assert.equal(slugMap.get('Outside'), undefined);
+	assert.equal(slugMap.get('DotRemote'), undefined);
+	assert.equal(slugMap.get('HiddenDir'), undefined);
+	assert.equal(slugMap.get('Shared'), undefined);
+	assert.equal(slugMap.get('Shared.md'), '/notes/root-shared/');
+	assert.equal(slugMap.get('b/Shared'), '/notes/b-shared/');
+	assert.equal(slugMap.get('b/Shared.md'), '/notes/b-shared/');
+	assert.equal(slugMap.get('Home'), '/notes/');
+	assert.equal(slugMap.get('Guide'), '/notes/guide/');
+	assert.equal(slugMap.get('PendingUpdate'), '/notes/merged-update/');
+	assert.equal(Array.from(slugMap.values()).includes('/notes/pending-target/'), false);
+
+	// 7. rekeyOnRename leaves zero stale keys in slug map.
+	await service.rekeyOnRename(
+		asPosixRelativePath('Notes/Migrating.md'),
+		asPosixRelativePath('Notes/Migrating Renamed.md'),
+	);
+	const afterRekey = await service.buildPublishedSlugMap(profile);
+	assert.equal(afterRekey.get('Migrating'), undefined);
+	assert.equal(afterRekey.get('Notes/Migrating'), undefined);
+	assert.equal(afterRekey.get('Notes/Migrating.md'), undefined);
+	assert.equal(afterRekey.get('Migrating Renamed'), '/notes/old-mig/');
+	assert.equal(afterRekey.get('Notes/Migrating Renamed.md'), '/notes/old-mig/');
+
+	// 8. lookupPublishedUrl fails closed on multi-match case-insensitive / NFC-NFD ambiguity.
+	const vault: VaultSourcePort = {
+		getConfigDir: () => `.${'obsidian'}`,
+		findUnsavedViews: () => [],
+		readNote: async () => '---\ntitle: Test\n---\n\nLink [[CAFE]] and [[caf\u00e9]].\n',
+		readAssetBytes: async () => null,
+		exists: async () => false,
+		resolveLinkTarget: () => null,
+	};
+	const yamlCodec: YamlCodecPort = {
+		parse: () => ({ title: 'Test' }),
+		stringify: () => 'title: Test\n',
+	};
+	const pipeline = new ContentPipeline(vault, yamlCodec, makeFixedClock());
+	const ambiguousMap = new Map<string, string>([
+		['cafe', '/notes/cafe-lower/'],
+		['Cafe', '/notes/cafe-title/'],
+	]);
+	const processed = await pipeline.process(
+		{
+			sourcePath: asPosixRelativePath('Notes/Test.md'),
+			rawMarkdown: 'See [[CAFE]] and [[normal]].\n',
+			sourceSha256: SHA_NOTE,
+			capturedAt: T0,
+			assets: [],
+		},
+		profile,
+		{
+			publishedSlugMap: new Map<string, string>([
+				...ambiguousMap.entries(),
+				['Normal', '/notes/normal/'],
+				['Normal.md', '/notes/normal/'],
+			]),
+			existingRecord: null,
+			processedAssetPathsBySource: {},
+			resolveVaultAssetPath: () => null,
+		},
+	);
+	assert.equal(processed.ok, false);
+	assert.ok(processed.diagnostics.some((d) => d.code === 'PRIVATE_WIKILINK' && d.refId === 'wikilink:CAFE'));
+	assert.ok(processed.derivedMarkdown.includes('[normal](/notes/normal/)'));
 });

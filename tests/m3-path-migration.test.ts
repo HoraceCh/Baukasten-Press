@@ -1119,7 +1119,7 @@ test('BAP-112 §2b & §7: batch migration collisions (swap, chain, duplicate old
 	}
 
 	// Unchanged derived body + migrated path is publishable ('ready', not 'unchanged'),
-	// and sibling wikilink still resolves against basePublishedSlugMap (not speculative new slug).
+	// and sibling wikilink now resolves to the planned migrating slug under BAP-113.
 	const unchangedNote = asPosixRelativePath('Notes/LinkSource.md');
 	const unchangedTarget = asPosixRelativePath('Notes/Target.md');
 	const targetOldPath = asPosixRelativePath('src/content/blog/target-old.md');
@@ -1162,8 +1162,8 @@ test('BAP-112 §2b & §7: batch migration collisions (swap, chain, duplicate old
 		assert.equal(targetNote?.classification, 'ready');
 		assert.equal(targetNote?.migration?.oldRemotePath, targetOldPath);
 		assert.equal(targetNote?.migration?.newRemotePath, 'src/content/blog/target-new.md');
-		assert.equal(srcNote?.processedContent?.derivedMarkdown.includes('/notes/target-old/'), true);
-		assert.equal(srcNote?.processedContent?.derivedMarkdown.includes('/notes/target-new/'), false);
+		assert.equal(srcNote?.processedContent?.derivedMarkdown.includes('/notes/target-new/'), true);
+		assert.equal(srcNote?.processedContent?.derivedMarkdown.includes('/notes/target-old/'), false);
 		assert.equal(pathCNew, 'src/content/blog/c-new.md');
 	}
 

@@ -1,13 +1,24 @@
 import {
 	asPosixRelativePath,
 	isContentSha256,
+	isGitBlobSha1,
 	isPosixRelativePath,
 	type ContentSha256,
 	type PosixRelativePath,
 } from './v422-types';
-import { isValidGitBranchName } from '../contracts/v422-security';
+import {
+	hasBidiOrInvisibleChar,
+	isSafeBatchRepoTargetPath,
+	isValidGitBranchName,
+	safeRepoTargetPath,
+	safeVaultContentPath,
+} from '../contracts/v422-security';
+import { isValidSiteBase } from '../contracts/deployment-verification';
 import type { AstroSiteProfileV1 } from '../contracts/site-profile';
-import type { PublicationIndexRecordV1 } from '../contracts/publication-index';
+import type {
+	PublicationIndexRecordV1,
+	PublicationIndexRecordV2,
+} from '../contracts/publication-index';
 
 export function normalizePosixSegments(raw: string): string[] {
 	if (typeof raw !== 'string') {
@@ -305,4 +316,240 @@ export function isValidBatchPrBranch(value: unknown): value is string {
 		&& BATCH_PR_BRANCH_PATTERN.test(value)
 		&& isValidGitBranchName(value)
 	);
+}
+
+const STATIC_CONFIG_DIR_DEFAULT = `.${'obsidian'}`;
+
+export interface PublishedSlugEntry {
+	readonly localPath: PosixRelativePath;
+	readonly remotePath: PosixRelativePath;
+}
+
+function stripMdExtension(filePath: string): string {
+	return filePath.length > 3 && filePath.slice(-3).toLowerCase() === '.md'
+		? filePath.slice(0, -3)
+		: filePath;
+}
+
+function hasNonDotfileMdExtension(filePath: string): boolean {
+	const base = posixBasename(filePath);
+	const dotIndex = base.lastIndexOf('.');
+	return dotIndex > 0 && base.slice(dotIndex).toLowerCase() === '.md';
+}
+
+function normSlugKey(value: string): string {
+	return value.normalize('NFC').toLowerCase();
+}
+
+export function computePublishedNoteUrl(
+	remotePath: PosixRelativePath,
+	contentDir: PosixRelativePath,
+	siteBase: string,
+): string {
+	if (!isValidSiteBase(siteBase) || hasBidiOrInvisibleChar(siteBase)) {
+		throw new TypeError('siteBase must be a valid leading-slash path without bidi, invisible, or traversal characters.');
+	}
+	if (!safeRepoTargetPath(contentDir) || hasBidiOrInvisibleChar(contentDir)) {
+		throw new TypeError('contentDir must be a safe repository relative path without bidi or invisible characters.');
+	}
+	const prefix = `${contentDir}/`;
+	if (
+		!isSafeBatchRepoTargetPath(remotePath)
+		|| hasBidiOrInvisibleChar(remotePath)
+		|| !hasNonDotfileMdExtension(remotePath)
+		|| !remotePath.startsWith(prefix)
+		|| remotePath.length <= prefix.length
+	) {
+		throw new TypeError('remotePath must be a safe non-dotfile Markdown file strictly inside contentDir.');
+	}
+
+	const relative = remotePath.slice(prefix.length);
+	let slugPart = stripMdExtension(relative);
+	if (slugPart.toLowerCase() === 'index') {
+		slugPart = '';
+	} else if (slugPart.toLowerCase().endsWith('/index')) {
+		slugPart = slugPart.slice(0, -'/index'.length);
+	}
+
+	let encodedSlug = '';
+	if (slugPart.length > 0) {
+		const encodedSegments: string[] = [];
+		for (const segment of slugPart.split('/')) {
+			if (segment.length === 0 || segment === '.' || segment === '..') {
+				throw new TypeError('Published note URL slug contains an empty or traversal segment.');
+			}
+			encodedSegments.push(
+				encodeURIComponent(segment).replace(
+					/[!'()*]/g,
+					(ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+				),
+			);
+		}
+		encodedSlug = encodedSegments.join('/');
+	}
+
+	const cleanBase = siteBase === '/' ? '' : siteBase.replace(/\/+$/, '');
+	const url = encodedSlug.length === 0
+		? (cleanBase === '' ? '/' : `${cleanBase}/`)
+		: `${cleanBase}/${encodedSlug}/`;
+	if (
+		!url.startsWith('/')
+		|| url.startsWith('//')
+		|| /\s/.test(url)
+		|| /[()<>\\"?#]/.test(url)
+		|| hasBidiOrInvisibleChar(url)
+	) {
+		throw new TypeError('Computed published note URL failed safety invariants.');
+	}
+	return url;
+}
+
+export function isEligiblePublishedSlugRecord(
+	record: PublicationIndexRecordV2,
+	profile: AstroSiteProfileV1,
+	staticConfigDir: string = STATIC_CONFIG_DIR_DEFAULT,
+): boolean {
+	if (
+		record.profileId !== profile.profileId
+		|| record.targetRepo !== profile.targetRepo
+		|| record.targetBranch !== profile.targetBranch
+		|| record.lastMergedBlobSha === null
+		|| !isGitBlobSha1(record.lastMergedBlobSha)
+	) {
+		return false;
+	}
+	if (
+		!safeRepoTargetPath(profile.contentDir)
+		|| hasBidiOrInvisibleChar(profile.contentDir)
+		|| !isValidSiteBase(profile.siteBase)
+		|| hasBidiOrInvisibleChar(profile.siteBase)
+	) {
+		return false;
+	}
+	if (
+		!safeVaultContentPath(record.localPath, staticConfigDir)
+		|| hasBidiOrInvisibleChar(record.localPath)
+		|| !hasNonDotfileMdExtension(record.localPath)
+	) {
+		return false;
+	}
+	const contentPrefix = `${profile.contentDir}/`;
+	if (
+		!isSafeBatchRepoTargetPath(record.remotePath)
+		|| hasBidiOrInvisibleChar(record.remotePath)
+		|| !hasNonDotfileMdExtension(record.remotePath)
+		|| !record.remotePath.startsWith(contentPrefix)
+		|| record.remotePath.length <= contentPrefix.length
+	) {
+		return false;
+	}
+	return true;
+}
+
+export function buildPublishedSlugMapFromEntries(
+	profile: AstroSiteProfileV1,
+	entries: readonly PublishedSlugEntry[],
+): Map<string, string> {
+	const slugMap = new Map<string, string>();
+	if (
+		!safeRepoTargetPath(profile.contentDir)
+		|| hasBidiOrInvisibleChar(profile.contentDir)
+		|| !isValidSiteBase(profile.siteBase)
+		|| hasBidiOrInvisibleChar(profile.siteBase)
+	) {
+		return slugMap;
+	}
+
+	const contentPrefix = `${profile.contentDir}/`;
+	const validEntries: Array<{
+		readonly localPath: PosixRelativePath;
+		readonly localPathKey: string;
+		readonly localWithoutExt: string;
+		readonly localWithoutExtKey: string;
+		readonly stem: string;
+		readonly stemKey: string;
+		readonly memberId: string;
+		readonly url: string;
+	}> = [];
+
+	for (const entry of entries) {
+		if (
+			hasBidiOrInvisibleChar(entry.localPath)
+			|| hasBidiOrInvisibleChar(entry.remotePath)
+			|| !isSafeBatchRepoTargetPath(entry.remotePath)
+			|| !hasNonDotfileMdExtension(entry.localPath)
+			|| !hasNonDotfileMdExtension(entry.remotePath)
+			|| !entry.remotePath.startsWith(contentPrefix)
+			|| entry.remotePath.length <= contentPrefix.length
+		) {
+			continue;
+		}
+		let url: string;
+		try {
+			url = computePublishedNoteUrl(entry.remotePath, profile.contentDir, profile.siteBase);
+		} catch {
+			continue;
+		}
+		const localWithoutExt = stripMdExtension(entry.localPath);
+		const stem = stripMdExtension(posixBasename(entry.localPath));
+		validEntries.push({
+			localPath: entry.localPath,
+			localPathKey: normSlugKey(entry.localPath),
+			localWithoutExt,
+			localWithoutExtKey: normSlugKey(localWithoutExt),
+			stem,
+			stemKey: normSlugKey(stem),
+			memberId: `${entry.localPath}\0${url}`,
+			url,
+		});
+	}
+
+	const localPathBuckets = new Map<string, Set<string>>();
+	const localWithoutExtBuckets = new Map<string, Set<string>>();
+	const stemBuckets = new Map<string, Set<string>>();
+
+	const addToBucket = (buckets: Map<string, Set<string>>, key: string, member: string): void => {
+		let set = buckets.get(key);
+		if (!set) {
+			set = new Set<string>();
+			buckets.set(key, set);
+		}
+		set.add(member);
+	};
+
+	for (const item of validEntries) {
+		addToBucket(localPathBuckets, item.localPathKey, item.memberId);
+		addToBucket(localWithoutExtBuckets, item.localWithoutExtKey, item.memberId);
+		addToBucket(stemBuckets, item.stemKey, item.memberId);
+	}
+
+	const emittedLowerKeys = new Set<string>();
+	const setIfNoCiCollision = (key: string, url: string): void => {
+		const keyLower = normSlugKey(key);
+		if (!slugMap.has(key) && !emittedLowerKeys.has(keyLower)) {
+			slugMap.set(key, url);
+			emittedLowerKeys.add(keyLower);
+		}
+	};
+
+	for (const item of validEntries) {
+		if (localPathBuckets.get(item.localPathKey)?.size === 1) {
+			setIfNoCiCollision(item.localPath, item.url);
+		}
+		const isRootNote = !item.localPath.includes('/');
+		if (
+			localWithoutExtBuckets.get(item.localWithoutExtKey)?.size === 1
+			&& (!isRootNote || stemBuckets.get(item.stemKey)?.size === 1)
+		) {
+			setIfNoCiCollision(item.localWithoutExt, item.url);
+		}
+	}
+
+	for (const item of validEntries) {
+		if (stemBuckets.get(item.stemKey)?.size === 1) {
+			setIfNoCiCollision(item.stem, item.url);
+		}
+	}
+
+	return slugMap;
 }

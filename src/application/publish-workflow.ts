@@ -56,6 +56,7 @@ import {
 	MAX_BATCH_TOTAL_MARKDOWN_BYTES,
 	MAX_BATCH_TOTAL_MEDIA_BYTES,
 	MAX_BATCH_TOTAL_UPLOAD_BYTES,
+	hasBidiOrInvisibleChar,
 	isSafeBatchRepoTargetPath,
 	isSafeDeletableMarkdownPath,
 	isSafeHttpsUrl,
@@ -71,9 +72,14 @@ import {
 	type PublishConfirmationSession,
 } from '../contracts/v422-security';
 import {
+	buildPublishedSlugMapFromEntries,
+	computePublishedNoteUrl,
 	deriveDefaultBatchPrBranch,
 	deriveDefaultPrBranch,
+	isEligiblePublishedSlugRecord,
+	posixBasename,
 	posixJoin,
+	type PublishedSlugEntry,
 } from '../domain/astro-paths';
 import {
 	asIsoUtcTimestamp,
@@ -419,6 +425,9 @@ export interface BatchPreparedNote {
 	readonly rawBytes: number;
 	readonly derivedBytes: number;
 	readonly migration: PreparedPathMigration | null;
+	readonly intraBatchLinkCount?: number;
+	readonly blockedByExcludedBatchLink?: boolean;
+	readonly resolvedLegacyBaseLocalPaths?: readonly PosixRelativePath[];
 }
 
 export interface BatchPreparedSummary {
@@ -445,6 +454,7 @@ export interface BatchPreparedReview {
 	readonly notes: readonly BatchPreparedNote[];
 	readonly summary: BatchPreparedSummary;
 	readonly advisories: readonly PreflightDiagnosticItem[];
+	readonly baseSlugMapSnapshot: ReadonlyMap<string, string>;
 }
 
 export interface BatchConfirmationSummary {
@@ -479,6 +489,7 @@ export interface BatchConfirmationSummary {
 	readonly defaultCommitMessage: string;
 	readonly defaultPrTitle: string;
 	readonly deploymentTruthNotice: string;
+	readonly baseSlugMapSnapshot: ReadonlyMap<string, string>;
 }
 
 export interface BatchCompletedOutcome {
@@ -745,6 +756,66 @@ function sortDeletePins(pins: readonly PublishConfirmationDeletePin[]): PublishC
 }
 
 const batchTextEncoder = new TextEncoder();
+
+function normSlugLookupKey(value: string): string {
+	return value.normalize('NFC').toLowerCase();
+}
+
+function stripMdExt(value: string): string {
+	return value.length > 3 && value.slice(-3).toLowerCase() === '.md'
+		? value.slice(0, -3)
+		: value;
+}
+
+function hasNonDotfileMdExt(value: string): boolean {
+	const base = posixBasename(value);
+	const dotIndex = base.lastIndexOf('.');
+	return dotIndex > 0 && base.slice(dotIndex).toLowerCase() === '.md';
+}
+
+function slugMapsEqual(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
+	if (a.size !== b.size) {
+		return false;
+	}
+	for (const [key, value] of a.entries()) {
+		if (!b.has(key) || b.get(key) !== value) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function buildTargetToLocalPathsIndex(
+	entries: readonly { readonly localPath: PosixRelativePath }[],
+): ReadonlyMap<string, readonly PosixRelativePath[]> {
+	const map = new Map<string, PosixRelativePath[]>();
+	const add = (rawKey: string, localPath: PosixRelativePath): void => {
+		const k = normSlugLookupKey(rawKey);
+		const list = map.get(k);
+		if (list) {
+			if (!list.includes(localPath)) {
+				list.push(localPath);
+			}
+		} else {
+			map.set(k, [localPath]);
+		}
+	};
+	for (const entry of entries) {
+		add(entry.localPath, entry.localPath);
+		add(stripMdExt(entry.localPath), entry.localPath);
+		add(posixBasename(entry.localPath), entry.localPath);
+		add(stripMdExt(posixBasename(entry.localPath)), entry.localPath);
+	}
+	return map;
+}
+
+function extractWikilinkNoteTarget(refId: string): string {
+	const inner = refId.startsWith('wikilink:') ? refId.slice('wikilink:'.length) : refId;
+	const pipeIdx = inner.indexOf('|');
+	const targetPart = (pipeIdx === -1 ? inner : inner.slice(0, pipeIdx)).trim();
+	const hashIdx = targetPart.indexOf('#');
+	return (hashIdx === -1 ? targetPart : targetPart.slice(0, hashIdx)).trim();
+}
 
 const AMBIGUOUS_BATCH_CONFLICT_REASONS: ReadonlySet<string> = new Set([
 	'MERGE_COMMIT_UNREACHABLE',
@@ -1316,16 +1387,110 @@ export class PublishWorkflowCoordinator {
 	}
 
 	protected resolveBatchSlugMap(
-		_profile: AstroSiteProfileV1,
+		profile: AstroSiteProfileV1,
 		basePublishedSlugMap: ReadonlyMap<string, string>,
-		_plannedNotes: readonly {
+		plannedNotes: readonly {
 			readonly localPath: PosixRelativePath;
 			readonly targetPath: PosixRelativePath;
 			readonly slug: string;
 		}[],
+		baseEligibleEntries?: readonly PublishedSlugEntry[],
 	): ReadonlyMap<string, string> {
-		// Slice 2 strictly keeps basePublishedSlugMap (lastMergedBlobSha !== null only); zero speculative sibling links.
-		return basePublishedSlugMap;
+		if (baseEligibleEntries !== undefined) {
+			const groupedBase = new Map<string, PublishedSlugEntry[]>();
+			for (const entry of baseEligibleEntries) {
+				const key = normSlugLookupKey(entry.localPath);
+				const list = groupedBase.get(key);
+				if (list) {
+					list.push(entry);
+				} else {
+					groupedBase.set(key, [entry]);
+				}
+			}
+			const poisonedBaseKeys = new Set<string>();
+			const poisonedBaseEntries: PublishedSlugEntry[] = [];
+			const byLocalKey = new Map<string, PublishedSlugEntry>();
+			for (const [key, group] of groupedBase.entries()) {
+				const distinctMembers = new Set(group.map((entry) => `${entry.localPath}\0${entry.remotePath}`));
+				if (distinctMembers.size >= 2) {
+					poisonedBaseKeys.add(key);
+					poisonedBaseEntries.push(...group);
+				} else if (group[0] !== undefined) {
+					byLocalKey.set(key, group[0]);
+				}
+			}
+
+			const contentPrefix = `${profile.contentDir}/`;
+			const extraPoisonedEntries: PublishedSlugEntry[] = [];
+			for (const planned of plannedNotes) {
+				if (
+					hasBidiOrInvisibleChar(planned.localPath)
+					|| hasBidiOrInvisibleChar(planned.targetPath)
+					|| !isSafeBatchRepoTargetPath(planned.targetPath)
+					|| !hasNonDotfileMdExt(planned.localPath)
+					|| !hasNonDotfileMdExt(planned.targetPath)
+					|| !planned.targetPath.startsWith(contentPrefix)
+					|| planned.targetPath.length <= contentPrefix.length
+				) {
+					continue;
+				}
+				const key = normSlugLookupKey(planned.localPath);
+				const nextEntry: PublishedSlugEntry = {
+					localPath: planned.localPath,
+					remotePath: planned.targetPath,
+				};
+				if (poisonedBaseKeys.has(key)) {
+					extraPoisonedEntries.push(nextEntry);
+				} else {
+					byLocalKey.set(key, nextEntry);
+				}
+			}
+
+			const mergedEntries: PublishedSlugEntry[] = [
+				...poisonedBaseEntries,
+				...extraPoisonedEntries,
+				...byLocalKey.values(),
+			];
+			return buildPublishedSlugMapFromEntries(profile, mergedEntries);
+		}
+
+		// Legacy fallback when baseEligibleEntries is omitted: merge base + overlay fail-closed on NFC-lowercase collisions.
+		const overlayMap = buildPublishedSlugMapFromEntries(
+			profile,
+			plannedNotes.map((note) => ({
+				localPath: note.localPath,
+				remotePath: note.targetPath,
+			})),
+		);
+		const buckets = new Map<string, { readonly members: Set<string>; readonly urls: Set<string>; firstKey: string; firstUrl: string }>();
+		const recordEntry = (key: string, url: string): void => {
+			const norm = normSlugLookupKey(key);
+			const existing = buckets.get(norm);
+			if (existing) {
+				existing.members.add(`${key}\0${url}`);
+				existing.urls.add(url);
+			} else {
+				buckets.set(norm, {
+					members: new Set([`${key}\0${url}`]),
+					urls: new Set([url]),
+					firstKey: key,
+					firstUrl: url,
+				});
+			}
+		};
+		for (const [key, url] of basePublishedSlugMap.entries()) {
+			recordEntry(key, url);
+		}
+		for (const [key, url] of overlayMap.entries()) {
+			recordEntry(key, url);
+		}
+		const merged = new Map<string, string>();
+		for (const bucket of buckets.values()) {
+			if (bucket.members.size === 1 && bucket.urls.size === 1) {
+				merged.set(bucket.firstKey, bucket.firstUrl);
+			}
+		}
+		return merged;
 	}
 
 	public clearObservationsForProfile(profileId: string): void {
@@ -5444,7 +5609,28 @@ export class PublishWorkflowCoordinator {
 		});
 
 		try {
-			const basePublishedSlugMap = await this.deps.indexService.buildPublishedSlugMap(profile);
+			const computeBaseEligibleEntries = (
+				records: Readonly<Record<string, PublicationIndexRecordV2>>,
+			): readonly PublishedSlugEntry[] => Object.values(records)
+				.filter((record) => isEligiblePublishedSlugRecord(record, profile))
+				.map((record) => ({
+					localPath: record.localPath,
+					remotePath: record.remotePath,
+				}));
+
+			let baseEligibleEntries = computeBaseEligibleEntries(batchIndexRecords);
+			let basePublishedSlugMap: ReadonlyMap<string, string> = buildPublishedSlugMapFromEntries(
+				profile,
+				baseEligibleEntries,
+			);
+			const contentPrefix = `${profile.contentDir}/`;
+			const isValidBatchNoteTarget = (candidate: string): candidate is PosixRelativePath => (
+				isSafeBatchRepoTargetPath(candidate)
+				&& !hasBidiOrInvisibleChar(candidate)
+				&& hasNonDotfileMdExt(candidate)
+				&& candidate.startsWith(contentPrefix)
+				&& candidate.length > contentPrefix.length
+			);
 
 			interface PassOneEntry {
 				readonly localPath: PosixRelativePath;
@@ -5524,12 +5710,12 @@ export class PublishWorkflowCoordinator {
 					if (targetPathRes.ok) {
 						slug = targetPathRes.slug;
 						const rawTargetPath: string = targetPathRes.targetPath;
-						if (!isSafeBatchRepoTargetPath(rawTargetPath)) {
+						if (!isValidBatchNoteTarget(rawTargetPath)) {
 							diagnostics.push({
 								source: 'config',
 								code: 'UNSAFE_TARGET_PATH',
 								severity: 'blocking',
-								message: `Derived target note path "${rawTargetPath}" is outside allowed batch repository paths.`,
+								message: `Derived target note path "${stripBidiAndControlChars(rawTargetPath)}" is outside allowed batch repository paths.`,
 							});
 						} else {
 							targetNotePath = targetPathRes.targetPath;
@@ -5576,36 +5762,41 @@ export class PublishWorkflowCoordinator {
 				}
 			}
 
-			const plannedNotes = passOne
-				.filter((entry): entry is PassOneEntry & { readonly targetNotePath: PosixRelativePath; readonly slug: string } => (
-					entry.targetNotePath !== null && entry.slug !== null
-				))
-				.map((entry) => ({
-					localPath: entry.localPath,
-					targetPath: entry.targetNotePath,
-					slug: entry.slug,
-				}));
-			const batchSlugMap = this.resolveBatchSlugMap(profile, basePublishedSlugMap, plannedNotes);
-
-			interface PassTwoEntry {
+			interface BatchWorkEntry {
 				readonly localPath: PosixRelativePath;
 				readonly targetNotePath: PosixRelativePath | null;
 				readonly slug: string | null;
+				readonly inS0: boolean;
 				existingRecord: PublicationIndexRecordV2 | null;
 				snapshot: PublishSnapshot | null;
 				processedContent: ProcessedContentResult | null;
 				processedAssets: GitPublishAssetEntry[];
+				assetPathsBySource: Readonly<Record<string, PosixRelativePath>>;
 				deduplicatedAssetPaths: PosixRelativePath[];
 				reusableAssetPaths: PosixRelativePath[];
-				diagnostics: PreflightDiagnosticItem[];
+				baseDiagnostics: PreflightDiagnosticItem[];
+				contentDiagnostics: PreflightDiagnosticItem[];
+				batchLocalDiagnostics: PreflightDiagnosticItem[];
+				phase2BatchDiagnostics: PreflightDiagnosticItem[];
+				syncDiagnostics: PreflightDiagnosticItem[];
 				rawBytes: number;
 				derivedBytes: number;
 				localBlocked: boolean;
+				remoteBlocked: boolean;
+				demotedFromConflict: boolean;
+				remoteSync: RemoteSyncStatus | null;
+				initialClassification: BatchNoteClassification;
+				finalClassification: BatchNoteClassification | null;
+				conflictReason: string | null;
+				openPrAdvisory: string | null;
+				syncAdvisory: string | null;
+				preparedMigration: PreparedPathMigration | null;
+				intraBatchLinkCount: number;
+				resolvedLegacyBaseLocalPaths: PosixRelativePath[];
 			}
 
-			const passTwo: PassTwoEntry[] = [];
+			const entries: BatchWorkEntry[] = [];
 			let totalAssetReads = 0;
-			let totalMarkdownBytes = 0;
 			let rotatedImageCount = 0;
 			interface CachedAssetEntry {
 				readonly assetSha256: ContentSha256;
@@ -5619,28 +5810,46 @@ export class PublishWorkflowCoordinator {
 			}
 			const assetCacheBySourceAndSha = new Map<string, CachedAssetEntry>();
 
+			// Pass 2 (Media): run MediaPipeline.processAssets() at most ONCE per unique (vaultPath, assetSha256).
 			for (const p1 of passOne) {
 				if (this.batchPreflightCancelled) {
 					return this.emitBatch({ kind: 'idle' });
 				}
 
-				const diagnostics = [...p1.diagnostics];
-				const p1Blocked = diagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required');
-				if (p1Blocked || p1.manifest === null) {
-					passTwo.push({
+				const baseDiagnostics = [...p1.diagnostics];
+				const p1Blocked = baseDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required');
+				if (p1Blocked || p1.manifest === null || p1.targetNotePath === null || p1.slug === null) {
+					entries.push({
 						localPath: p1.localPath,
 						targetNotePath: p1.targetNotePath,
 						slug: p1.slug,
+						inS0: false,
 						existingRecord: p1.existingRecord,
 						snapshot: null,
 						processedContent: null,
 						processedAssets: [],
+						assetPathsBySource: {},
 						deduplicatedAssetPaths: [],
 						reusableAssetPaths: [],
-						diagnostics,
+						baseDiagnostics,
+						contentDiagnostics: [],
+						batchLocalDiagnostics: [],
+						phase2BatchDiagnostics: [],
+						syncDiagnostics: [],
 						rawBytes: p1.rawBytes,
 						derivedBytes: 0,
 						localBlocked: true,
+						remoteBlocked: false,
+						demotedFromConflict: false,
+						remoteSync: null,
+						initialClassification: 'blocked',
+						finalClassification: 'blocked',
+						conflictReason: null,
+						openPrAdvisory: null,
+						syncAdvisory: null,
+						preparedMigration: null,
+						intraBatchLinkCount: 0,
+						resolvedLegacyBaseLocalPaths: [],
 					});
 					continue;
 				}
@@ -5649,476 +5858,659 @@ export class PublishWorkflowCoordinator {
 				const assetPathsBySource: Record<string, PosixRelativePath> = {};
 				const assetPins: SnapshotAssetPin[] = [];
 
-				if (p1.slug !== null && p1.targetNotePath !== null) {
-					const targetAssetDir = posixJoin(profile.assetsDir, p1.slug);
-					const rawTargetAssetDir: string = targetAssetDir;
-					if (!isSafeBatchRepoTargetPath(rawTargetAssetDir)) {
-						diagnostics.push({
-							source: 'config',
-							code: 'UNSAFE_TARGET_PATH',
-							severity: 'blocking',
-							message: `Derived asset target directory "${rawTargetAssetDir}" is outside allowed batch repository paths.`,
-						});
-					} else {
-						for (const assetPath of p1.manifest.assetPaths) {
-							if (this.batchPreflightCancelled) {
-								return this.emitBatch({ kind: 'idle' });
-							}
-							totalAssetReads += 1;
-							if (totalAssetReads > MAX_BATCH_ASSET_READS) {
-								diagnostics.push({
+				const targetAssetDir = posixJoin(profile.assetsDir, p1.slug);
+				const rawTargetAssetDir: string = targetAssetDir;
+				if (!isSafeBatchRepoTargetPath(rawTargetAssetDir)) {
+					baseDiagnostics.push({
+						source: 'config',
+						code: 'UNSAFE_TARGET_PATH',
+						severity: 'blocking',
+						message: `Derived asset target directory "${stripBidiAndControlChars(rawTargetAssetDir)}" is outside allowed batch repository paths.`,
+					});
+				} else {
+					for (const assetPath of p1.manifest.assetPaths) {
+						if (this.batchPreflightCancelled) {
+							return this.emitBatch({ kind: 'idle' });
+						}
+						totalAssetReads += 1;
+						if (totalAssetReads > MAX_BATCH_ASSET_READS) {
+							baseDiagnostics.push({
+								source: 'media',
+								code: 'BATCH_ASSET_READ_LIMIT_EXCEEDED',
+								severity: 'blocking',
+								vaultPath: assetPath,
+								message: `Batch exceeded the ${MAX_BATCH_ASSET_READS} asset read ceiling.`,
+							});
+							break;
+						}
+						const rawAssetBytes = await this.deps.vault.readAssetBytes(assetPath);
+						if (rawAssetBytes === null) {
+							continue;
+						}
+						const assetSha256 = await sha256Bytes(rawAssetBytes);
+						assetPins.push(Object.freeze({ vaultPath: assetPath, assetSha256 }));
+						const cacheKey = `${assetPath}::${assetSha256}`;
+						const cached = assetCacheBySourceAndSha.get(cacheKey);
+						if (cached) {
+							const targetRepoPath = posixJoin(targetAssetDir, cached.fileName);
+							const rawTargetRepoPath: string = targetRepoPath;
+							if (!isSafeBatchRepoTargetPath(rawTargetRepoPath)) {
+								baseDiagnostics.push({
 									source: 'media',
-									code: 'BATCH_ASSET_READ_LIMIT_EXCEEDED',
+									code: 'UNSAFE_TARGET_PATH',
 									severity: 'blocking',
 									vaultPath: assetPath,
-									message: `Batch exceeded the ${MAX_BATCH_ASSET_READS} asset read ceiling.`,
+									message: `Derived asset path "${stripBidiAndControlChars(rawTargetRepoPath)}" is invalid or hidden.`,
 								});
-								break;
+							} else {
+								processedAssets.push({
+									sourceVaultPath: assetPath,
+									targetRepoPath,
+									outputBytes: cached.outputBytes,
+									outputSha256: cached.outputSha256,
+									gitBlobSha1: cached.gitBlobSha1,
+									transformKind: cached.transformKind,
+									iccRetained: cached.iccRetained,
+								});
+								assetPathsBySource[assetPath] = targetRepoPath;
+								baseDiagnostics.push(...mapMediaDiagnostics(cached.mediaDiagnostics));
 							}
-							const rawAssetBytes = await this.deps.vault.readAssetBytes(assetPath);
-							if (rawAssetBytes === null) {
-								continue;
-							}
-							const assetSha256 = await sha256Bytes(rawAssetBytes);
-							assetPins.push(Object.freeze({ vaultPath: assetPath, assetSha256 }));
-							const cacheKey = `${assetPath}::${assetSha256}`;
-							const cached = assetCacheBySourceAndSha.get(cacheKey);
-							if (cached) {
-								const targetRepoPath = posixJoin(targetAssetDir, cached.fileName);
-								const rawTargetRepoPath: string = targetRepoPath;
-								if (!isSafeBatchRepoTargetPath(rawTargetRepoPath)) {
-									diagnostics.push({
-										source: 'media',
-										code: 'UNSAFE_TARGET_PATH',
-										severity: 'blocking',
-										vaultPath: assetPath,
-										message: `Derived asset path "${rawTargetRepoPath}" is invalid or hidden.`,
-									});
-								} else {
-									processedAssets.push({
-										sourceVaultPath: assetPath,
-										targetRepoPath,
-										outputBytes: cached.outputBytes,
-										outputSha256: cached.outputSha256,
-										gitBlobSha1: cached.gitBlobSha1,
-										transformKind: cached.transformKind,
-										iccRetained: cached.iccRetained,
-									});
-									assetPathsBySource[assetPath] = targetRepoPath;
-									diagnostics.push(...mapMediaDiagnostics(cached.mediaDiagnostics));
-								}
-								continue;
-							}
+							continue;
+						}
 
-							const mediaResult = await this.deps.mediaPipeline.processAssets(
-								[{ vaultPath: assetPath, bytes: rawAssetBytes, assetSha256 }],
-								targetAssetDir,
-							);
-							diagnostics.push(...mapMediaDiagnostics(mediaResult.diagnostics));
-							const produced = mediaResult.assets[0];
-							if (produced) {
-								if (produced.transformKind === 'oriented-srgb-reencode') {
-									rotatedImageCount += 1;
-									if (rotatedImageCount > MAX_BATCH_ROTATED_IMAGES) {
-										diagnostics.push({
-											source: 'media',
-											code: 'BATCH_ROTATION_LIMIT_EXCEEDED',
-											severity: 'blocking',
-											vaultPath: assetPath,
-											message: `Batch exceeded the limit of ${MAX_BATCH_ROTATED_IMAGES} upright-rotated images.`,
-										});
-										continue;
-									}
-								}
-								const rawProducedPath: string = produced.targetRepoPath;
-								if (!isSafeBatchRepoTargetPath(rawProducedPath)) {
-									diagnostics.push({
+						const mediaResult = await this.deps.mediaPipeline.processAssets(
+							[{ vaultPath: assetPath, bytes: rawAssetBytes, assetSha256 }],
+							targetAssetDir,
+						);
+						baseDiagnostics.push(...mapMediaDiagnostics(mediaResult.diagnostics));
+						const produced = mediaResult.assets[0];
+						if (produced) {
+							if (produced.transformKind === 'oriented-srgb-reencode') {
+								rotatedImageCount += 1;
+								if (rotatedImageCount > MAX_BATCH_ROTATED_IMAGES) {
+									baseDiagnostics.push({
 										source: 'media',
-										code: 'UNSAFE_TARGET_PATH',
+										code: 'BATCH_ROTATION_LIMIT_EXCEEDED',
 										severity: 'blocking',
 										vaultPath: assetPath,
-										message: `Derived asset path "${rawProducedPath}" is invalid or hidden.`,
+										message: `Batch exceeded the limit of ${MAX_BATCH_ROTATED_IMAGES} upright-rotated images.`,
 									});
 									continue;
 								}
-								const segments = produced.targetRepoPath.split('/');
-								const fileName = segments[segments.length - 1] ?? '';
-								if (mediaResult.ok && fileName.length > 0) {
-									assetCacheBySourceAndSha.set(cacheKey, {
-										assetSha256,
-										outputBytes: produced.outputBytes,
-										outputSha256: produced.outputSha256,
-										gitBlobSha1: produced.gitBlobSha1,
-										transformKind: produced.transformKind,
-										iccRetained: produced.iccRetained,
-										fileName,
-										mediaDiagnostics: mediaResult.diagnostics,
-									});
-								}
-								processedAssets.push(produced);
-								assetPathsBySource[assetPath] = produced.targetRepoPath;
 							}
+							const rawProducedPath: string = produced.targetRepoPath;
+							if (!isSafeBatchRepoTargetPath(rawProducedPath)) {
+								baseDiagnostics.push({
+									source: 'media',
+									code: 'UNSAFE_TARGET_PATH',
+									severity: 'blocking',
+									vaultPath: assetPath,
+									message: `Derived asset path "${stripBidiAndControlChars(rawProducedPath)}" is invalid or hidden.`,
+								});
+								continue;
+							}
+							const segments = produced.targetRepoPath.split('/');
+							const fileName = segments[segments.length - 1] ?? '';
+							if (mediaResult.ok && fileName.length > 0) {
+								assetCacheBySourceAndSha.set(cacheKey, {
+									assetSha256,
+									outputBytes: produced.outputBytes,
+									outputSha256: produced.outputSha256,
+									gitBlobSha1: produced.gitBlobSha1,
+									transformKind: produced.transformKind,
+									iccRetained: produced.iccRetained,
+									fileName,
+									mediaDiagnostics: mediaResult.diagnostics,
+								});
+							}
+							processedAssets.push(produced);
+							assetPathsBySource[assetPath] = produced.targetRepoPath;
 						}
 					}
 				}
 
 				const snapshot = this.deps.contentPipeline.finalizeSnapshotWithAssetPins(p1.manifest, assetPins);
-				const processedContent = await this.deps.contentPipeline.process(snapshot, profile, {
-					publishedSlugMap: batchSlugMap,
-					existingRecord: p1.existingRecord,
-					processedAssetPathsBySource: assetPathsBySource,
-					resolveVaultAssetPath: (linkTarget, fromPath) => this.deps.vault.resolveLinkTarget(linkTarget, fromPath),
-				});
-				diagnostics.push(...mapContentDiagnostics(processedContent.diagnostics));
+				const baseBlocked = baseDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required');
 
-				const derivedBytes = batchTextEncoder.encode(processedContent.derivedMarkdown).byteLength;
-				if (derivedBytes > MAX_BATCH_NOTE_BYTES) {
-					diagnostics.push({
+				entries.push({
+					localPath: p1.localPath,
+					targetNotePath: p1.targetNotePath,
+					slug: p1.slug,
+					inS0: !baseBlocked,
+					existingRecord: p1.existingRecord,
+					snapshot,
+					processedContent: null,
+					processedAssets,
+					assetPathsBySource,
+					deduplicatedAssetPaths: [],
+					reusableAssetPaths: [],
+					baseDiagnostics,
+					contentDiagnostics: [],
+					batchLocalDiagnostics: [],
+					phase2BatchDiagnostics: [],
+					syncDiagnostics: [],
+					rawBytes: p1.rawBytes,
+					derivedBytes: 0,
+					localBlocked: baseBlocked,
+					remoteBlocked: false,
+					demotedFromConflict: false,
+					remoteSync: null,
+					initialClassification: 'blocked',
+					finalClassification: null,
+					conflictReason: null,
+					openPrAdvisory: null,
+					syncAdvisory: null,
+					preparedMigration: null,
+					intraBatchLinkCount: 0,
+					resolvedLegacyBaseLocalPaths: [],
+				});
+			}
+
+			const initialCandidates = entries.filter((entry) => entry.inS0);
+			const initialCandidateTargetIndex = buildTargetToLocalPathsIndex(initialCandidates);
+
+			const buildTelemetryContext = (
+				activeEntries: readonly BatchWorkEntry[],
+				baseEntries: readonly PublishedSlugEntry[],
+			) => {
+				const activeSet = new Set<PosixRelativePath>();
+				const activeUrlByLocalPath = new Map<PosixRelativePath, string>();
+				const baseEligibleUrlByLocalPath = new Map<PosixRelativePath, string>();
+				const indexInputs: Array<{ readonly localPath: PosixRelativePath }> = [];
+
+				for (const baseEntry of baseEntries) {
+					try {
+						const url = computePublishedNoteUrl(baseEntry.remotePath, profile.contentDir, profile.siteBase);
+						baseEligibleUrlByLocalPath.set(baseEntry.localPath, url);
+						activeUrlByLocalPath.set(baseEntry.localPath, url);
+						indexInputs.push({ localPath: baseEntry.localPath });
+					} catch {
+						// Invalid base entries are excluded by buildPublishedSlugMapFromEntries.
+					}
+				}
+				for (const active of activeEntries) {
+					if (active.targetNotePath === null) {
+						continue;
+					}
+					try {
+						const url = computePublishedNoteUrl(active.targetNotePath, profile.contentDir, profile.siteBase);
+						activeSet.add(active.localPath);
+						activeUrlByLocalPath.set(active.localPath, url);
+						indexInputs.push({ localPath: active.localPath });
+					} catch {
+						// Invalid planned entries are excluded.
+					}
+				}
+				return {
+					activeSet,
+					activeUrlByLocalPath,
+					baseEligibleUrlByLocalPath,
+					targetIndex: buildTargetToLocalPathsIndex(indexInputs),
+				};
+			};
+
+			const processEntryWithSlugMap = async (
+				entry: BatchWorkEntry,
+				effectiveSlugMap: ReadonlyMap<string, string>,
+				telemetry: ReturnType<typeof buildTelemetryContext>,
+			): Promise<void> => {
+				if (entry.snapshot === null) {
+					return;
+				}
+				let intraBatchLinkCount = 0;
+				const resolvedLegacyBaseSet = new Set<PosixRelativePath>();
+				const processedContent = await this.deps.contentPipeline.process(entry.snapshot, profile, {
+					publishedSlugMap: effectiveSlugMap,
+					existingRecord: entry.existingRecord,
+					processedAssetPathsBySource: entry.assetPathsBySource,
+					resolveVaultAssetPath: (linkTarget, fromPath) => this.deps.vault.resolveLinkTarget(linkTarget, fromPath),
+					onResolvedPublishedLink: (noteTarget, resolvedUrl) => {
+						const candidates = telemetry.targetIndex.get(normSlugLookupKey(noteTarget));
+						if (!candidates || candidates.length === 0) {
+							return;
+						}
+						const matches = candidates.filter(
+							(lp) => telemetry.activeUrlByLocalPath.get(lp) === resolvedUrl,
+						);
+						if (matches.length !== 1) {
+							return;
+						}
+						const matchedLocalPath = matches[0];
+						if (matchedLocalPath === undefined) {
+							return;
+						}
+						if (telemetry.activeSet.has(matchedLocalPath)) {
+							intraBatchLinkCount += 1;
+						} else if (telemetry.baseEligibleUrlByLocalPath.get(matchedLocalPath) === resolvedUrl) {
+							resolvedLegacyBaseSet.add(matchedLocalPath);
+						}
+					},
+				});
+
+				entry.processedContent = processedContent;
+				entry.contentDiagnostics = mapContentDiagnostics(processedContent.diagnostics);
+				entry.derivedBytes = batchTextEncoder.encode(processedContent.derivedMarkdown).byteLength;
+				entry.intraBatchLinkCount = intraBatchLinkCount;
+				entry.resolvedLegacyBaseLocalPaths = Array.from(resolvedLegacyBaseSet).sort((left, right) => (
+					left < right ? -1 : left > right ? 1 : 0
+				));
+
+				if (entry.derivedBytes > MAX_BATCH_NOTE_BYTES) {
+					entry.contentDiagnostics.push({
 						source: 'content',
 						code: 'NOTE_TOO_LARGE',
 						severity: 'blocking',
-						message: `Derived Markdown exceeds the ${MAX_BATCH_NOTE_BYTES} byte batch note size limit (${derivedBytes} bytes).`,
+						message: `Derived Markdown exceeds the ${MAX_BATCH_NOTE_BYTES} byte batch note size limit (${entry.derivedBytes} bytes).`,
 					});
 				}
-				const targetNotePath = isSafeBatchRepoTargetPath(processedContent.targetNotePath)
-					? processedContent.targetNotePath
-					: p1.targetNotePath;
+				const derivedTarget: string = processedContent.targetNotePath;
+				if (!isValidBatchNoteTarget(derivedTarget) || derivedTarget !== entry.targetNotePath) {
+					entry.contentDiagnostics.push({
+						source: 'config',
+						code: 'UNSAFE_TARGET_PATH',
+						severity: 'blocking',
+						message: `Derived target note path "${stripBidiAndControlChars(derivedTarget)}" failed batch path validation.`,
+					});
+				}
+			};
 
-				let localBlocked = diagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required');
-				if (!localBlocked) {
-					if (totalMarkdownBytes + derivedBytes > MAX_BATCH_TOTAL_MARKDOWN_BYTES) {
-						diagnostics.push({
+			// Phase 1: Local monotone fixed-point loop over S_0 (<= MAX_BATCH_NOTES + 1 iterations).
+			let phase1Converged = false;
+			let includedAssetPaths = new Set<PosixRelativePath>();
+			let claimedOldByOtherPendingSet = new Set<string>();
+			let finalEffectiveSlugMap: ReadonlyMap<string, string> = basePublishedSlugMap;
+
+			for (let iter = 0; iter <= MAX_BATCH_NOTES; iter += 1) {
+				if (this.batchPreflightCancelled) {
+					return this.emitBatch({ kind: 'idle' });
+				}
+
+				const activeLocal = entries.filter(
+					(entry): entry is BatchWorkEntry & {
+						readonly targetNotePath: PosixRelativePath;
+						readonly slug: string;
+						readonly snapshot: PublishSnapshot;
+					} => (
+						!entry.localBlocked
+						&& entry.targetNotePath !== null
+						&& entry.slug !== null
+						&& entry.snapshot !== null
+					),
+				);
+				const plannedLocal = activeLocal.map((entry) => ({
+					localPath: entry.localPath,
+					targetPath: entry.targetNotePath,
+					slug: entry.slug,
+				}));
+				const effectiveSlugMap = this.resolveBatchSlugMap(
+					profile,
+					basePublishedSlugMap,
+					plannedLocal,
+					baseEligibleEntries,
+				);
+				finalEffectiveSlugMap = effectiveSlugMap;
+				const telemetry = buildTelemetryContext(activeLocal, baseEligibleEntries);
+
+				let droppedThisPass = 0;
+				for (const entry of activeLocal) {
+					if (this.batchPreflightCancelled) {
+						return this.emitBatch({ kind: 'idle' });
+					}
+					entry.batchLocalDiagnostics = [];
+					entry.deduplicatedAssetPaths = [];
+					await processEntryWithSlugMap(entry, effectiveSlugMap, telemetry);
+
+					if (entry.contentDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required')) {
+						entry.localBlocked = true;
+						droppedThisPass += 1;
+					}
+				}
+
+				// Batch-wide local markdown byte ceiling over surviving notes
+				let totalMarkdownBytes = 0;
+				for (const entry of activeLocal) {
+					if (entry.localBlocked) {
+						continue;
+					}
+					if (totalMarkdownBytes + entry.derivedBytes > MAX_BATCH_TOTAL_MARKDOWN_BYTES) {
+						entry.batchLocalDiagnostics.push({
 							source: 'content',
 							code: 'BATCH_MARKDOWN_LIMIT_EXCEEDED',
 							severity: 'blocking',
 							message: `Including this note exceeds the ${MAX_BATCH_TOTAL_MARKDOWN_BYTES} byte batch Markdown limit.`,
 						});
-						localBlocked = true;
+						entry.localBlocked = true;
+						droppedThisPass += 1;
 					} else {
-						totalMarkdownBytes += derivedBytes;
+						totalMarkdownBytes += entry.derivedBytes;
 					}
 				}
 
-				passTwo.push({
-					localPath: p1.localPath,
-					targetNotePath,
-					slug: processedContent.slug,
-					existingRecord: p1.existingRecord,
-					snapshot,
-					processedContent,
-					processedAssets,
-					deduplicatedAssetPaths: [],
-					reusableAssetPaths: [],
-					diagnostics,
-					rawBytes: p1.rawBytes,
-					derivedBytes,
-					localBlocked,
-				});
-			}
+				// Intra-batch path collisions (note-vs-asset, asset-vs-asset, directory prefixes) across surviving notes.
+				const survivors = activeLocal.filter((entry) => !entry.localBlocked);
+				const notePathOwners = new Map<string, BatchWorkEntry[]>();
+				const assetPathOwners = new Map<string, Array<{ readonly owner: BatchWorkEntry; readonly asset: GitPublishAssetEntry }>>();
+				const dirPrefixSet = new Set<string>();
+				const allPathEntries: Array<{ readonly lower: string; readonly raw: string; readonly owner: BatchWorkEntry }> = [];
 
-			// Intra-batch path collisions (note-vs-asset, asset-vs-asset, directory prefixes) across surviving notes.
-			const survivors = passTwo.filter((entry) => !entry.localBlocked && entry.targetNotePath !== null);
-			const notePathOwners = new Map<string, PassTwoEntry[]>();
-			const assetPathOwners = new Map<string, Array<{ readonly owner: PassTwoEntry; readonly asset: GitPublishAssetEntry }>>();
-			const dirPrefixSet = new Set<string>();
-			const allPathEntries: Array<{ readonly lower: string; readonly raw: string; readonly owner: PassTwoEntry }> = [];
-
-			for (const entry of survivors) {
-				if (!entry.targetNotePath) {
-					continue;
-				}
-				const noteLower = entry.targetNotePath.normalize('NFC').toLowerCase();
-				const existingNotes = notePathOwners.get(noteLower);
-				if (existingNotes) {
-					existingNotes.push(entry);
-				} else {
-					notePathOwners.set(noteLower, [entry]);
-				}
-				allPathEntries.push({ lower: noteLower, raw: entry.targetNotePath, owner: entry });
-				const noteSegments = noteLower.split('/');
-				for (let index = 1; index < noteSegments.length; index += 1) {
-					dirPrefixSet.add(noteSegments.slice(0, index).join('/'));
-				}
-
-				for (const asset of entry.processedAssets) {
-					const assetLower = asset.targetRepoPath.normalize('NFC').toLowerCase();
-					const existingAssets = assetPathOwners.get(assetLower);
-					if (existingAssets) {
-						existingAssets.push({ owner: entry, asset });
+				for (const entry of survivors) {
+					const noteLower = entry.targetNotePath.normalize('NFC').toLowerCase();
+					const existingNotes = notePathOwners.get(noteLower);
+					if (existingNotes) {
+						existingNotes.push(entry);
 					} else {
-						assetPathOwners.set(assetLower, [{ owner: entry, asset }]);
+						notePathOwners.set(noteLower, [entry]);
 					}
-					allPathEntries.push({ lower: assetLower, raw: asset.targetRepoPath, owner: entry });
-					const assetSegments = assetLower.split('/');
-					for (let index = 1; index < assetSegments.length; index += 1) {
-						dirPrefixSet.add(assetSegments.slice(0, index).join('/'));
+					allPathEntries.push({ lower: noteLower, raw: entry.targetNotePath, owner: entry });
+					const noteSegments = noteLower.split('/');
+					for (let index = 1; index < noteSegments.length; index += 1) {
+						dirPrefixSet.add(noteSegments.slice(0, index).join('/'));
 					}
-				}
-			}
 
-			// Note vs asset collisions
-			for (const [assetLower, owners] of assetPathOwners.entries()) {
-				const collidingNotes = notePathOwners.get(assetLower);
-				if (collidingNotes) {
-					for (const noteOwner of collidingNotes) {
-						noteOwner.diagnostics.push({
-							source: 'content',
-							code: 'BATCH_NOTE_ASSET_COLLISION',
-							severity: 'blocking',
-							message: `Note target path "${noteOwner.targetNotePath ?? ''}" collides with a processed asset path in this batch.`,
-						});
-						noteOwner.localBlocked = true;
-					}
-					for (const item of owners) {
-						item.owner.diagnostics.push({
-							source: 'media',
-							code: 'BATCH_NOTE_ASSET_COLLISION',
-							severity: 'blocking',
-							vaultPath: item.asset.sourceVaultPath,
-							message: `Asset target path "${item.asset.targetRepoPath}" collides with a note target path in this batch.`,
-						});
-						item.owner.localBlocked = true;
-					}
-				}
-			}
-
-			// Asset vs asset dedup (exact path + identical digests) or collision block
-			for (const owners of assetPathOwners.values()) {
-				if (owners.length <= 1) {
-					continue;
-				}
-				const first = owners[0];
-				if (!first) {
-					continue;
-				}
-				const allIdentical = owners.every(
-					(item) => item.asset.targetRepoPath === first.asset.targetRepoPath
-						&& item.asset.outputSha256 === first.asset.outputSha256
-						&& item.asset.gitBlobSha1 === first.asset.gitBlobSha1,
-				);
-				if (allIdentical) {
-					for (let index = 1; index < owners.length; index += 1) {
-						const dup = owners[index];
-						if (dup && !dup.owner.deduplicatedAssetPaths.includes(dup.asset.targetRepoPath)) {
-							dup.owner.deduplicatedAssetPaths.push(dup.asset.targetRepoPath);
+					for (const asset of entry.processedAssets) {
+						const assetLower = asset.targetRepoPath.normalize('NFC').toLowerCase();
+						const existingAssets = assetPathOwners.get(assetLower);
+						if (existingAssets) {
+							existingAssets.push({ owner: entry, asset });
+						} else {
+							assetPathOwners.set(assetLower, [{ owner: entry, asset }]);
+						}
+						allPathEntries.push({ lower: assetLower, raw: asset.targetRepoPath, owner: entry });
+						const assetSegments = assetLower.split('/');
+						for (let index = 1; index < assetSegments.length; index += 1) {
+							dirPrefixSet.add(assetSegments.slice(0, index).join('/'));
 						}
 					}
-				} else {
-					for (const item of owners) {
-						item.owner.diagnostics.push({
-							source: 'media',
-							code: 'BATCH_ASSET_COLLISION',
-							severity: 'blocking',
-							vaultPath: item.asset.sourceVaultPath,
-							message: `Asset target path "${item.asset.targetRepoPath}" collides with a different asset digest or casing in this batch.`,
-						});
-						item.owner.localBlocked = true;
-					}
 				}
-			}
 
-			// File vs directory prefix collisions
-			for (const pathEntry of allPathEntries) {
-				if (dirPrefixSet.has(pathEntry.lower)) {
-					pathEntry.owner.diagnostics.push({
-						source: 'content',
-						code: 'BATCH_DIRECTORY_PREFIX_COLLISION',
-						severity: 'blocking',
-						message: `Target path "${pathEntry.raw}" collides with a directory prefix of another file in this batch.`,
-					});
-					pathEntry.owner.localBlocked = true;
-				}
-			}
-
-			// File count & total media bytes ceilings across remaining survivors
-			const includedAssetPaths = new Set<PosixRelativePath>();
-			let survivingNoteCount = 0;
-			let runningMediaBytes = 0;
-			for (const entry of passTwo) {
-				if (entry.localBlocked || entry.targetNotePath === null) {
-					continue;
-				}
-				const newAssets = entry.processedAssets.filter((asset) => !includedAssetPaths.has(asset.targetRepoPath));
-				const addedMediaBytes = newAssets.reduce((sum, asset) => sum + asset.outputBytes.byteLength, 0);
-				if (survivingNoteCount + 1 + includedAssetPaths.size + newAssets.length > MAX_BATCH_TOTAL_FILES) {
-					entry.diagnostics.push({
-						source: 'media',
-						code: 'BATCH_FILE_LIMIT_EXCEEDED',
-						severity: 'blocking',
-						message: `Including this note exceeds the ${MAX_BATCH_TOTAL_FILES} total files per batch limit.`,
-					});
-					entry.localBlocked = true;
-					continue;
-				}
-				if (runningMediaBytes + addedMediaBytes > MAX_BATCH_TOTAL_MEDIA_BYTES) {
-					entry.diagnostics.push({
-						source: 'media',
-						code: 'BATCH_MEDIA_LIMIT_EXCEEDED',
-						severity: 'blocking',
-						message: `Including this note exceeds the ${MAX_BATCH_TOTAL_MEDIA_BYTES} byte batch media limit.`,
-					});
-					entry.localBlocked = true;
-					continue;
-				}
-				survivingNoteCount += 1;
-				runningMediaBytes += addedMediaBytes;
-				for (const asset of newAssets) {
-					includedAssetPaths.add(asset.targetRepoPath);
-				}
-			}
-
-			// Cross-note migration path collision check (swap / chain / duplicate / asset / dir-prefix)
-			const migratingSurvivors = passTwo.filter(
-				(entry): entry is PassTwoEntry & {
-					readonly targetNotePath: PosixRelativePath;
-					readonly processedContent: ProcessedContentResult;
-					readonly existingRecord: PublicationIndexRecordV2;
-				} => (
-					!entry.localBlocked
-					&& entry.targetNotePath !== null
-					&& entry.processedContent !== null
-					&& entry.existingRecord !== null
-					&& entry.processedContent.migration !== null
-				),
-			);
-			const claimedOldByOtherPendingSet = new Set<string>();
-			if (migratingSurvivors.length > 0) {
-				const survivingOwners = passTwo.filter((entry) => !entry.localBlocked && entry.targetNotePath !== null);
-				const targetAndAssetLowerOwners = new Map<string, PassTwoEntry[]>();
-				const targetAndAssetDirPrefixes = new Map<string, PassTwoEntry[]>();
-				const addOwner = (map: Map<string, PassTwoEntry[]>, key: string, owner: PassTwoEntry): void => {
-					const list = map.get(key);
-					if (list) {
-						if (!list.includes(owner)) {
-							list.push(owner);
-						}
-					} else {
-						map.set(key, [owner]);
+				const markBatchLocalBlocked = (target: BatchWorkEntry): void => {
+					if (!target.localBlocked) {
+						target.localBlocked = true;
+						droppedThisPass += 1;
 					}
 				};
 
-				for (const owner of survivingOwners) {
-					if (owner.targetNotePath !== null) {
+				// Note vs asset collisions
+				for (const [assetLower, owners] of assetPathOwners.entries()) {
+					const collidingNotes = notePathOwners.get(assetLower);
+					if (collidingNotes) {
+						for (const noteOwner of collidingNotes) {
+							noteOwner.batchLocalDiagnostics.push({
+								source: 'content',
+								code: 'BATCH_NOTE_ASSET_COLLISION',
+								severity: 'blocking',
+								message: `Note target path "${noteOwner.targetNotePath ?? ''}" collides with a processed asset path in this batch.`,
+							});
+							markBatchLocalBlocked(noteOwner);
+						}
+						for (const item of owners) {
+							item.owner.batchLocalDiagnostics.push({
+								source: 'media',
+								code: 'BATCH_NOTE_ASSET_COLLISION',
+								severity: 'blocking',
+								vaultPath: item.asset.sourceVaultPath,
+								message: `Asset target path "${item.asset.targetRepoPath}" collides with a note target path in this batch.`,
+							});
+							markBatchLocalBlocked(item.owner);
+						}
+					}
+				}
+
+				// Asset vs asset dedup (exact path + identical digests) or collision block
+				for (const owners of assetPathOwners.values()) {
+					if (owners.length <= 1) {
+						continue;
+					}
+					const first = owners[0];
+					if (!first) {
+						continue;
+					}
+					const allIdentical = owners.every(
+						(item) => item.asset.targetRepoPath === first.asset.targetRepoPath
+							&& item.asset.outputSha256 === first.asset.outputSha256
+							&& item.asset.gitBlobSha1 === first.asset.gitBlobSha1,
+					);
+					if (allIdentical) {
+						for (let index = 1; index < owners.length; index += 1) {
+							const dup = owners[index];
+							if (dup && !dup.owner.deduplicatedAssetPaths.includes(dup.asset.targetRepoPath)) {
+								dup.owner.deduplicatedAssetPaths.push(dup.asset.targetRepoPath);
+							}
+						}
+					} else {
+						for (const item of owners) {
+							item.owner.batchLocalDiagnostics.push({
+								source: 'media',
+								code: 'BATCH_ASSET_COLLISION',
+								severity: 'blocking',
+								vaultPath: item.asset.sourceVaultPath,
+								message: `Asset target path "${item.asset.targetRepoPath}" collides with a different asset digest or casing in this batch.`,
+							});
+							markBatchLocalBlocked(item.owner);
+						}
+					}
+				}
+
+				// File vs directory prefix collisions
+				for (const pathEntry of allPathEntries) {
+					if (dirPrefixSet.has(pathEntry.lower)) {
+						pathEntry.owner.batchLocalDiagnostics.push({
+							source: 'content',
+							code: 'BATCH_DIRECTORY_PREFIX_COLLISION',
+							severity: 'blocking',
+							message: `Target path "${pathEntry.raw}" collides with a directory prefix of another file in this batch.`,
+						});
+						markBatchLocalBlocked(pathEntry.owner);
+					}
+				}
+
+				// File count & total media bytes ceilings across remaining survivors
+				const passIncludedAssets = new Set<PosixRelativePath>();
+				let survivingNoteCount = 0;
+				let runningMediaBytes = 0;
+				for (const entry of activeLocal) {
+					if (entry.localBlocked) {
+						continue;
+					}
+					const newAssets = entry.processedAssets.filter((asset) => !passIncludedAssets.has(asset.targetRepoPath));
+					const addedMediaBytes = newAssets.reduce((sum, asset) => sum + asset.outputBytes.byteLength, 0);
+					if (survivingNoteCount + 1 + passIncludedAssets.size + newAssets.length > MAX_BATCH_TOTAL_FILES) {
+						entry.batchLocalDiagnostics.push({
+							source: 'media',
+							code: 'BATCH_FILE_LIMIT_EXCEEDED',
+							severity: 'blocking',
+							message: `Including this note exceeds the ${MAX_BATCH_TOTAL_FILES} total files per batch limit.`,
+						});
+						markBatchLocalBlocked(entry);
+						continue;
+					}
+					if (runningMediaBytes + addedMediaBytes > MAX_BATCH_TOTAL_MEDIA_BYTES) {
+						entry.batchLocalDiagnostics.push({
+							source: 'media',
+							code: 'BATCH_MEDIA_LIMIT_EXCEEDED',
+							severity: 'blocking',
+							message: `Including this note exceeds the ${MAX_BATCH_TOTAL_MEDIA_BYTES} byte batch media limit.`,
+						});
+						markBatchLocalBlocked(entry);
+						continue;
+					}
+					survivingNoteCount += 1;
+					runningMediaBytes += addedMediaBytes;
+					for (const asset of newAssets) {
+						passIncludedAssets.add(asset.targetRepoPath);
+					}
+				}
+
+				// Cross-note migration path collision check (swap / chain / duplicate / asset / dir-prefix)
+				const migratingSurvivors = activeLocal.filter(
+					(entry): entry is BatchWorkEntry & {
+						readonly targetNotePath: PosixRelativePath;
+						readonly slug: string;
+						readonly snapshot: PublishSnapshot;
+						readonly processedContent: ProcessedContentResult;
+						readonly existingRecord: PublicationIndexRecordV2;
+					} => (
+						!entry.localBlocked
+						&& entry.processedContent !== null
+						&& entry.existingRecord !== null
+						&& entry.processedContent.migration !== null
+					),
+				);
+				const passClaimedOldByOtherPendingSet = new Set<string>();
+				if (migratingSurvivors.length > 0) {
+					const survivingOwners = activeLocal.filter((entry) => !entry.localBlocked);
+					const targetAndAssetLowerOwners = new Map<string, BatchWorkEntry[]>();
+					const targetAndAssetDirPrefixes = new Map<string, BatchWorkEntry[]>();
+					const addOwner = (map: Map<string, BatchWorkEntry[]>, key: string, owner: BatchWorkEntry): void => {
+						const list = map.get(key);
+						if (list) {
+							if (!list.includes(owner)) {
+								list.push(owner);
+							}
+						} else {
+							map.set(key, [owner]);
+						}
+					};
+
+					for (const owner of survivingOwners) {
 						const tLower = owner.targetNotePath.normalize('NFC').toLowerCase();
 						addOwner(targetAndAssetLowerOwners, tLower, owner);
 						const segs = tLower.split('/');
 						for (let i = 1; i < segs.length; i += 1) {
 							addOwner(targetAndAssetDirPrefixes, segs.slice(0, i).join('/'), owner);
 						}
-					}
-					for (const asset of owner.processedAssets) {
-						const aLower = asset.targetRepoPath.normalize('NFC').toLowerCase();
-						addOwner(targetAndAssetLowerOwners, aLower, owner);
-						const segs = aLower.split('/');
-						for (let i = 1; i < segs.length; i += 1) {
-							addOwner(targetAndAssetDirPrefixes, segs.slice(0, i).join('/'), owner);
-						}
-					}
-				}
-
-				const oldPathLowerOwners = new Map<string, PassTwoEntry[]>();
-				for (const migEntry of migratingSurvivors) {
-					const oldPath = migEntry.existingRecord.remotePath;
-					const oldLower = oldPath.normalize('NFC').toLowerCase();
-					addOwner(oldPathLowerOwners, oldLower, migEntry);
-
-					const writeOwners = targetAndAssetLowerOwners.get(oldLower) ?? [];
-					const prefixOwners = targetAndAssetDirPrefixes.get(oldLower) ?? [];
-					const oldSegs = oldLower.split('/');
-					const oldAncestors: PassTwoEntry[] = [];
-					for (let i = 1; i < oldSegs.length; i += 1) {
-						const anc = oldSegs.slice(0, i).join('/');
-						for (const o of targetAndAssetLowerOwners.get(anc) ?? []) {
-							if (!oldAncestors.includes(o)) {
-								oldAncestors.push(o);
+						for (const asset of owner.processedAssets) {
+							const aLower = asset.targetRepoPath.normalize('NFC').toLowerCase();
+							addOwner(targetAndAssetLowerOwners, aLower, owner);
+							const aSegs = aLower.split('/');
+							for (let i = 1; i < aSegs.length; i += 1) {
+								addOwner(targetAndAssetDirPrefixes, aSegs.slice(0, i).join('/'), owner);
 							}
 						}
 					}
-					const collidingWithOld = [...writeOwners, ...prefixOwners, ...oldAncestors];
-					if (collidingWithOld.length > 0) {
-						const msg = `Migration source path "${stripBidiAndControlChars(oldPath)}" collides with another target note, asset, or directory prefix in this batch.`;
-						migEntry.diagnostics.push({
-							source: 'content',
-							code: 'BATCH_MIGRATION_PATH_COLLISION',
-							severity: 'blocking',
-							message: msg,
-						});
-						migEntry.localBlocked = true;
-						for (const other of collidingWithOld) {
-							if (other !== migEntry) {
-								other.diagnostics.push({
-									source: 'content',
-									code: 'BATCH_MIGRATION_PATH_COLLISION',
-									severity: 'blocking',
-									message: msg,
-								});
-								other.localBlocked = true;
+
+					const oldPathLowerOwners = new Map<string, BatchWorkEntry[]>();
+					for (const migEntry of migratingSurvivors) {
+						const oldPath = migEntry.existingRecord.remotePath;
+						const oldLower = oldPath.normalize('NFC').toLowerCase();
+						addOwner(oldPathLowerOwners, oldLower, migEntry);
+
+						const writeOwners = targetAndAssetLowerOwners.get(oldLower) ?? [];
+						const prefixOwners = targetAndAssetDirPrefixes.get(oldLower) ?? [];
+						const oldSegs = oldLower.split('/');
+						const oldAncestors: BatchWorkEntry[] = [];
+						for (let i = 1; i < oldSegs.length; i += 1) {
+							const anc = oldSegs.slice(0, i).join('/');
+							for (const o of targetAndAssetLowerOwners.get(anc) ?? []) {
+								if (!oldAncestors.includes(o)) {
+									oldAncestors.push(o);
+								}
 							}
 						}
-					}
-				}
-
-				for (const [oldLower, owners] of oldPathLowerOwners.entries()) {
-					if (owners.length > 1) {
-						const msg = `Multiple notes in this batch migrate from the same remote path "${stripBidiAndControlChars(oldLower)}".`;
-						for (const owner of owners) {
-							owner.diagnostics.push({
+						const collidingWithOld = [...writeOwners, ...prefixOwners, ...oldAncestors];
+						if (collidingWithOld.length > 0) {
+							const msg = `Migration source path "${stripBidiAndControlChars(oldPath)}" collides with another target note, asset, or directory prefix in this batch.`;
+							migEntry.batchLocalDiagnostics.push({
 								source: 'content',
 								code: 'BATCH_MIGRATION_PATH_COLLISION',
 								severity: 'blocking',
 								message: msg,
 							});
-							owner.localBlocked = true;
+							markBatchLocalBlocked(migEntry);
+							for (const other of collidingWithOld) {
+								if (other !== migEntry) {
+									other.batchLocalDiagnostics.push({
+										source: 'content',
+										code: 'BATCH_MIGRATION_PATH_COLLISION',
+										severity: 'blocking',
+										message: msg,
+									});
+									markBatchLocalBlocked(other);
+								}
+							}
+						}
+					}
+
+					for (const [oldLower, owners] of oldPathLowerOwners.entries()) {
+						if (owners.length > 1) {
+							const msg = `Multiple notes in this batch migrate from the same remote path "${stripBidiAndControlChars(oldLower)}".`;
+							for (const owner of owners) {
+								owner.batchLocalDiagnostics.push({
+									source: 'content',
+									code: 'BATCH_MIGRATION_PATH_COLLISION',
+									severity: 'blocking',
+									message: msg,
+								});
+								markBatchLocalBlocked(owner);
+							}
+						}
+					}
+
+					// Cross-record claim check across the full local index
+					const allRecords = Object.values(batchIndexRecords);
+					for (const migEntry of migratingSurvivors) {
+						if (migEntry.localBlocked) {
+							continue;
+						}
+						const newLower = migEntry.targetNotePath.normalize('NFC').toLowerCase();
+						const oldLower = migEntry.existingRecord.remotePath.normalize('NFC').toLowerCase();
+						for (const other of allRecords) {
+							if (
+								other.profileId !== profile.profileId
+								|| other.targetRepo !== profile.targetRepo
+								|| other.targetBranch !== profile.targetBranch
+								|| other.localPath === migEntry.localPath
+							) {
+								continue;
+							}
+							const otherIsActive = other.lastMergedBlobSha !== null
+								|| other.lastPrNumber !== null
+								|| other.pendingPublish !== undefined;
+							const otherRemoteLower = other.remotePath.normalize('NFC').toLowerCase();
+							const otherPendingTargetLower = other.pendingMigration?.targetRemotePath.normalize('NFC').toLowerCase();
+							const otherPendingPublishLower = other.pendingPublish?.remotePath.normalize('NFC').toLowerCase();
+							if (
+								(otherIsActive && otherRemoteLower === newLower)
+								|| otherPendingTargetLower === newLower
+								|| otherPendingPublishLower === newLower
+							) {
+								migEntry.batchLocalDiagnostics.push({
+									source: 'sync',
+									code: 'MIGRATION_TARGET_CLAIMED_BY_OTHER_NOTE',
+									severity: 'blocking',
+									message: `Target path "${stripBidiAndControlChars(migEntry.targetNotePath)}" is already tracked or pending for another note ("${stripBidiAndControlChars(other.localPath)}").`,
+								});
+								markBatchLocalBlocked(migEntry);
+								break;
+							}
+							if (otherPendingTargetLower === oldLower || otherPendingPublishLower === oldLower) {
+								passClaimedOldByOtherPendingSet.add(migEntry.localPath);
+							}
 						}
 					}
 				}
 
-				// Cross-record claim check across the full local index
-				const allRecords = Object.values(batchIndexRecords);
-				for (const migEntry of migratingSurvivors) {
-					if (migEntry.localBlocked) {
-						continue;
-					}
-					const newLower = migEntry.targetNotePath.normalize('NFC').toLowerCase();
-					const oldLower = migEntry.existingRecord.remotePath.normalize('NFC').toLowerCase();
-					for (const other of allRecords) {
-						if (
-							other.profileId !== profile.profileId
-							|| other.targetRepo !== profile.targetRepo
-							|| other.targetBranch !== profile.targetBranch
-							|| other.localPath === migEntry.localPath
-						) {
-							continue;
-						}
-						const otherIsActive = other.lastMergedBlobSha !== null
-							|| other.lastPrNumber !== null
-							|| other.pendingPublish !== undefined;
-						const otherRemoteLower = other.remotePath.normalize('NFC').toLowerCase();
-						const otherPendingTargetLower = other.pendingMigration?.targetRemotePath.normalize('NFC').toLowerCase();
-						const otherPendingPublishLower = other.pendingPublish?.remotePath.normalize('NFC').toLowerCase();
-						if (
-							(otherIsActive && otherRemoteLower === newLower)
-							|| otherPendingTargetLower === newLower
-							|| otherPendingPublishLower === newLower
-						) {
-							migEntry.diagnostics.push({
-								source: 'sync',
-								code: 'MIGRATION_TARGET_CLAIMED_BY_OTHER_NOTE',
-								severity: 'blocking',
-								message: `Target path "${stripBidiAndControlChars(migEntry.targetNotePath)}" is already tracked or pending for another note ("${stripBidiAndControlChars(other.localPath)}").`,
-							});
-							migEntry.localBlocked = true;
-							break;
-						}
-						if (otherPendingTargetLower === oldLower || otherPendingPublishLower === oldLower) {
-							claimedOldByOtherPendingSet.add(migEntry.localPath);
-						}
-					}
+				includedAssetPaths = passIncludedAssets;
+				claimedOldByOtherPendingSet = passClaimedOldByOtherPendingSet;
+
+				if (droppedThisPass === 0) {
+					phase1Converged = true;
+					break;
 				}
 			}
 
-			const syncCandidates = passTwo.filter(
-				(entry): entry is PassTwoEntry & { readonly targetNotePath: PosixRelativePath; readonly processedContent: ProcessedContentResult } => (
+			if (!phase1Converged) {
+				return this.emitBatch({
+					kind: 'error',
+					summary: 'Batch cross-note link resolution did not converge within the allowed passes.',
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: false,
+				});
+			}
+
+			// Single remote sync pass over surviving S_local notes.
+			const syncCandidates = entries.filter(
+				(entry): entry is BatchWorkEntry & { readonly targetNotePath: PosixRelativePath; readonly processedContent: ProcessedContentResult } => (
 					!entry.localBlocked && entry.targetNotePath !== null && entry.processedContent !== null
 				),
 			);
@@ -6181,16 +6573,18 @@ export class PublishWorkflowCoordinator {
 				}
 			}
 
-			const preparedNotes: BatchPreparedNote[] = [];
-			const batchAdvisories: PreflightDiagnosticItem[] = [];
+			let baselineRefreshed = false;
+			const updatedIndexRecords: Record<string, PublicationIndexRecordV2> = { ...batchIndexRecords };
 
-			for (const entry of passTwo) {
+			for (const entry of entries) {
 				const syncData = remoteSyncByLocal.get(entry.localPath);
-				let remoteSync: RemoteSyncStatus | null = syncData?.remoteSync ?? null;
+				const remoteSync: RemoteSyncStatus | null = syncData?.remoteSync ?? null;
+				entry.remoteSync = remoteSync;
 				let syncAdvisory: string | null = null;
 				let openPrAdvisory: string | null = null;
 				let conflictReason: string | null = null;
 				let classification: BatchNoteClassification = 'blocked';
+				let remoteBlocked = false;
 				let effectiveRecord = entry.existingRecord;
 
 				if (remoteSync && 'recoveredBaseline' in remoteSync && remoteSync.recoveredBaseline !== undefined) {
@@ -6273,8 +6667,11 @@ export class PublishWorkflowCoordinator {
 					};
 					await this.deps.indexService.upsertRecord(recordWithHistory);
 					effectiveRecord = recordWithHistory;
+					entry.existingRecord = recordWithHistory;
+					updatedIndexRecords[indexRecordKey(recordWithHistory.localPath, recordWithHistory.profileId)] = recordWithHistory;
+					baselineRefreshed = true;
 					syncAdvisory = `${rb.advisoryMessage}${migrationAdvisorySuffix}`;
-					entry.diagnostics.push({
+					entry.syncDiagnostics.push({
 						source: 'sync',
 						code: rb.kind === 'pr-merged' ? 'PR_MERGED_BASELINE_UPDATED' : 'PR_CLOSED_TRACKING_CLEARED',
 						severity: 'advisory',
@@ -6309,43 +6706,45 @@ export class PublishWorkflowCoordinator {
 						exceedsFileCap: false,
 					});
 				}
+				entry.preparedMigration = preparedMigration;
 
 				if (!entry.localBlocked && entry.processedContent !== null && remoteSync !== null) {
 					if (remoteSync.kind === 'reconciliation-required') {
-						entry.diagnostics.push({
+						entry.syncDiagnostics.push({
 							source: 'sync',
 							code: 'PENDING_PUBLISH_UNRESOLVED',
 							severity: 'blocking',
 							message: remoteSync.reason,
 						});
 						classification = 'blocked';
+						remoteBlocked = true;
 					} else if (remoteSync.kind === 'empty-repository' && profile.publishMode === 'pr') {
-						entry.diagnostics.push({
+						entry.syncDiagnostics.push({
 							source: 'sync',
 							code: 'EMPTY_REPOSITORY_PR_UNSUPPORTED',
 							severity: 'blocking',
 							message: 'Target branch does not exist on GitHub yet. Create an initial commit on GitHub or switch to direct commit mode.',
 						});
 						classification = 'blocked';
+						remoteBlocked = true;
 					} else if (syncData?.blockedByOpenPr === true) {
-						entry.diagnostics.push({
+						entry.syncDiagnostics.push({
 							source: 'sync',
 							code: 'EXISTING_OPEN_PR_IN_BATCH',
 							severity: 'blocking',
 							message: 'This note already has an open pull request; merge, close, or update it individually before batch PR publishing.',
 						});
 						classification = 'blocked';
+						remoteBlocked = true;
 					} else {
 						if (syncData?.openPrAdvisory === true && remoteSync.kind === 'ready-direct' && remoteSync.openPrAdvisory) {
 							openPrAdvisory = remoteSync.openPrAdvisory;
-							const adv: PreflightDiagnosticItem = {
+							entry.syncDiagnostics.push({
 								source: 'sync',
 								code: 'OPEN_PR_ADVISORY',
 								severity: 'advisory',
 								message: remoteSync.openPrAdvisory,
-							};
-							entry.diagnostics.push(adv);
-							batchAdvisories.push(adv);
+							});
 						}
 
 						const treeMatch = evaluateRemoteTreeMatch(
@@ -6355,7 +6754,7 @@ export class PublishWorkflowCoordinator {
 						);
 						if (treeMatch.assetCollisions.length > 0) {
 							for (const collision of treeMatch.assetCollisions) {
-								entry.diagnostics.push({
+								entry.syncDiagnostics.push({
 									source: 'sync',
 									code: 'ASSET_COLLISION',
 									severity: 'blocking',
@@ -6364,12 +6763,13 @@ export class PublishWorkflowCoordinator {
 								});
 							}
 							classification = 'blocked';
+							remoteBlocked = true;
 						} else {
 							let assetCaseBlocked = false;
 							for (const asset of entry.processedAssets) {
 								const canonical = remoteLowerToCanonical.get(asset.targetRepoPath.normalize('NFC').toLowerCase());
 								if (canonical !== undefined && canonical !== asset.targetRepoPath) {
-									entry.diagnostics.push({
+									entry.syncDiagnostics.push({
 										source: 'sync',
 										code: 'ASSET_COLLISION',
 										severity: 'blocking',
@@ -6381,19 +6781,21 @@ export class PublishWorkflowCoordinator {
 							}
 							if (assetCaseBlocked) {
 								classification = 'blocked';
+								remoteBlocked = true;
 							} else if (remoteSync.kind === 'conflict') {
 								conflictReason = formatConflictExplanation(remoteSync.conflictReason);
 								if (
 									remoteSync.conflictReason !== undefined
 									&& AMBIGUOUS_BATCH_CONFLICT_REASONS.has(remoteSync.conflictReason)
 								) {
-									entry.diagnostics.push({
+									entry.syncDiagnostics.push({
 										source: 'sync',
 										code: remoteSync.conflictReason,
 										severity: 'blocking',
 										message: conflictReason,
 									});
 									classification = 'blocked';
+									remoteBlocked = true;
 								} else {
 									classification = 'conflict';
 								}
@@ -6401,12 +6803,230 @@ export class PublishWorkflowCoordinator {
 								classification = 'unchanged';
 							} else {
 								classification = 'ready';
-								for (const p of treeMatch.matchedAssetPaths) {
-									entry.reusableAssetPaths.push(p);
-								}
+								entry.reusableAssetPaths = [...treeMatch.matchedAssetPaths];
 							}
 						}
 					}
+				}
+
+				entry.remoteBlocked = remoteBlocked;
+				entry.initialClassification = classification;
+				entry.conflictReason = conflictReason;
+				entry.openPrAdvisory = openPrAdvisory;
+				entry.syncAdvisory = syncAdvisory;
+			}
+
+			// Refresh baseEligibleEntries and basePublishedSlugMap after any recoveredBaseline upsert.
+			if (baselineRefreshed) {
+				batchIndexRecords = updatedIndexRecords;
+				baseEligibleEntries = computeBaseEligibleEntries(batchIndexRecords);
+				basePublishedSlugMap = buildPublishedSlugMapFromEntries(profile, baseEligibleEntries);
+			}
+
+			// Phase 2: Post-sync monotone fixed-point loop (pure in-memory, zero extra HTTP or media calls).
+			const sPostSet = new Set<PosixRelativePath>();
+			for (const entry of syncCandidates) {
+				if (entry.remoteBlocked || entry.initialClassification === 'conflict') {
+					continue;
+				}
+				if (
+					entry.initialClassification === 'unchanged'
+					&& (entry.existingRecord?.lastMergedBlobSha ?? null) === null
+				) {
+					continue;
+				}
+				sPostSet.add(entry.localPath);
+			}
+			const phase2DroppedLocalPaths = new Set<PosixRelativePath>();
+			const needsPhase2 = sPostSet.size !== syncCandidates.length || baselineRefreshed;
+
+			if (!needsPhase2) {
+				for (const entry of syncCandidates) {
+					if (sPostSet.has(entry.localPath)) {
+						entry.finalClassification = entry.initialClassification;
+					}
+				}
+			} else {
+				let phase2Converged = false;
+				for (let iter = 0; iter <= MAX_BATCH_NOTES; iter += 1) {
+					if (this.batchPreflightCancelled) {
+						return this.emitBatch({ kind: 'idle' });
+					}
+					const activePost = entries.filter(
+						(entry): entry is BatchWorkEntry & {
+							readonly targetNotePath: PosixRelativePath;
+							readonly slug: string;
+							readonly snapshot: PublishSnapshot;
+							readonly remoteSync: RemoteSyncStatus;
+						} => (
+							sPostSet.has(entry.localPath)
+							&& entry.targetNotePath !== null
+							&& entry.slug !== null
+							&& entry.snapshot !== null
+							&& entry.remoteSync !== null
+						),
+					);
+					const plannedPost = activePost.map((entry) => ({
+						localPath: entry.localPath,
+						targetPath: entry.targetNotePath,
+						slug: entry.slug,
+					}));
+					const effectiveSlugMap = this.resolveBatchSlugMap(
+						profile,
+						basePublishedSlugMap,
+						plannedPost,
+						baseEligibleEntries,
+					);
+					finalEffectiveSlugMap = effectiveSlugMap;
+					const telemetry = buildTelemetryContext(activePost, baseEligibleEntries);
+
+					let droppedThisPass = 0;
+					for (const entry of activePost) {
+						if (this.batchPreflightCancelled) {
+							return this.emitBatch({ kind: 'idle' });
+						}
+						entry.phase2BatchDiagnostics = [];
+						await processEntryWithSlugMap(entry, effectiveSlugMap, telemetry);
+						if (entry.contentDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required')) {
+							sPostSet.delete(entry.localPath);
+							phase2DroppedLocalPaths.add(entry.localPath);
+							droppedThisPass += 1;
+						}
+					}
+
+					// Re-check total Markdown byte ceiling fresh on Phase 2 survivors.
+					let runningMarkdownBytes = 0;
+					for (const entry of activePost) {
+						if (!sPostSet.has(entry.localPath)) {
+							continue;
+						}
+						if (runningMarkdownBytes + entry.derivedBytes > MAX_BATCH_TOTAL_MARKDOWN_BYTES) {
+							entry.phase2BatchDiagnostics.push({
+								source: 'content',
+								code: 'BATCH_MARKDOWN_LIMIT_EXCEEDED',
+								severity: 'blocking',
+								message: `Including this note exceeds the ${MAX_BATCH_TOTAL_MARKDOWN_BYTES} byte batch Markdown limit.`,
+							});
+							sPostSet.delete(entry.localPath);
+							phase2DroppedLocalPaths.add(entry.localPath);
+							droppedThisPass += 1;
+						} else {
+							runningMarkdownBytes += entry.derivedBytes;
+						}
+					}
+
+					// Re-evaluate remote tree match (ready <-> unchanged) in memory.
+					for (const entry of activePost) {
+						if (!sPostSet.has(entry.localPath) || entry.processedContent === null) {
+							continue;
+						}
+						const treeMatch = evaluateRemoteTreeMatch(
+							entry.remoteSync,
+							entry.processedContent.noteGitBlobSha1,
+							entry.processedAssets,
+						);
+						if (treeMatch.assetCollisions.length > 0) {
+							for (const collision of treeMatch.assetCollisions) {
+								entry.phase2BatchDiagnostics.push({
+									source: 'sync',
+									code: 'ASSET_COLLISION',
+									severity: 'blocking',
+									vaultPath: collision.sourceVaultPath,
+									message: `Asset target path "${collision.targetRepoPath}" already exists on GitHub with different blob content (${collision.remoteBlobSha.slice(0, 8)}).`,
+								});
+							}
+							sPostSet.delete(entry.localPath);
+							phase2DroppedLocalPaths.add(entry.localPath);
+							droppedThisPass += 1;
+						} else if (treeMatch.isNoOp && entry.preparedMigration === null) {
+							entry.finalClassification = 'unchanged';
+							entry.reusableAssetPaths = [];
+						} else {
+							entry.finalClassification = 'ready';
+							entry.reusableAssetPaths = [...treeMatch.matchedAssetPaths];
+						}
+					}
+
+					if (droppedThisPass === 0) {
+						phase2Converged = true;
+						break;
+					}
+				}
+
+				if (!phase2Converged) {
+					return this.emitBatch({
+						kind: 'error',
+						summary: 'Post-sync batch cross-note link resolution did not converge within the allowed passes.',
+						unchangedMessage: 'No repository files or publication records were modified.',
+						retryable: false,
+					});
+				}
+			}
+
+			// Terminal Conflict Re-Process Pass: compile conflict notes against final effectiveSlugMap(S_post).
+			const finalPostEntries = entries.filter((entry) => sPostSet.has(entry.localPath));
+			const finalTelemetry = buildTelemetryContext(finalPostEntries, baseEligibleEntries);
+			for (const entry of entries) {
+				if (
+					entry.initialClassification !== 'conflict'
+					|| entry.localBlocked
+					|| entry.remoteBlocked
+					|| entry.snapshot === null
+				) {
+					continue;
+				}
+				await processEntryWithSlugMap(entry, finalEffectiveSlugMap, finalTelemetry);
+				if (entry.contentDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required')) {
+					entry.demotedFromConflict = true;
+					entry.conflictReason = null;
+				}
+			}
+
+			const preparedNotes: BatchPreparedNote[] = [];
+			const batchAdvisories: PreflightDiagnosticItem[] = [];
+
+			for (const entry of entries) {
+				const classification: BatchNoteClassification = (
+					entry.localBlocked
+					|| entry.remoteBlocked
+					|| phase2DroppedLocalPaths.has(entry.localPath)
+					|| entry.demotedFromConflict
+				)
+					? 'blocked'
+					: entry.initialClassification === 'conflict'
+						? 'conflict'
+						: (entry.finalClassification ?? entry.initialClassification);
+
+				const blockedByExcludedBatchLink = classification === 'blocked'
+					&& entry.contentDiagnostics.some((diag) => {
+						if (diag.code !== 'PRIVATE_WIKILINK' || !diag.refId) {
+							return false;
+						}
+						const noteTarget = extractWikilinkNoteTarget(diag.refId);
+						if (noteTarget.length === 0 || hasBidiOrInvisibleChar(noteTarget)) {
+							return false;
+						}
+						const matches = initialCandidateTargetIndex.get(normSlugLookupKey(noteTarget));
+						return matches !== undefined && matches.some((lp) => !sPostSet.has(lp));
+					});
+
+				const diagnostics: PreflightDiagnosticItem[] = [
+					...entry.baseDiagnostics,
+					...entry.contentDiagnostics,
+					...entry.batchLocalDiagnostics,
+					...entry.phase2BatchDiagnostics,
+					...entry.syncDiagnostics,
+				];
+				if (
+					(classification === 'ready' || classification === 'conflict')
+					&& entry.openPrAdvisory !== null
+				) {
+					batchAdvisories.push({
+						source: 'sync',
+						code: 'OPEN_PR_ADVISORY',
+						severity: 'advisory',
+						message: entry.openPrAdvisory,
+					});
 				}
 
 				preparedNotes.push({
@@ -6417,18 +7037,26 @@ export class PublishWorkflowCoordinator {
 					snapshot: entry.snapshot,
 					processedContent: entry.processedContent,
 					processedAssets: entry.processedAssets,
-					reusableAssetPaths: entry.reusableAssetPaths,
+					reusableAssetPaths: classification === 'ready' ? entry.reusableAssetPaths : [],
 					deduplicatedAssetPaths: entry.deduplicatedAssetPaths,
-					existingRecord: effectiveRecord,
-					remoteSync,
-					conflictReason,
+					existingRecord: entry.existingRecord,
+					remoteSync: entry.remoteSync,
+					conflictReason: entry.conflictReason,
 					explicitOverwriteAcked: false,
-					openPrAdvisory,
-					syncAdvisory,
-					diagnostics: entry.diagnostics,
+					openPrAdvisory: entry.openPrAdvisory,
+					syncAdvisory: entry.syncAdvisory,
+					diagnostics,
 					rawBytes: entry.rawBytes,
 					derivedBytes: entry.derivedBytes,
-					migration: preparedMigration,
+					migration: entry.preparedMigration,
+					intraBatchLinkCount: classification === 'blocked' ? 0 : entry.intraBatchLinkCount,
+					blockedByExcludedBatchLink,
+					...(
+						(classification === 'ready' || classification === 'conflict')
+						&& entry.resolvedLegacyBaseLocalPaths.length > 0
+							? { resolvedLegacyBaseLocalPaths: entry.resolvedLegacyBaseLocalPaths }
+							: {}
+					),
 				});
 			}
 
@@ -6492,6 +7120,7 @@ export class PublishWorkflowCoordinator {
 				notes: finalizedPreparedNotes,
 				summary,
 				advisories: batchAdvisories,
+				baseSlugMapSnapshot: new Map(basePublishedSlugMap),
 			};
 
 			return this.emitBatch({
@@ -6558,6 +7187,22 @@ export class PublishWorkflowCoordinator {
 			throw new Error(`Batch cannot exceed ${MAX_BATCH_NOTES} notes.`);
 		}
 
+		let totalMarkdownBytes = 0;
+		for (const note of notesToPublish) {
+			if (note.diagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required')) {
+				throw new Error(`Cannot confirm batch note "${stripBidiAndControlChars(note.localPath)}" because blocking or decision-required diagnostics remain.`);
+			}
+			if (note.derivedBytes > MAX_BATCH_NOTE_BYTES) {
+				throw new Error(`Note "${stripBidiAndControlChars(note.localPath)}" exceeds the ${MAX_BATCH_NOTE_BYTES} byte batch note size limit.`);
+			}
+			totalMarkdownBytes += note.derivedBytes;
+		}
+		if (totalMarkdownBytes > MAX_BATCH_TOTAL_MARKDOWN_BYTES) {
+			throw new Error(
+				`Batch Markdown payload (${totalMarkdownBytes} bytes) exceeds the ${MAX_BATCH_TOTAL_MARKDOWN_BYTES} byte limit.`,
+			);
+		}
+
 		const notesToPublishByLocal = new Map<string, BatchPreparedNote>();
 		for (const note of notesToPublish) {
 			notesToPublishByLocal.set(note.localPath, note);
@@ -6582,6 +7227,16 @@ export class PublishWorkflowCoordinator {
 					note.migration.deleteOldIneligibleReason
 						?? `Old remote file for "${stripBidiAndControlChars(localPath)}" is not eligible for automatic deletion.`,
 				);
+			}
+			if (note.classification === 'conflict') {
+				const hasDependent = notesToPublish.some(
+					(other) => other.resolvedLegacyBaseLocalPaths?.includes(note.localPath) === true,
+				);
+				if (hasDependent) {
+					throw new Error(
+						`Cannot delete old remote file "${stripBidiAndControlChars(note.migration.oldRemotePath)}" because another note in this batch still links to that URL; keep the old file or resolve the conflict and re-prepare the batch.`,
+					);
+				}
 			}
 			deleteOldLocalSet.add(localPath);
 			deleteEntries.push({
@@ -6763,6 +7418,7 @@ export class PublishWorkflowCoordinator {
 			defaultCommitMessage: `Publish ${notesToPublish.length} note${notesToPublish.length === 1 ? '' : 's'}`,
 			defaultPrTitle: `Batch publish ${notesToPublish.length} note${notesToPublish.length === 1 ? '' : 's'}`,
 			deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+			baseSlugMapSnapshot: new Map(review.baseSlugMapSnapshot),
 		};
 
 		this.emitBatch({
@@ -6950,6 +7606,36 @@ export class PublishWorkflowCoordinator {
 				review: stripAssetBytesFromBatchReview(review),
 				driftedPaths,
 				reason: 'One or more notes, referenced assets, or local baselines changed after batch preparation. Prepare the batch again.',
+			});
+		}
+
+		// Pre-WAL published slug-map drift guard (TOCTOU protection against concurrent base index changes).
+		try {
+			const currentBaseSlugMap = await this.deps.indexService.buildPublishedSlugMap(profile);
+			if (!slugMapsEqual(confirmation.baseSlugMapSnapshot, currentBaseSlugMap)) {
+				this.revokeActiveBatchConfirmationQuietly();
+				return this.emitBatch({
+					kind: 'stale',
+					review: stripAssetBytesFromBatchReview(review),
+					driftedPaths: [],
+					reason: 'The published slug map changed after batch preparation. Prepare the batch again so cross-note links match the current published site.',
+				});
+			}
+		} catch (error: unknown) {
+			this.revokeActiveBatchConfirmationQuietly();
+			if (error instanceof IndexCorruptedError) {
+				return this.emitBatch({
+					kind: 'index-corrupted',
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: null,
+				});
+			}
+			return this.emitBatch({
+				kind: 'error',
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
 			});
 		}
 

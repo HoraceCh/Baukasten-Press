@@ -22,7 +22,10 @@ import {
 	safeRepoTargetPath,
 	sanitizeErrorSummary,
 } from '../contracts/v422-security';
-import { posixBasename } from '../domain/astro-paths';
+import {
+	buildPublishedSlugMapFromEntries,
+	isEligiblePublishedSlugRecord,
+} from '../domain/astro-paths';
 import {
 	asIsoUtcTimestamp,
 	isGitBlobSha1,
@@ -92,32 +95,6 @@ function parseRawIndexText(rawText: string): PublicationIndexLoadParseResult {
 		return { ok: false, error: `Invalid JSON: ${sanitizeErrorSummary(error)}` };
 	}
 	return parsePublicationIndexFile(parsed);
-}
-
-function stripMdExtension(filePath: string): string {
-	return filePath.toLowerCase().endsWith('.md') ? filePath.slice(0, -3) : filePath;
-}
-
-function computePublishedNoteUrl(
-	remotePath: PosixRelativePath,
-	contentDir: PosixRelativePath,
-	siteBase: string,
-): string {
-	const prefix = `${contentDir}/`;
-	const relative = remotePath.startsWith(prefix)
-		? remotePath.slice(prefix.length)
-		: posixBasename(remotePath);
-	let slugPart = stripMdExtension(relative);
-	if (slugPart === 'index') {
-		slugPart = '';
-	} else if (slugPart.toLowerCase().endsWith('/index')) {
-		slugPart = slugPart.slice(0, -'/index'.length);
-	}
-	const cleanBase = siteBase === '/' ? '' : siteBase.replace(/\/+$/, '');
-	if (slugPart.length === 0) {
-		return cleanBase === '' ? '/' : `${cleanBase}/`;
-	}
-	return `${cleanBase}/${slugPart}/`;
 }
 
 export class PublicationIndexService implements LocalPublicationIndexPort {
@@ -728,43 +705,13 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 	public buildPublishedSlugMap(profile: AstroSiteProfileV1): Promise<ReadonlyMap<string, string>> {
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
-			const slugMap = new Map<string, string>();
-			const stemCandidates = new Map<string, string[]>();
-			const contentPrefix = `${profile.contentDir}/`;
-
-			const eligibleRecords = Object.values(index.records).filter(
-				(record) => record.profileId === profile.profileId
-					&& record.targetRepo === profile.targetRepo
-					&& record.targetBranch === profile.targetBranch
-					&& record.lastMergedBlobSha !== null
-					&& record.remotePath.startsWith(contentPrefix),
-			);
-
-			for (const record of eligibleRecords) {
-				const url = computePublishedNoteUrl(record.remotePath, profile.contentDir, profile.siteBase);
-				const localWithoutExt = stripMdExtension(record.localPath);
-				slugMap.set(record.localPath, url);
-				slugMap.set(localWithoutExt, url);
-
-				const stem = stripMdExtension(posixBasename(record.localPath));
-				const stemLower = stem.toLowerCase();
-				const existingUrls = stemCandidates.get(stemLower);
-				if (existingUrls) {
-					existingUrls.push(stem);
-				} else {
-					stemCandidates.set(stemLower, [stem]);
-				}
-			}
-
-			for (const record of eligibleRecords) {
-				const stem = stripMdExtension(posixBasename(record.localPath));
-				const matches = stemCandidates.get(stem.toLowerCase());
-				if (matches && matches.length === 1 && !slugMap.has(stem)) {
-					slugMap.set(stem, computePublishedNoteUrl(record.remotePath, profile.contentDir, profile.siteBase));
-				}
-			}
-
-			return slugMap;
+			const entries = Object.values(index.records)
+				.filter((record) => isEligiblePublishedSlugRecord(record, profile, STATIC_CONFIG_DIR))
+				.map((record) => ({
+					localPath: record.localPath,
+					remotePath: record.remotePath,
+				}));
+			return buildPublishedSlugMapFromEntries(profile, entries);
 		});
 	}
 

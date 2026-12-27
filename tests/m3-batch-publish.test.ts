@@ -639,13 +639,14 @@ test('computeBatchSnapshotHash is deterministic across ordering and sensitive to
 	assert.notEqual(h1, hDestChanged);
 });
 
-test('prepareBatch classifies ready, conflict, unchanged, blocked notes and keeps sibling wikilinks private', async () => {
+test('prepareBatch classifies ready, conflict, unchanged, blocked notes, resolves ready sibling links, and keeps unpublished wikilinks private', async () => {
 	const profile = makeProfile();
 	const unchangedMd = '---\ntitle: Unchanged\n---\n\nSame content.\n';
 	const unchangedBlob = await gitBlobSha1Text(unchangedMd);
 	const conflictMd = '---\ntitle: Conflict\n---\n\nRemote drifted.\n';
 	const readyMd = '---\ntitle: Ready\n---\n\nFresh note.\n';
 	const siblingLinkMd = '---\ntitle: Sibling\n---\n\nSee [[ready-note]].\n';
+	const privateLinkMd = '---\ntitle: PrivateLink\n---\n\nSee [[Private-Note]].\n';
 	const unsavedMd = '---\ntitle: Unsaved\n---\n\nDirty editor.\n';
 
 	const http = new RecordingHttpTransport(makeStandardRemoteHandler({
@@ -663,6 +664,7 @@ test('prepareBatch classifies ready, conflict, unchanged, blocked notes and keep
 	h.vault.notes.set('Notes/unchanged-note.md', unchangedMd);
 	h.vault.notes.set('Notes/conflict-note.md', conflictMd);
 	h.vault.notes.set('Notes/sibling-link.md', siblingLinkMd);
+	h.vault.notes.set('Notes/private-link.md', privateLinkMd);
 	h.vault.notes.set('Notes/unsaved-note.md', unsavedMd);
 	h.vault.unsaved.set('Notes/unsaved-note.md', ['unsaved-note']);
 	h.vault.notes.set('Notes/dest-mismatch.md', '---\ntitle: Mismatch\n---\n\nBody.\n');
@@ -739,6 +741,7 @@ test('prepareBatch classifies ready, conflict, unchanged, blocked notes and keep
 		asPosixRelativePath('Notes/unchanged-note.md'),
 		asPosixRelativePath('Notes/conflict-note.md'),
 		asPosixRelativePath('Notes/sibling-link.md'),
+		asPosixRelativePath('Notes/private-link.md'),
 		asPosixRelativePath('Notes/unsaved-note.md'),
 		asPosixRelativePath('Notes/dest-mismatch.md'),
 		asPosixRelativePath('Notes/pending-note.md'),
@@ -754,8 +757,13 @@ test('prepareBatch classifies ready, conflict, unchanged, blocked notes and keep
 	assert.equal(byPath.get(asPosixRelativePath('Notes/dest-mismatch.md'))?.classification, 'blocked');
 	assert.equal(byPath.get(asPosixRelativePath('Notes/pending-note.md'))?.classification, 'blocked');
 	const sibling = byPath.get(asPosixRelativePath('Notes/sibling-link.md'));
-	assert.equal(sibling?.classification, 'blocked');
-	assert.ok(sibling?.diagnostics.some((d) => d.code === 'PRIVATE_WIKILINK'));
+	assert.equal(sibling?.classification, 'ready');
+	assert.equal(sibling?.intraBatchLinkCount, 1);
+	assert.ok(sibling?.processedContent?.derivedMarkdown.includes('[ready-note](/ready-note/)'));
+	const priv = byPath.get(asPosixRelativePath('Notes/private-link.md'));
+	assert.equal(priv?.classification, 'blocked');
+	assert.equal(priv?.blockedByExcludedBatchLink, false);
+	assert.ok(priv?.diagnostics.some((d) => d.code === 'PRIVATE_WIKILINK'));
 });
 
 test('prepareBatch blocks case-insensitive note collisions and rejects all-unchanged confirmation', async () => {

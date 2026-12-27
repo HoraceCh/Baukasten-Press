@@ -47,6 +47,7 @@ test('contract runner accepts no arguments and uses only the canonical contract 
 		'tests/m3-multi-site-profiles.test.ts',
 		'tests/m3-batch-publish.test.ts',
 		'tests/m3-path-migration.test.ts',
+		'tests/m3-batch-wikilinks.test.ts',
 	]);
 	assert.equal(environmentTest, 'tests/environment-contract.test.mjs');
 });
@@ -84,6 +85,7 @@ test('contract child has fixed permissioned arguments and no user-provided paths
 		path.join('.npm-cache', 'contract-tests', 'm3-multi-site-profiles.test.mjs'),
 		path.join('.npm-cache', 'contract-tests', 'm3-batch-publish.test.mjs'),
 		path.join('.npm-cache', 'contract-tests', 'm3-path-migration.test.mjs'),
+		path.join('.npm-cache', 'contract-tests', 'm3-batch-wikilinks.test.mjs'),
 	]);
 });
 
@@ -106,6 +108,7 @@ test('contract child plan is immutable and exactly maps the fixed canonical suit
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'm3-multi-site-profiles.test.mjs'), failureCode: 'M3_MULTI_SITE_PROFILES_TESTS_INVALID' },
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'm3-batch-publish.test.mjs'), failureCode: 'M3_BATCH_PUBLISH_TESTS_INVALID' },
 		{ testPath: path.join('.npm-cache', 'contract-tests', 'm3-path-migration.test.mjs'), failureCode: 'M3_PATH_MIGRATION_TESTS_INVALID' },
+		{ testPath: path.join('.npm-cache', 'contract-tests', 'm3-batch-wikilinks.test.mjs'), failureCode: 'M3_BATCH_WIKILINKS_TESTS_INVALID' },
 	]);
 });
 

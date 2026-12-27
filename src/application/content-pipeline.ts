@@ -45,6 +45,7 @@ import {
 	type PosixRelativePath,
 } from '../domain/v422-types';
 import {
+	hasBidiOrInvisibleChar,
 	hasUnsafeKeysDeep,
 	isPlainRecord,
 	safeRepoTargetPath,
@@ -143,6 +144,7 @@ export interface ContentProcessOptions {
 	readonly resolutions?: ResolutionLookup;
 	readonly processedAssetPathsBySource: AssetPathLookup;
 	readonly resolveVaultAssetPath: (linkTarget: string, fromSourcePath: PosixRelativePath) => PosixRelativePath | null;
+	readonly onResolvedPublishedLink?: (noteTarget: string, resolvedUrl: string) => void;
 }
 
 function isReadonlyMap<T>(value: ReadonlyMap<string, T> | Readonly<Record<string, T>>): value is ReadonlyMap<string, T> {
@@ -162,33 +164,49 @@ function lookupMapOrRecord<T>(source: ReadonlyMap<string, T> | Readonly<Record<s
 	return undefined;
 }
 
+function normLookupKey(value: string): string {
+	return value.normalize('NFC').toLowerCase();
+}
+
 function lookupPublishedUrl(publishedSlugMap: StringLookup, noteTarget: string): string | undefined {
+	if (hasBidiOrInvisibleChar(noteTarget)) {
+		return undefined;
+	}
 	const direct = lookupMapOrRecord(publishedSlugMap, noteTarget);
 	if (direct !== undefined) {
 		return direct;
 	}
-	if (!noteTarget.toLowerCase().endsWith('.md')) {
+	// Only append ".md" for path-qualified targets; bare stems must never bypass root-note stem-ambiguity suppression.
+	const allowMdFallback = noteTarget.includes('/') && !noteTarget.toLowerCase().endsWith('.md');
+	if (allowMdFallback) {
 		const withExt = lookupMapOrRecord(publishedSlugMap, `${noteTarget}.md`);
 		if (withExt !== undefined) {
 			return withExt;
 		}
 	}
-	const targetLower = noteTarget.toLowerCase();
-	const targetWithMdLower = targetLower.endsWith('.md') ? targetLower : `${targetLower}.md`;
-	if (isReadonlyMap(publishedSlugMap)) {
-		for (const [key, value] of publishedSlugMap.entries()) {
-			const lower = key.toLowerCase();
-			if (lower === targetLower || lower === targetWithMdLower) {
-				return value;
-			}
+	const targetNorm = normLookupKey(noteTarget);
+	const targetWithMdNorm = allowMdFallback ? `${targetNorm}.md` : null;
+	const exactMatches = new Set<string>();
+	const withMdMatches = new Set<string>();
+	const matchedUrls = new Set<string>();
+	const entries: Iterable<[string, string]> = isReadonlyMap(publishedSlugMap)
+		? publishedSlugMap.entries()
+		: Object.entries<string>(publishedSlugMap);
+	for (const [key, value] of entries) {
+		const keyNorm = normLookupKey(key);
+		if (keyNorm === targetNorm) {
+			exactMatches.add(key);
+			matchedUrls.add(value);
+		} else if (targetWithMdNorm !== null && keyNorm === targetWithMdNorm) {
+			withMdMatches.add(key);
+			matchedUrls.add(value);
 		}
-	} else {
-		for (const [key, value] of Object.entries<string>(publishedSlugMap)) {
-			const lower = key.toLowerCase();
-			if (lower === targetLower || lower === targetWithMdLower) {
-				return value;
-			}
-		}
+	}
+	if (exactMatches.size > 1 || withMdMatches.size > 1 || matchedUrls.size !== 1) {
+		return undefined;
+	}
+	for (const url of matchedUrls) {
+		return url;
 	}
 	return undefined;
 }
@@ -1154,6 +1172,7 @@ export class ContentPipeline {
 						if (insideLink) {
 							output.push({ type: 'text', value: label });
 						} else {
+							options.onResolvedPublishedLink?.(noteTarget, publishedUrl);
 							const linkNode: Link = {
 								type: 'link',
 								url: `${publishedUrl}${headingAnchor}`,
@@ -1173,7 +1192,7 @@ export class ContentPipeline {
 								code: 'PRIVATE_WIKILINK',
 								severity: 'blocking',
 								refId,
-								message: `Unpublished wikilink "[[${token.inner}]]" cannot be published without an explicit resolution ("redact" or "plain-text-confirmed").`,
+								message: `Unpublished wikilink "[[${stripBidiAndControlChars(token.inner)}]]" cannot be published without an explicit resolution ("redact" or "plain-text-confirmed").`,
 								...(tokenLine !== undefined ? { line: tokenLine } : {}),
 							});
 							output.push({ type: 'text', value: `[[${token.inner}]]` });

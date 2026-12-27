@@ -197,7 +197,7 @@ export class PrivateLinkResolutionModal extends Modal {
 		for (const item of this.items) {
 			const row = listEl.createDiv({ cls: 'bp-resolution-row' });
 			const meta = row.createDiv({ cls: 'bp-resolution-meta' });
-			meta.createEl('code', { text: item.rawText, cls: 'bp-code' });
+			meta.createEl('code', { text: stripBidiAndControlChars(item.rawText), cls: 'bp-code' });
 			if (item.lines.length > 0) {
 				meta.createSpan({
 					text: `Line ${item.lines.join(', ')}`,
@@ -375,7 +375,7 @@ export class PublicationConfirmModal extends Modal {
 			advBox.createDiv({ text: 'Advisories', cls: 'bp-field-label' });
 			const advList = advBox.createEl('ul', { cls: 'bp-simple-list' });
 			for (const adv of this.summary.advisories) {
-				advList.createEl('li', { text: adv.message });
+				advList.createEl('li', { text: stripBidiAndControlChars(adv.message) });
 			}
 		}
 
@@ -1228,6 +1228,20 @@ export class BatchPublishConfirmModal extends Modal {
 			conflictHelper.id = 'bp-batch-confirm-conflict-helper';
 		}
 
+		const totalIntraBatchLinks = this.summary.notesToPublish.reduce(
+			(sum, note) => sum + (note.intraBatchLinkCount ?? 0),
+			0,
+		);
+		if (totalIntraBatchLinks > 0) {
+			const timing = this.summary.publishMode === 'direct'
+				? 'they resolve in the same atomic commit.'
+				: 'they resolve together when the pull request merges.';
+			contentEl.createDiv({
+				text: `Resolved ${totalIntraBatchLinks} intra-batch link(s); ${timing}`,
+				cls: 'bp-banner bp-banner--neutral',
+			});
+		}
+
 		contentEl.createDiv({
 			text: this.summary.deploymentTruthNotice,
 			cls: 'bp-banner bp-banner--neutral',
@@ -1717,6 +1731,14 @@ export class BatchPublishModal extends Modal {
 					cls: 'bp-muted bp-mono',
 				});
 
+				const intraBatchBanner = contentEl.createDiv({
+					text: review.profile.publishMode === 'direct'
+						? 'Cross-note links within this batch resolve in the same atomic commit.'
+						: 'Cross-note links within this batch resolve together when the pull request merges.',
+					cls: 'bp-banner bp-banner--neutral',
+				});
+				intraBatchBanner.hidden = true;
+
 				const tableWrap = contentEl.createDiv({ cls: 'bp-table-wrap bp-batch-review-table' });
 				const table = tableWrap.createEl('table', { cls: 'bp-table bp-batch-table' });
 				const headRow = table.createEl('thead').createEl('tr');
@@ -1746,7 +1768,20 @@ export class BatchPublishModal extends Modal {
 						const excludedConflict = note.classification === 'conflict' && !this.includedConflictPaths.has(note.localPath);
 						const blocked = note.classification === 'blocked';
 						const isConfirming = state.kind === 'confirming';
-						const disabled = !note.migration.deleteOldEligible || blocked || excludedConflict || isConfirming;
+						const referencedLegacyBase = note.classification === 'conflict' && review.notes.some(
+							(other) => (
+								(
+									other.classification === 'ready'
+									|| (other.classification === 'conflict' && this.includedConflictPaths.has(other.localPath))
+								)
+								&& other.resolvedLegacyBaseLocalPaths?.includes(note.localPath) === true
+							),
+						);
+						const disabled = !note.migration.deleteOldEligible
+							|| blocked
+							|| excludedConflict
+							|| referencedLegacyBase
+							|| isConfirming;
 						if (disabled && this.deleteOldLocalPaths.has(note.localPath)) {
 							this.deleteOldLocalPaths.delete(note.localPath);
 						}
@@ -1761,9 +1796,11 @@ export class BatchPublishModal extends Modal {
 								? 'Resolve blocking diagnostics before deleting this old remote file.'
 								: excludedConflict
 									? 'Include this conflicting note above to enable old file cleanup.'
-									: !note.migration.deleteOldEligible
-										? note.migration.deleteOldIneligibleReason
-										: null;
+									: referencedLegacyBase
+										? 'Another note in this batch still links to this old remote URL; keep the old file or resolve the conflict and re-prepare the batch.'
+										: !note.migration.deleteOldEligible
+											? note.migration.deleteOldIneligibleReason
+											: null;
 						if (reasonText !== null) {
 							reasonEl.hidden = false;
 							reasonEl.setText(reasonText);
@@ -1851,6 +1888,16 @@ export class BatchPublishModal extends Modal {
 					const activeConflictCount = review.notes.filter(
 						(note) => note.classification === 'conflict' && this.includedConflictPaths.has(note.localPath),
 					).length;
+					const hasIntraBatchLinks = review.notes.some(
+						(note) => (
+							(note.intraBatchLinkCount ?? 0) > 0
+							&& (
+								note.classification === 'ready'
+								|| (note.classification === 'conflict' && this.includedConflictPaths.has(note.localPath))
+							)
+						),
+					);
+					intraBatchBanner.hidden = !hasIntraBatchLinks;
 					const totalToPublish = review.summary.readyCount + activeConflictCount;
 					confirmBtn.setText(`Review and confirm ${totalToPublish} notes...`);
 					confirmBtn.className = activeConflictCount > 0 ? 'bp-button mod-warning' : 'bp-button mod-cta';
@@ -1927,6 +1974,15 @@ export class BatchPublishModal extends Modal {
 						if (diag.severity !== 'advisory' || detailParts.length === 0) {
 							detailParts.push(`${diag.code}: ${stripBidiAndControlChars(diag.message)}`);
 						}
+					}
+					if (
+						(note.intraBatchLinkCount ?? 0) > 0
+						&& (note.classification === 'ready' || note.classification === 'conflict')
+					) {
+						detailParts.push(`Resolved ${note.intraBatchLinkCount} intra-batch link(s).`);
+					}
+					if (note.blockedByExcludedBatchLink === true) {
+						detailParts.push('Links to a batch note that is blocked, conflicting, or excluded from this publish set.');
 					}
 					row.createEl('td', { text: detailParts.join(' · ') || 'Ready to publish.' });
 				});
