@@ -157,19 +157,19 @@ export function slugifyTitleOrStem(raw: string): string {
 	return slug.length > 0 ? slug : 'untitled';
 }
 
+export interface RemotePathMigrationInfo {
+	readonly oldRemotePath: PosixRelativePath;
+	readonly newRemotePath: PosixRelativePath;
+}
+
 export interface DerivedTargetNotePathResult {
 	readonly slug: string;
 	readonly targetPath: PosixRelativePath;
 	readonly diagnostic: {
-		readonly code: 'SLUG_CHANGE_UNSUPPORTED_IN_M1' | 'MALFORMED_YAML';
+		readonly code: 'MALFORMED_YAML';
 		readonly message: string;
 	} | null;
-}
-
-function slugFromRepoPath(repoPath: PosixRelativePath, contentDir: PosixRelativePath): string {
-	const prefix = `${contentDir}/`;
-	const relative = repoPath.startsWith(prefix) ? repoPath.slice(prefix.length) : posixBasename(repoPath);
-	return relative.toLowerCase().endsWith('.md') ? relative.slice(0, -3) : relative;
+	readonly migration: RemotePathMigrationInfo | null;
 }
 
 export function deriveTargetNoteSlugAndPath(
@@ -190,6 +190,7 @@ export function deriveTargetNoteSlugAndPath(
 					code: 'MALFORMED_YAML',
 					message: 'Frontmatter "slug" must be a string.',
 				},
+				migration: null,
 			};
 		}
 
@@ -203,6 +204,7 @@ export function deriveTargetNoteSlugAndPath(
 						code: 'MALFORMED_YAML',
 						message: 'Frontmatter "slug" must be a clean relative POSIX path without traversal or leading/trailing slashes.',
 					},
+					migration: null,
 				};
 			}
 
@@ -218,6 +220,7 @@ export function deriveTargetNoteSlugAndPath(
 						code: 'MALFORMED_YAML',
 						message: 'Frontmatter "slug" cannot reference hidden or repository-control directories.',
 					},
+					migration: null,
 				};
 			}
 
@@ -243,21 +246,20 @@ export function deriveTargetNoteSlugAndPath(
 
 	const derivedPath = posixJoin(profile.contentDir, `${slug}.md`);
 
-	if (existingRecord !== null) {
-		if (derivedPath !== existingRecord.remotePath) {
-			return {
-				slug: slugFromRepoPath(existingRecord.remotePath, profile.contentDir),
-				targetPath: existingRecord.remotePath,
-				diagnostic: {
-					code: 'SLUG_CHANGE_UNSUPPORTED_IN_M1',
-					message: `Target path "${derivedPath}" differs from existing published path "${existingRecord.remotePath}"; changing note slugs in-place is not supported in M1.`,
-				},
-			};
-		}
+	if (
+		existingRecord !== null
+		&& existingRecord.targetRepo === profile.targetRepo
+		&& existingRecord.targetBranch === profile.targetBranch
+		&& derivedPath !== existingRecord.remotePath
+	) {
 		return {
 			slug,
-			targetPath: existingRecord.remotePath,
+			targetPath: derivedPath,
 			diagnostic: null,
+			migration: {
+				oldRemotePath: existingRecord.remotePath,
+				newRemotePath: derivedPath,
+			},
 		};
 	}
 
@@ -265,6 +267,7 @@ export function deriveTargetNoteSlugAndPath(
 		slug,
 		targetPath: derivedPath,
 		diagnostic: null,
+		migration: null,
 	};
 }
 

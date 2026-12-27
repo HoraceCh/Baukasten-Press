@@ -1544,7 +1544,8 @@ test('G2: dependency hygiene, missing CSS state classes, status contrast tokens,
 	assert.equal(modalsSource.includes('bp-private-link-disabled-reason'), true);
 	assert.equal(modalsSource.includes("setAttribute('aria-describedby', 'bp-private-link-disabled-reason')"), true);
 	assert.equal(modalsSource.includes('bp-confirm-overwrite-disabled-reason'), true);
-	assert.equal(modalsSource.includes("setAttribute('aria-describedby', 'bp-confirm-overwrite-disabled-reason')"), true);
+	assert.equal(modalsSource.includes('bp-confirm-delete-disabled-reason'), true);
+	assert.equal(modalsSource.includes("setAttribute('aria-describedby', describedBy.join(' '))"), true);
 
 	const settingsSource = readFileSync(path.join(root, 'src', 'ui', 'settings-tab.ts'), 'utf8');
 	assert.equal(settingsSource.includes('bp-settings-corrupted-reason'), true);

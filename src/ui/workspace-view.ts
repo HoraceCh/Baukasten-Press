@@ -3,14 +3,19 @@ import { ItemView, Notice, type Modal, type WorkspaceLeaf } from 'obsidian';
 import type { VaultSourcePort } from '../application/ports';
 import type {
 	BatchWorkflowState,
+	CompletedMigrationSummary,
 	CompletedPublishOutcome,
 	PreflightDiagnosticItem,
+	PreparedPathMigration,
 	PreparedReviewData,
 	PublishWorkflowCoordinator,
 	WorkflowContextSummary,
 	WorkflowViewState,
 } from '../application/publish-workflow';
-import { DEPLOYMENT_TRUTH_NOTICE } from '../application/publish-workflow';
+import {
+	DEPLOYMENT_TRUTH_NOTICE,
+	formatOldRemoteFileStatusText,
+} from '../application/publish-workflow';
 import {
 	isSafeGitHubRepoUrl,
 	sanitizeDisplayText,
@@ -25,7 +30,11 @@ import type {
 	PublicationHistoryEntryV2,
 	PublicationIndexRecordV2,
 } from '../contracts/publication-index';
-import { isValidGitHubRepoSlug, sanitizeErrorSummary } from '../contracts/v422-security';
+import {
+	isValidGitHubRepoSlug,
+	sanitizeErrorSummary,
+	stripBidiAndControlChars,
+} from '../contracts/v422-security';
 import type { DiffLine, PosixRelativePath } from '../domain/v422-types';
 import {
 	BatchPublishModal,
@@ -316,7 +325,22 @@ export class PublishingWorkspaceView extends ItemView {
 		if (entry.prNumber !== null) {
 			detailParts.push(`PR #${entry.prNumber}`);
 		}
-		detailParts.push(sanitizeDisplayText(entry.remotePath, 120));
+		if (entry.migratedFromRemotePath !== undefined && entry.oldPathDisposition !== undefined) {
+			const safeOld = stripBidiAndControlChars(entry.migratedFromRemotePath);
+			const safeNew = stripBidiAndControlChars(entry.remotePath);
+			const suffix = entry.oldPathDeleted === true
+				? 'deleted'
+				: entry.oldPathDisposition === 'delete-old'
+					? (entry.kind === 'pr-opened' || entry.kind === 'pr-updated')
+						? 'pending PR merge'
+						: (entry.kind === 'committed-direct' || entry.kind === 'pr-merged')
+							? 'still present'
+							: 'not deleted'
+					: 'kept';
+			detailParts.push(`${safeOld} -> ${safeNew} (old file ${suffix})`);
+		} else {
+			detailParts.push(sanitizeDisplayText(entry.remotePath, 120));
+		}
 		detailParts.push(resolveHistorySourceLabel(entry.source));
 		if (entry.kind === 'verified-live' && entry.environment !== undefined) {
 			detailParts.push(`env ${sanitizeDisplayText(entry.environment, 64)}`);
@@ -1456,6 +1480,10 @@ export class PublishingWorkspaceView extends ItemView {
 			});
 		}
 
+		if (review.migration !== null) {
+			this.renderMigrationPanel(container, review.migration, isConfirming);
+		}
+
 		if (review.hasConflict) {
 			const conflictPanel = container.createDiv({ cls: 'bp-confirmation' });
 			conflictPanel.createEl('h3', { text: 'Remote baseline difference detected', cls: 'bp-panel-title' });
@@ -1489,6 +1517,81 @@ export class PublishingWorkspaceView extends ItemView {
 			review.remoteDiffLines,
 			review.hasConflict || showOpenPrDiff || review.remoteDiffLines.length > 0,
 		);
+	}
+
+	private renderMigrationPanel(
+		container: HTMLElement,
+		migration: PreparedPathMigration,
+		isConfirming: boolean,
+	): void {
+		const safeOld = stripBidiAndControlChars(migration.oldRemotePath);
+		const safeNew = stripBidiAndControlChars(migration.newRemotePath);
+		const panel = container.createDiv({ cls: 'bp-panel bp-migration-box' });
+		const body = panel.createDiv({ cls: 'bp-panel-body' });
+		body.createEl('p', {
+			text: `Remote path migration detected: ${safeOld} -> ${safeNew}`,
+			cls: 'bp-mono bp-migration-header',
+		});
+		body.createEl('p', {
+			text: `Old remote file status: ${formatOldRemoteFileStatusText(migration.oldFileStatus)}`,
+			cls: 'bp-muted',
+		});
+
+		const fieldset = body.createEl('fieldset', { cls: 'bp-migration-fieldset' });
+		fieldset.createEl('legend', {
+			text: 'Old remote file cleanup',
+			cls: 'bp-field-label',
+		});
+
+		const radioName = `bp-migration-disposition-${this.truthRailInstanceId}`;
+		const keepLabel = fieldset.createEl('label', { cls: 'bp-radio-row' });
+		const keepRadio = keepLabel.createEl('input');
+		keepRadio.type = 'radio';
+		keepRadio.name = radioName;
+		keepRadio.value = 'keep-old';
+		keepRadio.checked = migration.oldPathDisposition === 'keep-old';
+		keepRadio.disabled = isConfirming;
+		keepRadio.addEventListener('change', () => {
+			if (keepRadio.checked) {
+				this.coordinator.setMigrationDeleteOldFile(false);
+			}
+		});
+		keepLabel.createSpan({ text: 'Keep old remote file' });
+
+		const deleteLabel = fieldset.createEl('label', { cls: 'bp-radio-row' });
+		const deleteRadio = deleteLabel.createEl('input');
+		deleteRadio.type = 'radio';
+		deleteRadio.name = radioName;
+		deleteRadio.value = 'delete-old';
+		deleteRadio.checked = migration.oldPathDisposition === 'delete-old';
+		const deleteDisabled = !migration.deleteOldEligible || isConfirming;
+		deleteRadio.disabled = deleteDisabled;
+		deleteRadio.addEventListener('change', () => {
+			if (deleteRadio.checked) {
+				this.coordinator.setMigrationDeleteOldFile(true);
+			}
+		});
+		deleteLabel.createSpan({ text: 'Delete old remote file in the same commit' });
+
+		const reasonText = !migration.deleteOldEligible
+			? migration.deleteOldIneligibleReason
+			: isConfirming
+				? 'Confirmation dialog is open.'
+				: null;
+		if (reasonText !== null) {
+			const reasonId = `bp-migration-delete-reason-${this.truthRailInstanceId}`;
+			const reasonEl = fieldset.createEl('p', {
+				text: reasonText,
+				cls: 'bp-disabled-reason',
+			});
+			reasonEl.id = reasonId;
+			deleteRadio.setAttribute('aria-describedby', reasonId);
+		}
+
+		body.createEl('p', {
+			text: 'Deletion removes only the tracked old Markdown file. Previously published media assets are not deleted.',
+			cls: 'bp-muted bp-migration-note',
+		});
 	}
 
 	private renderDiagnosticsSection(
@@ -1648,6 +1751,9 @@ export class PublishingWorkspaceView extends ItemView {
 		if (result.outcome === 'committed-direct') {
 			const kv = body.createEl('dl', { cls: 'bp-kv-list' });
 			appendKv(kv, 'Remote path', result.remotePath);
+			if (result.migration !== undefined) {
+				appendKv(kv, 'Migration', formatCompletedMigrationText(result.migration, false));
+			}
 			appendKv(kv, 'Commit hash', result.commitSha);
 			appendKv(kv, 'Blob hash', result.publishedBlobSha);
 			if (result.assetTransfer && result.assetTransfer.totalAssets > 0) {
@@ -1666,6 +1772,9 @@ export class PublishingWorkspaceView extends ItemView {
 		} else if (result.outcome === 'committed-pr') {
 			const kv = body.createEl('dl', { cls: 'bp-kv-list' });
 			appendKv(kv, 'Remote path', result.remotePath);
+			if (result.migration !== undefined) {
+				appendKv(kv, 'Migration', formatCompletedMigrationText(result.migration, true));
+			}
 			appendKv(kv, 'Pull request', `#${result.prNumber}`);
 			appendKv(kv, 'Branch', result.prBranch);
 			appendKv(kv, 'Commit hash', result.commitSha);
@@ -1685,6 +1794,14 @@ export class PublishingWorkspaceView extends ItemView {
 		} else {
 			body.createEl('p', { text: result.summary });
 			body.createDiv({ text: `Remote path: ${result.remotePath}`, cls: 'bp-mono' });
+			if (result.migration !== undefined) {
+				const isOpenPrReconcile = result.updatedRecord?.lastPrNumber !== null
+					&& result.updatedRecord?.lastPrNumber !== undefined;
+				body.createDiv({
+					text: `Migration: ${formatCompletedMigrationText(result.migration, isOpenPrReconcile)}`,
+					cls: 'bp-mono bp-migration-header',
+				});
+			}
 		}
 
 		body.createDiv({
@@ -1777,6 +1894,7 @@ export class PublishingWorkspaceView extends ItemView {
 				summary.session.sessionId,
 				outcome.commitMessage,
 				outcome.prTitle,
+				outcome.deleteOldRemotePathAcked,
 			);
 			if (nextState.kind === 'completed') {
 				new Notice('GitHub publication update finished.');
@@ -2097,6 +2215,24 @@ function formatPublishProgressMessage(progress: PublishProgressEvent): string {
 		case 'creating-pr':
 			return 'Opening pull request on GitHub...';
 	}
+}
+
+function formatCompletedMigrationText(
+	migration: CompletedMigrationSummary,
+	isOpenPr: boolean,
+): string {
+	const safeOld = stripBidiAndControlChars(migration.oldRemotePath);
+	const safeNew = stripBidiAndControlChars(migration.newRemotePath);
+	const statusText = isOpenPr
+		? (migration.oldPathDisposition === 'delete-old'
+			? 'old file scheduled for deletion when PR merges'
+			: 'old file kept')
+		: migration.oldPathDeleted
+			? 'old file deleted'
+			: migration.oldPathDisposition === 'delete-old'
+				? 'old file still present'
+				: 'old file kept';
+	return `${safeOld} -> ${safeNew} (${statusText})`;
 }
 
 function appendKv(dl: HTMLElement, key: string, value: string): void {

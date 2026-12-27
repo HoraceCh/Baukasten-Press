@@ -7,6 +7,7 @@ import {
 	type PosixRelativePath,
 } from '../domain/v422-types';
 import type {
+	OldPathDisposition,
 	PendingPublishIntentV1,
 	PublicationIndexRecordV2,
 } from './publication-index';
@@ -28,6 +29,33 @@ export interface GitPublishAssetEntry {
 
 export type ProcessedAssetOutput = GitPublishAssetEntry;
 
+export interface RemoteMigrationOldFileStatus {
+	readonly oldRemotePath: PosixRelativePath;
+	readonly status:
+		| 'present-clean'
+		| 'present-drifted'
+		| 'missing'
+		| 'non-regular'
+		| 'outside-content-dir'
+		| 'untracked-baseline';
+	readonly remoteBlobSha: GitBlobSha1 | null;
+	readonly expectedBaselineBlobSha: GitBlobSha1 | null;
+	readonly mode: string | null;
+}
+
+export interface RemotePathDeletionEntry {
+	readonly newRemotePath: PosixRelativePath;
+	readonly oldRemotePath: PosixRelativePath;
+	readonly expectedOldRemoteBlobSha: GitBlobSha1;
+}
+
+export interface RemoteMigrationPayloadInfo {
+	readonly oldRemotePath: PosixRelativePath;
+	readonly newRemotePath: PosixRelativePath;
+	readonly oldPathDisposition: OldPathDisposition;
+	readonly expectedOldRemoteBlobSha: GitBlobSha1 | null;
+}
+
 export type RecoveredBaselineCleanup =
 	| {
 		readonly kind: 'pr-merged';
@@ -40,6 +68,8 @@ export type RecoveredBaselineCleanup =
 		readonly postMergeDrift: boolean;
 		readonly advisoryMessage: string;
 		readonly updatedRecord: PublicationIndexRecordV2;
+		readonly verifiedOldPathDeleted?: boolean;
+		readonly oldPathCheckAmbiguous?: boolean;
 	}
 	| {
 		readonly kind: 'pr-closed';
@@ -72,6 +102,7 @@ export type RemoteSyncStatus =
 		readonly remoteTreeBlobs?: Readonly<Record<string, GitBlobSha1>>;
 		readonly openPrAdvisory?: string;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
+		readonly migration?: RemoteMigrationOldFileStatus;
 	}
 	| {
 		readonly kind: 'ready-pr';
@@ -84,6 +115,7 @@ export type RemoteSyncStatus =
 		readonly remoteTreeBlobs?: Readonly<Record<string, GitBlobSha1>>;
 		readonly existingOpenPr: OpenPullRequestRef | null;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
+		readonly migration?: RemoteMigrationOldFileStatus;
 	}
 	| {
 		readonly kind: 'conflict';
@@ -93,6 +125,7 @@ export type RemoteSyncStatus =
 		readonly expectedBaselineBlobSha: GitBlobSha1 | null;
 		readonly conflictReason?: string;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
+		readonly migration?: RemoteMigrationOldFileStatus;
 	}
 	| {
 		readonly kind: 'reconciliation-required';
@@ -153,6 +186,8 @@ export interface GitHubPublishPayload {
 	readonly intentId: string;
 	readonly snapshotHash: ContentSha256;
 	readonly confirmationSessionId: string;
+	readonly migration?: RemoteMigrationPayloadInfo;
+	readonly deletePaths?: readonly RemotePathDeletionEntry[];
 }
 
 export type GitProviderErrorCode =
@@ -214,6 +249,8 @@ export type ManualReconcileOutcome =
 		readonly commitSha: GitCommitSha1;
 		readonly blobSha: GitBlobSha1;
 		readonly updatedAt: IsoUtcTimestamp;
+		readonly verifiedOldPathDeleted?: boolean;
+		readonly oldPathCheckAmbiguous?: boolean;
 	}
 	| {
 		readonly status: 'pr-open';
@@ -231,6 +268,8 @@ export type ManualReconcileOutcome =
 		readonly commitSha: GitCommitSha1;
 		readonly blobSha: GitBlobSha1;
 		readonly updatedAt: IsoUtcTimestamp;
+		readonly verifiedOldPathDeleted?: boolean;
+		readonly oldPathCheckAmbiguous?: boolean;
 	}
 	| {
 		readonly status: 'pr-closed-unmerged';
@@ -278,6 +317,12 @@ export interface PendingCommitVerificationContext {
 	readonly prBranch: string | null;
 	readonly expectedPrNumber: number | null;
 	readonly baseCommitSha: GitCommitSha1 | null;
+	readonly migratedFromRemotePath?: PosixRelativePath;
+	readonly oldRemotePathEntries?: readonly {
+		readonly localPath: PosixRelativePath;
+		readonly remotePath: PosixRelativePath;
+		readonly oldRemotePath: PosixRelativePath;
+	}[];
 }
 
 export type CommitVerificationResult =
@@ -287,6 +332,8 @@ export type CommitVerificationResult =
 		readonly blobSha: GitBlobSha1 | null;
 		readonly commitUrl: string | null;
 		readonly associatedPr?: VerifiedCommitPullRequest | null;
+		readonly verifiedOldPathDeleted?: boolean;
+		readonly oldPathCheckAmbiguous?: boolean;
 	}
 	| {
 		readonly ok: false;
@@ -417,6 +464,7 @@ export interface BatchNoteSyncInput {
 	readonly targetNotePath: PosixRelativePath;
 	readonly existingRecord: PublicationIndexRecordV2 | null;
 	readonly expectedNoteBlobSha: GitBlobSha1;
+	readonly oldRemotePath?: PosixRelativePath | null;
 }
 
 export interface BatchRemoteSyncNoteResult {
@@ -425,6 +473,7 @@ export interface BatchRemoteSyncNoteResult {
 	readonly treeMatch: RemoteTreeMatchSummary;
 	readonly openPrAdvisory: boolean;
 	readonly blockedByOpenPr: boolean;
+	readonly migration?: RemoteMigrationOldFileStatus;
 }
 
 export interface BatchRemoteSyncResult {
@@ -445,6 +494,7 @@ export interface BatchNotePublishEntry {
 	readonly snapshotHash: ContentSha256;
 	readonly expectedRemoteBlobSha: GitBlobSha1 | null;
 	readonly forceOverwriteConflict: boolean;
+	readonly migration?: RemoteMigrationPayloadInfo;
 }
 
 export interface BatchAssetTransferSummary {
@@ -482,6 +532,8 @@ export interface GitHubBatchPublishPayload {
 	readonly intentId: string;
 	readonly batchSnapshotHash: ContentSha256;
 	readonly confirmationSessionId: string;
+	readonly migration?: RemoteMigrationPayloadInfo;
+	readonly deletePaths?: readonly RemotePathDeletionEntry[];
 }
 
 export type BatchPublishExecutionResult =
@@ -526,6 +578,8 @@ export type BatchReconcileResult =
 		readonly commitSha: GitCommitSha1;
 		readonly verifiedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
 		readonly updatedAt: IsoUtcTimestamp;
+		readonly verifiedOldPathDeletedByLocalPath?: Readonly<Record<string, boolean>>;
+		readonly oldPathCheckAmbiguous?: boolean;
 	}
 	| {
 		readonly status: 'pr-open';
@@ -543,6 +597,8 @@ export type BatchReconcileResult =
 		readonly commitSha: GitCommitSha1;
 		readonly verifiedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
 		readonly updatedAt: IsoUtcTimestamp;
+		readonly verifiedOldPathDeletedByLocalPath?: Readonly<Record<string, boolean>>;
+		readonly oldPathCheckAmbiguous?: boolean;
 	}
 	| {
 		readonly status: 'pr-closed-unmerged';
@@ -589,6 +645,8 @@ export type BatchCommitVerificationResult =
 		readonly verifiedNoteBlobShas: Readonly<Record<string, GitBlobSha1>>;
 		readonly commitUrl: string | null;
 		readonly associatedPr?: VerifiedBatchCommitPullRequest | null;
+		readonly verifiedOldPathDeletedByLocalPath?: Readonly<Record<string, boolean>>;
+		readonly oldPathCheckAmbiguous?: boolean;
 	}
 	| {
 		readonly ok: false;

@@ -73,15 +73,31 @@ function hasControlCharacterExceptLf(value: string): boolean {
 	return false;
 }
 
-function isBidiControlCode(code: number): boolean {
-	return (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
+function isBidiOrInvisibleCode(code: number): boolean {
+	return (
+		code === 0x061c
+		|| (code >= 0x200b && code <= 0x200f)
+		|| (code >= 0x202a && code <= 0x202e)
+		|| (code >= 0x2066 && code <= 0x2069)
+		|| code === 0xfeff
+	);
+}
+
+export function hasBidiOrInvisibleChar(value: string): boolean {
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code <= 0x1f || code === 0x7f || isBidiOrInvisibleCode(code)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 export function stripBidiAndControlChars(value: string): string {
 	let out = '';
 	for (let index = 0; index < value.length; index += 1) {
 		const code = value.charCodeAt(index);
-		if (isBidiControlCode(code)) {
+		if (isBidiOrInvisibleCode(code)) {
 			continue;
 		}
 		if (code <= 0x1f || code === 0x7f) {
@@ -317,6 +333,89 @@ export function isSafeBatchRepoTargetPath(value: unknown): value is PosixRelativ
 	return !value.split('/').some((segment) => segment.startsWith('.'));
 }
 
+const UNSAFE_PATH_SEGMENTS: ReadonlySet<string> = new Set([
+	'__proto__',
+	'constructor',
+	'prototype',
+]);
+
+export function isSafeDeletableMarkdownPath(candidate: unknown, contentDir: unknown): candidate is PosixRelativePath {
+	if (typeof candidate !== 'string' || candidate.length === 0 || candidate !== candidate.normalize('NFC')) {
+		return false;
+	}
+	if (hasBidiOrInvisibleChar(candidate)) {
+		return false;
+	}
+	if (!isPosixRelativePath(candidate)) {
+		return false;
+	}
+	if (/(?:%2e|%2f|%5c)/i.test(candidate)) {
+		return false;
+	}
+	if (!safeRepoTargetPath(candidate) || !isSafeBatchRepoTargetPath(candidate)) {
+		return false;
+	}
+	if (UNSAFE_PATH_SEGMENTS.has(candidate)) {
+		return false;
+	}
+	const segments = candidate.split('/');
+	for (const segment of segments) {
+		if (UNSAFE_PATH_SEGMENTS.has(segment) || segment.endsWith('.') || segment.endsWith(' ')) {
+			return false;
+		}
+	}
+	const base = segments[segments.length - 1] ?? '';
+	const dotIndex = base.lastIndexOf('.');
+	if (dotIndex <= 0 || base.slice(dotIndex).toLowerCase() !== '.md') {
+		return false;
+	}
+	if (
+		typeof contentDir !== 'string'
+		|| contentDir.length === 0
+		|| hasBidiOrInvisibleChar(contentDir)
+		|| !safeRepoTargetPath(contentDir)
+	) {
+		return false;
+	}
+	const prefix = `${contentDir}/`;
+	return candidate.startsWith(prefix) && candidate.length > prefix.length;
+}
+
+export function detectBatchPathCollisions(paths: readonly PosixRelativePath[]): string | null {
+	const exactSeen = new Set<string>();
+	const lowerSeen = new Map<string, string>();
+	const fileLowerSet = new Set<string>();
+	const dirPrefixLowerSet = new Set<string>();
+
+	for (const p of paths) {
+		if (exactSeen.has(p)) {
+			return `Duplicate target path "${p}" in batch payload.`;
+		}
+		exactSeen.add(p);
+		const lower = p.normalize('NFC').toLowerCase();
+		const existingCanonical = lowerSeen.get(lower);
+		if (existingCanonical !== undefined) {
+			return `Case-insensitive target path collision between "${existingCanonical}" and "${p}".`;
+		}
+		lowerSeen.set(lower, p);
+		fileLowerSet.add(lower);
+
+		const segments = lower.split('/');
+		for (let index = 1; index < segments.length; index += 1) {
+			dirPrefixLowerSet.add(segments.slice(0, index).join('/'));
+		}
+	}
+
+	for (const fileLower of fileLowerSet) {
+		if (dirPrefixLowerSet.has(fileLower)) {
+			const canonical = lowerSeen.get(fileLower) ?? fileLower;
+			return `Target path "${canonical}" collides with a directory prefix of another file in the batch.`;
+		}
+	}
+
+	return null;
+}
+
 export function hasUnsafeKeysDeep(
 	value: unknown,
 	options?: { readonly allowValidDate?: boolean },
@@ -537,6 +636,11 @@ export interface PublishConfirmationArtifactPin {
 	readonly gitBlobSha1: GitBlobSha1;
 }
 
+export interface PublishConfirmationDeletePin {
+	readonly repoPath: PosixRelativePath;
+	readonly expectedBlobSha1: GitBlobSha1;
+}
+
 export interface PublishConfirmationDestination {
 	readonly owner: string;
 	readonly repo: string;
@@ -552,6 +656,7 @@ export interface PublishConfirmationSession {
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins?: readonly PublishConfirmationDeletePin[];
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 	readonly consumed: boolean;
@@ -563,6 +668,7 @@ export interface IssueConfirmationSessionInput {
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins?: readonly PublishConfirmationDeletePin[];
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 }
@@ -573,6 +679,7 @@ export interface PublishConfirmationVerifier {
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins?: readonly PublishConfirmationDeletePin[];
 }
 
 export type ConfirmationConsumeErrorCode =
@@ -582,7 +689,8 @@ export type ConfirmationConsumeErrorCode =
 	| 'invalid_verifier'
 	| 'destination_mismatch'
 	| 'snapshot_mismatch'
-	| 'artifact_mismatch';
+	| 'artifact_mismatch'
+	| 'delete_mismatch';
 
 export type ConsumeConfirmationResult =
 	| { readonly ok: true; readonly session: PublishConfirmationSession }
@@ -594,6 +702,7 @@ interface StoredConfirmationSession {
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins: readonly PublishConfirmationDeletePin[];
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 	consumed: boolean;
@@ -699,6 +808,87 @@ function artifactPinsEqual(
 	return true;
 }
 
+function normalizeDeletePins(
+	pins: unknown,
+	contentDir: string,
+	artifactPins: readonly PublishConfirmationArtifactPin[],
+): readonly PublishConfirmationDeletePin[] | null {
+	if (pins === undefined) {
+		return [];
+	}
+	if (!Array.isArray(pins)) {
+		return null;
+	}
+	if (pins.length > MAX_BATCH_NOTES || artifactPins.length + pins.length > MAX_BATCH_TOTAL_FILES) {
+		return null;
+	}
+	const seenPaths = new Set<string>();
+	const seenLowerPaths = new Set<string>();
+	const copied: PublishConfirmationDeletePin[] = [];
+	for (const rawPin of pins as readonly unknown[]) {
+		if (!isPlainRecord(rawPin)) {
+			return null;
+		}
+		const keys = Object.keys(rawPin);
+		if (
+			keys.length !== 2
+			|| !Object.prototype.hasOwnProperty.call(rawPin, 'repoPath')
+			|| !Object.prototype.hasOwnProperty.call(rawPin, 'expectedBlobSha1')
+		) {
+			return null;
+		}
+		const repoPath = rawPin.repoPath;
+		const expectedBlobSha1 = rawPin.expectedBlobSha1;
+		if (!isSafeDeletableMarkdownPath(repoPath, contentDir) || !isGitBlobSha1(expectedBlobSha1)) {
+			return null;
+		}
+		if (seenPaths.has(repoPath)) {
+			return null;
+		}
+		const lowerPath = repoPath.normalize('NFC').toLowerCase();
+		if (seenLowerPaths.has(lowerPath)) {
+			return null;
+		}
+		seenPaths.add(repoPath);
+		seenLowerPaths.add(lowerPath);
+		copied.push({
+			repoPath,
+			expectedBlobSha1,
+		});
+	}
+	if (copied.length > 0) {
+		const combined: PosixRelativePath[] = [
+			...artifactPins.map((pin) => pin.repoPath),
+			...copied.map((pin) => pin.repoPath),
+		];
+		if (detectBatchPathCollisions(combined) !== null) {
+			return null;
+		}
+	}
+	copied.sort((left, right) => (left.repoPath < right.repoPath ? -1 : left.repoPath > right.repoPath ? 1 : 0));
+	return copied;
+}
+
+function deletePinsEqual(
+	expected: readonly PublishConfirmationDeletePin[],
+	actual: readonly PublishConfirmationDeletePin[],
+): boolean {
+	if (expected.length !== actual.length) {
+		return false;
+	}
+	for (let index = 0; index < expected.length; index += 1) {
+		const left = expected[index];
+		const right = actual[index];
+		if (!left || !right) {
+			return false;
+		}
+		if (left.repoPath !== right.repoPath || left.expectedBlobSha1 !== right.expectedBlobSha1) {
+			return false;
+		}
+	}
+	return true;
+}
+
 function snapshotSession(entry: StoredConfirmationSession): PublishConfirmationSession {
 	return {
 		sessionId: entry.sessionId,
@@ -710,6 +900,14 @@ function snapshotSession(entry: StoredConfirmationSession): PublishConfirmationS
 			contentSha256: pin.contentSha256,
 			gitBlobSha1: pin.gitBlobSha1,
 		})),
+		...(entry.deletePins.length > 0
+			? {
+				deletePins: entry.deletePins.map((pin) => ({
+					repoPath: pin.repoPath,
+					expectedBlobSha1: pin.expectedBlobSha1,
+				})),
+			}
+			: {}),
 		issuedAt: entry.issuedAt,
 		expiresAt: entry.expiresAt,
 		consumed: entry.consumed,
@@ -751,6 +949,14 @@ export class ConfirmationSessionRegistry {
 		if (!normalizedPins) {
 			throw new TypeError('Confirmation session requires at least one valid unique artifact pin');
 		}
+		const normalizedDeletePins = normalizeDeletePins(
+			input.deletePins,
+			input.destination.contentDir,
+			normalizedPins,
+		);
+		if (!normalizedDeletePins) {
+			throw new TypeError('Confirmation session deletePins are invalid or collide with artifact pins');
+		}
 
 		const stored: StoredConfirmationSession = {
 			sessionId,
@@ -758,6 +964,7 @@ export class ConfirmationSessionRegistry {
 			destination: cloneDestination(input.destination),
 			snapshotHash: input.snapshotHash,
 			artifactPins: normalizedPins,
+			deletePins: normalizedDeletePins,
 			issuedAt: input.issuedAt,
 			expiresAt: input.expiresAt,
 			consumed: false,
@@ -799,6 +1006,15 @@ export class ConfirmationSessionRegistry {
 		const normalizedVerifierPins = normalizeArtifactPins(verifier.artifactPins);
 		if (!normalizedVerifierPins || !artifactPinsEqual(entry.artifactPins, normalizedVerifierPins)) {
 			return { ok: false, code: 'artifact_mismatch', reason: 'Artifact pins do not match confirmation session.' };
+		}
+
+		const normalizedVerifierDeletePins = normalizeDeletePins(
+			verifier.deletePins,
+			verifier.destination.contentDir,
+			normalizedVerifierPins,
+		);
+		if (!normalizedVerifierDeletePins || !deletePinsEqual(entry.deletePins, normalizedVerifierDeletePins)) {
+			return { ok: false, code: 'delete_mismatch', reason: 'Delete pins do not match confirmation session.' };
 		}
 
 		// Synchronously mark single-use session consumed before returning to prevent TOCTOU replay.

@@ -283,9 +283,17 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 
 			const remoteLower = entry.pending.remotePath.normalize('NFC').toLowerCase();
 			if (seenRemoteLower.has(remoteLower)) {
-				return Promise.reject(new TypeError(`Duplicate batch pending remotePath "${entry.pending.remotePath}".`));
+				return Promise.reject(new TypeError(`Duplicate or colliding batch pending remotePath "${entry.pending.remotePath}".`));
 			}
 			seenRemoteLower.add(remoteLower);
+
+			if (entry.pending.migratedFromRemotePath !== undefined) {
+				const migratedFromLower = entry.pending.migratedFromRemotePath.normalize('NFC').toLowerCase();
+				if (seenRemoteLower.has(migratedFromLower)) {
+					return Promise.reject(new TypeError(`Duplicate or colliding batch pending migratedFromRemotePath "${entry.pending.migratedFromRemotePath}".`));
+				}
+				seenRemoteLower.add(migratedFromLower);
+			}
 		}
 
 		return this.serial(async () => {
@@ -384,6 +392,15 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 				) {
 					throw new Error(
 						`Cannot advance lastMergedBlobSha for "${rec.localPath}" while pull request #${rec.lastPrNumber} is open.`,
+					);
+				}
+				if (
+					existing.remotePath !== rec.remotePath
+					&& rec.lastPrNumber !== null
+					&& rec.lastMergedBlobSha === existing.lastMergedBlobSha
+				) {
+					throw new Error(
+						`Cannot advance remotePath for "${rec.localPath}" while pull request #${rec.lastPrNumber} is open.`,
 					);
 				}
 				updatedRecords[key] = rec;

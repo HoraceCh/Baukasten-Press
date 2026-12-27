@@ -315,7 +315,7 @@ test('P1-01 Direct Push executes atomic blob+SHA verify+tree+commit(trailer)+PAT
 			return makeResponse(201, { sha: expected });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-next-1' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '1') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -476,7 +476,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(201, { sha: remoteSha });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-pr-1' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '2') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -544,7 +544,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(201, { sha: remoteSha });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-pr-next' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '3') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -732,7 +732,7 @@ test('P1-09..P1-11 (C-06) pendingPublish WAL reconciliation, bounded scan cap, z
 			return makeResponse(201, { sha: BLOB_MERGED });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-next' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '4') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2125,7 +2125,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
 			const parsed = JSON.parse(String(req.body)) as { tree: Array<{ path: string; sha: string }> };
 			capturedTreeEntries = parsed.tree;
-			return makeResponse(201, { sha: 'tree-mixed-next' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '5') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2229,7 +2229,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 			return makeResponse(201, { sha: markdownBlobSha1 });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-all-reused' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '6') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2283,7 +2283,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 			return makeResponse(201, { sha: markdownBlobSha1 });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-pr-reused' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '7') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2358,7 +2358,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 				return makeResponse(201, { sha: markdownBlobSha1 });
 			}
 			if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-				return makeResponse(201, { sha: 'tree-pr-post-patch' });
+				return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '8') });
 			}
 			if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 				return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2419,7 +2419,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 			return makeResponse(201, { sha: markdownBlobSha1 });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-trunc-ok' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '9') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2815,7 +2815,7 @@ test('BAP-106 F1 & F3: tiered blob timeouts, zero write retries, transport clamp
 			return makeResponse(201, { sha: noteBlobSha1 });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-t2' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + 'a') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });

@@ -59,6 +59,14 @@ export type PublicationHistorySource =
 	| 'manual-relink'
 	| 'live-verify';
 
+export type OldPathDisposition = 'keep-old' | 'delete-old';
+
+export interface PendingMigrationV2 {
+	readonly targetRemotePath: PosixRelativePath;
+	readonly oldPathDisposition: OldPathDisposition;
+	readonly expectedOldRemoteBlobSha: GitBlobSha1 | null;
+}
+
 export interface PublicationHistoryEntryV2 {
 	readonly entryId: string;
 	readonly kind: PublicationHistoryKind;
@@ -78,6 +86,9 @@ export interface PublicationHistoryEntryV2 {
 	readonly treeShaVerified?: boolean;
 	readonly postMergeDrift?: boolean;
 	readonly submittedMismatch?: boolean;
+	readonly migratedFromRemotePath?: PosixRelativePath;
+	readonly oldPathDisposition?: OldPathDisposition;
+	readonly oldPathDeleted?: boolean;
 }
 
 export interface VerifiedLiveEvidenceV2 {
@@ -111,6 +122,9 @@ export interface PendingPublishIntentV1 {
 	readonly prBranch: string | null;
 	readonly startedAt: IsoUtcTimestamp;
 	readonly baseCommitSha?: GitCommitSha1 | null;
+	readonly migratedFromRemotePath?: PosixRelativePath;
+	readonly oldPathDisposition?: OldPathDisposition;
+	readonly expectedOldRemoteBlobSha?: GitBlobSha1 | null;
 }
 
 export interface PublicationIndexRecordV1 {
@@ -133,6 +147,7 @@ export interface PublicationIndexRecordV1 {
 export interface PublicationIndexRecordV2 extends PublicationIndexRecordV1 {
 	readonly lastVerifiedLive: VerifiedLiveEvidenceV2 | null;
 	readonly history: readonly PublicationHistoryEntryV2[];
+	readonly pendingMigration?: PendingMigrationV2;
 }
 
 export interface PublicationIndexFileV1 {
@@ -192,6 +207,7 @@ const RECORD_V2_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	...RECORD_V2_REQUIRED_KEYS,
 	'optionalAnchorId',
 	'pendingPublish',
+	'pendingMigration',
 ]);
 
 const HISTORY_ENTRY_REQUIRED_KEYS: readonly string[] = [
@@ -217,6 +233,9 @@ const HISTORY_ENTRY_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	'treeShaVerified',
 	'postMergeDrift',
 	'submittedMismatch',
+	'migratedFromRemotePath',
+	'oldPathDisposition',
+	'oldPathDeleted',
 ]);
 
 const VERIFIED_LIVE_REQUIRED_KEYS: readonly string[] = [
@@ -281,7 +300,32 @@ const PENDING_PUBLISH_KEYS: readonly string[] = [
 const PENDING_PUBLISH_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	...PENDING_PUBLISH_KEYS,
 	'baseCommitSha',
+	'migratedFromRemotePath',
+	'oldPathDisposition',
+	'expectedOldRemoteBlobSha',
 ]);
+
+const PENDING_MIGRATION_KEYS: readonly string[] = [
+	'targetRemotePath',
+	'oldPathDisposition',
+	'expectedOldRemoteBlobSha',
+];
+
+const PENDING_MIGRATION_ALLOWED_KEYS: ReadonlySet<string> = new Set(PENDING_MIGRATION_KEYS);
+
+function isOldPathDisposition(value: unknown): value is OldPathDisposition {
+	return value === 'keep-old' || value === 'delete-old';
+}
+
+function isSafeMarkdownRepoPath(value: unknown): value is PosixRelativePath {
+	if (typeof value !== 'string' || !safeRepoTargetPath(value)) {
+		return false;
+	}
+	const slashIndex = value.lastIndexOf('/');
+	const base = slashIndex === -1 ? value : value.slice(slashIndex + 1);
+	const dotIndex = base.lastIndexOf('.');
+	return dotIndex > 0 && base.slice(dotIndex).toLowerCase() === '.md';
+}
 
 function isNonEmptyOpaqueText(value: unknown): value is string {
 	return typeof value === 'string' && value.length > 0 && value.trim() === value && !hasControlCharacter(value);
@@ -360,6 +404,49 @@ function parsePendingPublishIntentV1(raw: unknown): { readonly ok: true; readonl
 		}
 	}
 
+	const hasMigratedFrom = Object.prototype.hasOwnProperty.call(raw, 'migratedFromRemotePath')
+		&& raw.migratedFromRemotePath !== undefined;
+	const hasDisposition = Object.prototype.hasOwnProperty.call(raw, 'oldPathDisposition')
+		&& raw.oldPathDisposition !== undefined;
+	const hasExpectedOldSha = Object.prototype.hasOwnProperty.call(raw, 'expectedOldRemoteBlobSha')
+		&& raw.expectedOldRemoteBlobSha !== undefined;
+
+	let migratedFromRemotePath: PosixRelativePath | undefined;
+	let oldPathDisposition: OldPathDisposition | undefined;
+	let expectedOldRemoteBlobSha: GitBlobSha1 | null | undefined;
+
+	if (!hasMigratedFrom) {
+		if (hasDisposition || hasExpectedOldSha) {
+			return { ok: false, error: 'pendingPublish migration disposition/SHA require migratedFromRemotePath.' };
+		}
+	} else {
+		if (!hasDisposition) {
+			return { ok: false, error: 'pendingPublish.migratedFromRemotePath requires oldPathDisposition.' };
+		}
+		if (!isSafeMarkdownRepoPath(raw.migratedFromRemotePath)) {
+			return { ok: false, error: 'pendingPublish.migratedFromRemotePath must be a safe Markdown repository path.' };
+		}
+		if (raw.migratedFromRemotePath.normalize('NFC').toLowerCase() === raw.remotePath.normalize('NFC').toLowerCase()) {
+			return { ok: false, error: 'pendingPublish.migratedFromRemotePath must differ case-insensitively from remotePath.' };
+		}
+		if (!isOldPathDisposition(raw.oldPathDisposition)) {
+			return { ok: false, error: 'pendingPublish.oldPathDisposition must be keep-old or delete-old.' };
+		}
+		migratedFromRemotePath = asPosixRelativePath(raw.migratedFromRemotePath);
+		oldPathDisposition = raw.oldPathDisposition;
+		if (oldPathDisposition === 'delete-old') {
+			if (!hasExpectedOldSha || !isGitBlobSha1(raw.expectedOldRemoteBlobSha)) {
+				return { ok: false, error: 'pendingPublish.expectedOldRemoteBlobSha must be a valid SHA-1 when oldPathDisposition is delete-old.' };
+			}
+			expectedOldRemoteBlobSha = asGitBlobSha1(raw.expectedOldRemoteBlobSha);
+		} else if (hasExpectedOldSha) {
+			if (raw.expectedOldRemoteBlobSha !== null) {
+				return { ok: false, error: 'pendingPublish.expectedOldRemoteBlobSha must be null or omitted when oldPathDisposition is keep-old.' };
+			}
+			expectedOldRemoteBlobSha = null;
+		}
+	}
+
 	return {
 		ok: true,
 		value: {
@@ -373,6 +460,9 @@ function parsePendingPublishIntentV1(raw: unknown): { readonly ok: true; readonl
 			prBranch: raw.prBranch,
 			startedAt: asIsoUtcTimestamp(raw.startedAt),
 			...(hasBaseCommitSha ? { baseCommitSha } : {}),
+			...(migratedFromRemotePath !== undefined ? { migratedFromRemotePath } : {}),
+			...(oldPathDisposition !== undefined ? { oldPathDisposition } : {}),
+			...(expectedOldRemoteBlobSha !== undefined ? { expectedOldRemoteBlobSha } : {}),
 		},
 	};
 }
@@ -728,6 +818,49 @@ export function parsePublicationHistoryEntryV2(
 		submittedMismatch = raw.submittedMismatch;
 	}
 
+	const hasMigratedFrom = Object.prototype.hasOwnProperty.call(raw, 'migratedFromRemotePath')
+		&& raw.migratedFromRemotePath !== undefined;
+	const hasDisposition = Object.prototype.hasOwnProperty.call(raw, 'oldPathDisposition')
+		&& raw.oldPathDisposition !== undefined;
+	const hasOldPathDeleted = Object.prototype.hasOwnProperty.call(raw, 'oldPathDeleted')
+		&& raw.oldPathDeleted !== undefined;
+
+	let migratedFromRemotePath: PosixRelativePath | undefined;
+	let oldPathDisposition: OldPathDisposition | undefined;
+	let oldPathDeleted: boolean | undefined;
+
+	if (hasMigratedFrom || hasDisposition || hasOldPathDeleted) {
+		if (kind === 'verified-live' || kind === 'manual-relink') {
+			return { ok: false, error: `History entry migration fields are forbidden on ${kind} entries.` };
+		}
+		if (!hasMigratedFrom || !hasDisposition) {
+			return { ok: false, error: 'History entry migratedFromRemotePath and oldPathDisposition must appear together.' };
+		}
+		if (!isSafeMarkdownRepoPath(raw.migratedFromRemotePath)) {
+			return { ok: false, error: 'History entry migratedFromRemotePath must be a safe Markdown repository path.' };
+		}
+		if (raw.migratedFromRemotePath.normalize('NFC').toLowerCase() === raw.remotePath.normalize('NFC').toLowerCase()) {
+			return { ok: false, error: 'History entry migratedFromRemotePath must differ case-insensitively from remotePath.' };
+		}
+		if (!isOldPathDisposition(raw.oldPathDisposition)) {
+			return { ok: false, error: 'History entry oldPathDisposition must be keep-old or delete-old.' };
+		}
+		migratedFromRemotePath = asPosixRelativePath(raw.migratedFromRemotePath);
+		oldPathDisposition = raw.oldPathDisposition;
+		if (hasOldPathDeleted) {
+			if (typeof raw.oldPathDeleted !== 'boolean') {
+				return { ok: false, error: 'History entry oldPathDeleted must be a boolean.' };
+			}
+			if (oldPathDisposition === 'keep-old' && raw.oldPathDeleted === true) {
+				return { ok: false, error: 'History entry oldPathDeleted cannot be true when oldPathDisposition is keep-old.' };
+			}
+			if (raw.oldPathDeleted === true && kind !== 'committed-direct' && kind !== 'pr-merged') {
+				return { ok: false, error: `History entry oldPathDeleted cannot be true on ${kind} entries.` };
+			}
+			oldPathDeleted = raw.oldPathDeleted;
+		}
+	}
+
 	const commitSha = raw.commitSha === null ? null : asGitCommitSha1(raw.commitSha);
 	const blobSha = raw.blobSha === null ? null : asGitBlobSha1(raw.blobSha);
 	const snapshotHash = raw.snapshotHash === null ? null : asContentSha256(raw.snapshotHash);
@@ -807,6 +940,9 @@ export function parsePublicationHistoryEntryV2(
 			...(treeShaVerified !== undefined ? { treeShaVerified } : {}),
 			...(postMergeDrift !== undefined ? { postMergeDrift } : {}),
 			...(submittedMismatch !== undefined ? { submittedMismatch } : {}),
+			...(migratedFromRemotePath !== undefined ? { migratedFromRemotePath } : {}),
+			...(oldPathDisposition !== undefined ? { oldPathDisposition } : {}),
+			...(oldPathDeleted !== undefined ? { oldPathDeleted } : {}),
 		},
 	};
 }
@@ -923,10 +1059,45 @@ export function parsePublicationIndexFileV2(raw: unknown): PublicationIndexV2Par
 			parsedHistory.push(parsedEntry.value);
 		}
 
+		let pendingMigration: PendingMigrationV2 | undefined;
+		if (Object.prototype.hasOwnProperty.call(rawEntry, 'pendingMigration') && rawEntry.pendingMigration !== undefined) {
+			if (baseResult.value.lastPrNumber === null) {
+				return { ok: false, error: `Publication index record "${recordKey}" pendingMigration requires an active lastPrNumber.` };
+			}
+			const rawPm = rawEntry.pendingMigration;
+			if (!isPlainRecord(rawPm) || !hasAllRequiredAndOnlyAllowedKeys(rawPm, PENDING_MIGRATION_KEYS, PENDING_MIGRATION_ALLOWED_KEYS)) {
+				return { ok: false, error: `Publication index record "${recordKey}" has invalid pendingMigration shape.` };
+			}
+			if (!isSafeMarkdownRepoPath(rawPm.targetRemotePath)) {
+				return { ok: false, error: `Publication index record "${recordKey}" pendingMigration.targetRemotePath must be a safe Markdown path.` };
+			}
+			if (rawPm.targetRemotePath.normalize('NFC').toLowerCase() === baseResult.value.remotePath.normalize('NFC').toLowerCase()) {
+				return { ok: false, error: `Publication index record "${recordKey}" pendingMigration.targetRemotePath must differ case-insensitively from remotePath.` };
+			}
+			if (!isOldPathDisposition(rawPm.oldPathDisposition)) {
+				return { ok: false, error: `Publication index record "${recordKey}" pendingMigration.oldPathDisposition must be keep-old or delete-old.` };
+			}
+			let expectedOldRemoteBlobSha: GitBlobSha1 | null = null;
+			if (rawPm.oldPathDisposition === 'delete-old') {
+				if (!isGitBlobSha1(rawPm.expectedOldRemoteBlobSha)) {
+					return { ok: false, error: `Publication index record "${recordKey}" pendingMigration.expectedOldRemoteBlobSha must be a valid SHA-1 for delete-old.` };
+				}
+				expectedOldRemoteBlobSha = asGitBlobSha1(rawPm.expectedOldRemoteBlobSha);
+			} else if (rawPm.expectedOldRemoteBlobSha !== null) {
+				return { ok: false, error: `Publication index record "${recordKey}" pendingMigration.expectedOldRemoteBlobSha must be null for keep-old.` };
+			}
+			pendingMigration = {
+				targetRemotePath: asPosixRelativePath(rawPm.targetRemotePath),
+				oldPathDisposition: rawPm.oldPathDisposition,
+				expectedOldRemoteBlobSha,
+			};
+		}
+
 		parsedRecords[recordKey] = {
 			...baseResult.value,
 			lastVerifiedLive,
 			history: parsedHistory,
+			...(pendingMigration !== undefined ? { pendingMigration } : {}),
 		};
 	}
 

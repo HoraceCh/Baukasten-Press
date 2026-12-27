@@ -33,19 +33,23 @@ import {
 	MAX_BATCH_TOTAL_MARKDOWN_BYTES,
 	MAX_BATCH_TOTAL_MEDIA_BYTES,
 	MAX_BATCH_TOTAL_UPLOAD_BYTES,
+	detectBatchPathCollisions,
 	hasControlCharacter,
 	hasForbiddenOAuthScopes,
 	hasUnsafeKeysDeep,
 	isPlainRecord,
 	isSafeBatchRepoTargetPath,
+	isSafeDeletableMarkdownPath,
 	isSafeHttpsUrl,
 	isValidGitBranchName,
 	isValidGitHubRepoSlug,
 	safeRepoTargetPath,
 	sanitizeErrorSummary,
+	stripBidiAndControlChars,
 	validateBatchCommitText,
 	validateGitHubPatInput,
 	type PublishConfirmationArtifactPin,
+	type PublishConfirmationDeletePin,
 } from '../../contracts/v422-security';
 import {
 	evaluateRemoteTreeMatch,
@@ -68,6 +72,7 @@ import {
 	type PublishProgressEvent,
 	type PublishProgressPhase,
 	type RecoveredBaselineCleanup,
+	type RemoteMigrationOldFileStatus,
 	type RemoteSyncStatus,
 	type RemoteTreeAssetCollision,
 	type RemoteTreeMatchResult,
@@ -512,58 +517,230 @@ function buildBatchConfirmationPins(payload: GitHubBatchPublishPayload): Publish
 	return pins;
 }
 
-function detectBatchPathCollisions(paths: readonly PosixRelativePath[]): string | null {
-	const exactSeen = new Set<string>();
-	const lowerSeen = new Map<string, string>();
-	const fileLowerSet = new Set<string>();
-	const dirPrefixLowerSet = new Set<string>();
+interface TreeBlobsWithMetaResult {
+	readonly blobs: Readonly<Record<string, GitBlobSha1>>;
+	readonly blobModes: Readonly<Record<string, string>>;
+	readonly nonRegularPaths: ReadonlySet<string>;
+	readonly truncated: boolean;
+}
 
-	for (const p of paths) {
-		if (exactSeen.has(p)) {
-			return `Duplicate target path "${p}" in batch payload.`;
-		}
-		exactSeen.add(p);
-		const lower = p.normalize('NFC').toLowerCase();
-		const existingCanonical = lowerSeen.get(lower);
-		if (existingCanonical !== undefined) {
-			return `Case-insensitive target path collision between "${existingCanonical}" and "${p}".`;
-		}
-		lowerSeen.set(lower, p);
-		fileLowerSet.add(lower);
+type PathModeInspectionResult =
+	| { readonly state: 'missing' }
+	| { readonly state: 'regular'; readonly sha: GitBlobSha1; readonly mode: '100644' }
+	| { readonly state: 'non-regular'; readonly mode: string | null; readonly sha: GitBlobSha1 | null }
+	| { readonly state: 'unverified' };
 
-		const segments = lower.split('/');
-		for (let index = 1; index < segments.length; index += 1) {
-			dirPrefixLowerSet.add(segments.slice(0, index).join('/'));
-		}
-	}
+function sanitizePrMarkdownPath(value: string): string {
+	return stripBidiAndControlChars(value).replace(/`/g, '&#96;').replace(/~/g, '&#126;');
+}
 
-	for (const fileLower of fileLowerSet) {
-		if (dirPrefixLowerSet.has(fileLower)) {
-			const canonical = lowerSeen.get(fileLower) ?? fileLower;
-			return `Target path "${canonical}" collides with a directory prefix of another file in the batch.`;
+function hasRemoteCaseVariantCollision(
+	treeResult: TreeBlobsWithMetaResult,
+	exactPath: PosixRelativePath,
+	lowerPath: string,
+): boolean {
+	for (const repoPath of Object.keys(treeResult.blobs)) {
+		if (repoPath !== exactPath && repoPath.normalize('NFC').toLowerCase() === lowerPath) {
+			return true;
 		}
 	}
+	for (const nonRegPath of treeResult.nonRegularPaths) {
+		if (nonRegPath !== exactPath && nonRegPath.normalize('NFC').toLowerCase() === lowerPath) {
+			return true;
+		}
+	}
+	return false;
+}
 
-	return null;
+function stripPendingMigrationField(
+	record: PublicationIndexRecordV1 | PublicationIndexRecordV2,
+): Omit<PublicationIndexRecordV2, 'pendingMigration'> {
+	const v2Fields = ensureRecordV2Fields(record);
+	return {
+		localPath: record.localPath,
+		profileId: record.profileId,
+		targetRepo: record.targetRepo,
+		targetBranch: record.targetBranch,
+		remotePath: record.remotePath,
+		lastMergedBlobSha: record.lastMergedBlobSha,
+		lastSubmittedBlobSha: record.lastSubmittedBlobSha,
+		lastCommitSha: record.lastCommitSha,
+		lastPrNumber: record.lastPrNumber,
+		prBranch: record.prBranch,
+		prHeadSha: record.prHeadSha,
+		updatedAt: record.updatedAt,
+		...(Object.prototype.hasOwnProperty.call(record, 'optionalAnchorId')
+			? { optionalAnchorId: record.optionalAnchorId }
+			: {}),
+		...(record.pendingPublish !== undefined ? { pendingPublish: record.pendingPublish } : {}),
+		...v2Fields,
+	};
+}
+
+function validateDeletePaths(input: {
+	readonly deletePaths: unknown;
+	readonly contentDir: PosixRelativePath;
+	readonly noteWritePaths: readonly PosixRelativePath[];
+	readonly writePaths: readonly PosixRelativePath[];
+	readonly reusablePaths: ReadonlySet<string>;
+	readonly maxCount: number;
+	readonly baseCommitSha: GitCommitSha1 | null;
+	readonly baseTreeSha: string | null | undefined;
+	readonly isUpdatingOpenPr?: boolean;
+}): { readonly ok: true; readonly deletePins: readonly PublishConfirmationDeletePin[] } | { readonly ok: false; readonly error: string } {
+	if (input.deletePaths === undefined) {
+		return { ok: true, deletePins: [] };
+	}
+	if (!Array.isArray(input.deletePaths)) {
+		return { ok: false, error: 'Publish deletePaths must be an array.' };
+	}
+	if (input.deletePaths.length === 0) {
+		return { ok: true, deletePins: [] };
+	}
+	if (input.deletePaths.length > input.maxCount) {
+		return { ok: false, error: `Publish deletePaths exceeds maximum count of ${input.maxCount}.` };
+	}
+	if (input.writePaths.length + input.deletePaths.length > MAX_BATCH_TOTAL_FILES) {
+		return { ok: false, error: `Publish exceeds ${MAX_BATCH_TOTAL_FILES} total files including deletions.` };
+	}
+	if (input.isUpdatingOpenPr === true) {
+		return { ok: false, error: 'Cannot delete an old remote file while updating an open pull request.' };
+	}
+	if (input.baseCommitSha === null) {
+		return { ok: false, error: 'Cannot delete remote files without a pinned baseCommitSha.' };
+	}
+	if (input.baseTreeSha === null) {
+		return { ok: false, error: 'Cannot delete remote files without a pinned baseTreeSha.' };
+	}
+
+	const noteWritePathSet = new Set<string>(input.noteWritePaths);
+	const reusableLowerSet = new Set<string>();
+	for (const reusablePath of input.reusablePaths) {
+		reusableLowerSet.add(reusablePath.normalize('NFC').toLowerCase());
+	}
+	const seenExact = new Set<string>();
+	const seenLower = new Set<string>();
+	const deletePins: PublishConfirmationDeletePin[] = [];
+	const deleteOldPaths: PosixRelativePath[] = [];
+
+	for (const rawEntry of input.deletePaths as readonly unknown[]) {
+		if (!isPlainRecord(rawEntry)) {
+			return { ok: false, error: 'Each deletePaths entry must be a plain object.' };
+		}
+		const keys = Object.keys(rawEntry);
+		if (
+			keys.length !== 3
+			|| !Object.prototype.hasOwnProperty.call(rawEntry, 'newRemotePath')
+			|| !Object.prototype.hasOwnProperty.call(rawEntry, 'oldRemotePath')
+			|| !Object.prototype.hasOwnProperty.call(rawEntry, 'expectedOldRemoteBlobSha')
+		) {
+			return { ok: false, error: 'Each deletePaths entry must contain exact newRemotePath, oldRemotePath, and expectedOldRemoteBlobSha fields.' };
+		}
+		const newRemotePath = rawEntry.newRemotePath;
+		const oldRemotePath = rawEntry.oldRemotePath;
+		const expectedOldRemoteBlobSha = rawEntry.expectedOldRemoteBlobSha;
+		if (typeof newRemotePath !== 'string' || !noteWritePathSet.has(newRemotePath)) {
+			return { ok: false, error: 'Each deletePaths entry newRemotePath must match a Markdown note being written in this commit.' };
+		}
+		if (!isSafeDeletableMarkdownPath(oldRemotePath, input.contentDir)) {
+			return { ok: false, error: 'Delete target path is not a safe Markdown file inside the active content directory.' };
+		}
+		if (!isGitBlobSha1(expectedOldRemoteBlobSha)) {
+			return { ok: false, error: 'Delete target expectedOldRemoteBlobSha must be a 40-char lowercase hex SHA-1.' };
+		}
+		const oldLower = oldRemotePath.normalize('NFC').toLowerCase();
+		if (oldLower === newRemotePath.normalize('NFC').toLowerCase()) {
+			return { ok: false, error: 'Delete target path cannot match its migration destination path.' };
+		}
+		if (seenExact.has(oldRemotePath) || seenLower.has(oldLower)) {
+			return { ok: false, error: `Duplicate or colliding delete target path "${stripBidiAndControlChars(oldRemotePath)}".` };
+		}
+		if (input.reusablePaths.has(oldRemotePath) || reusableLowerSet.has(oldLower)) {
+			return { ok: false, error: `Delete target path "${stripBidiAndControlChars(oldRemotePath)}" collides with a reused asset path.` };
+		}
+		seenExact.add(oldRemotePath);
+		seenLower.add(oldLower);
+		deleteOldPaths.push(oldRemotePath);
+		deletePins.push({
+			repoPath: oldRemotePath,
+			expectedBlobSha1: expectedOldRemoteBlobSha,
+		});
+	}
+
+	const collisionError = detectBatchPathCollisions([...input.writePaths, ...deleteOldPaths]);
+	if (collisionError !== null) {
+		return { ok: false, error: collisionError };
+	}
+
+	deletePins.sort((left, right) => (left.repoPath < right.repoPath ? -1 : left.repoPath > right.repoPath ? 1 : 0));
+	return { ok: true, deletePins };
+}
+
+function buildSafeSinglePrBody(
+	payload: GitHubPublishPayload,
+	deletedPins: readonly PublishConfirmationDeletePin[],
+): string {
+	const lines: string[] = [
+		`Published via Baukasten Press (${payload.intentId}).`,
+	];
+	if (payload.migration !== undefined) {
+		lines.push(
+			'',
+			'Remote path migration:',
+			`- \`${sanitizePrMarkdownPath(payload.migration.oldRemotePath)}\` -> \`${sanitizePrMarkdownPath(payload.migration.newRemotePath)}\` (${payload.migration.oldPathDisposition})`,
+		);
+	}
+	if (deletedPins.length > 0) {
+		lines.push(
+			'',
+			'Files deleted in this pull request:',
+			...deletedPins.map((pin) => `- \`${sanitizePrMarkdownPath(pin.repoPath)}\``),
+		);
+	}
+	return lines.join('\n');
 }
 
 function buildSafeBatchPrBody(
 	notes: readonly BatchNotePublishEntry[],
 	assetTransfer: BatchAssetTransferSummary,
 	intentId: string,
+	deletedPins: readonly PublishConfirmationDeletePin[] = [],
 ): string {
 	const sortedRemotePaths = [...notes]
 		.map((note) => note.remotePath)
 		.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+	const migratedNotes = [...notes]
+		.filter((note): note is BatchNotePublishEntry & { readonly migration: NonNullable<BatchNotePublishEntry['migration']> } => (
+			note.migration !== undefined
+		))
+		.sort((left, right) => (left.remotePath < right.remotePath ? -1 : left.remotePath > right.remotePath ? 1 : 0));
 	const lines: string[] = [
 		`Batch publish of ${sortedRemotePaths.length} Markdown note(s) via Baukasten Press.`,
 		'',
 		'Published repository files:',
-		...sortedRemotePaths.map((remotePath) => `- \`${remotePath}\``),
+		...sortedRemotePaths.map((remotePath) => `- \`${sanitizePrMarkdownPath(remotePath)}\``),
+	];
+	if (migratedNotes.length > 0) {
+		lines.push(
+			'',
+			'Remote path migrations:',
+			...migratedNotes.map((note) => (
+				`- \`${sanitizePrMarkdownPath(note.migration.oldRemotePath)}\` -> \`${sanitizePrMarkdownPath(note.migration.newRemotePath)}\` (${note.migration.oldPathDisposition})`
+			)),
+		);
+	}
+	if (deletedPins.length > 0) {
+		lines.push(
+			'',
+			'Files deleted in this pull request:',
+			...deletedPins.map((pin) => `- \`${sanitizePrMarkdownPath(pin.repoPath)}\``),
+		);
+	}
+	lines.push(
 		'',
 		`Assets: ${assetTransfer.totalAssetPaths} path(s) (${assetTransfer.uploadedBlobs} uploaded, ${assetTransfer.reusedRemoteBlobs} reused remotely, ${assetTransfer.deduplicatedWithinBatch} deduplicated within batch).`,
 		`Intent: ${intentId}`,
-	];
+	);
 	return lines.join('\n');
 }
 
@@ -781,10 +958,13 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			let recoveredBaseline: RecoveredBaselineCleanup | undefined;
 			let openPrAdvisory: string | undefined;
 			let effectiveLastMergedBlobSha: GitBlobSha1 | null = existingRecord?.lastMergedBlobSha ?? null;
+			let effectiveRecord: PublicationIndexRecordV1 | PublicationIndexRecordV2 | null = existingRecord;
 
 			if (existingRecord !== null && existingRecord.lastPrNumber !== null) {
 				const prState = await this.getPullRequest(slug, existingRecord.lastPrNumber, validatedToken);
-				const v2Fields = ensureRecordV2Fields(existingRecord);
+				const v2Record = 'history' in existingRecord ? existingRecord : null;
+				const pendingMigration = v2Record?.pendingMigration;
+				const prTrackedPath = pendingMigration?.targetRemotePath ?? existingRecord.remotePath;
 
 				if (prState.merged) {
 					const mergeCommitSha = prState.mergeCommitSha;
@@ -799,7 +979,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						};
 					}
 
-					const mergeFile = await this.tryGetRemoteFileAtRefStrict(slug, remotePath, mergeCommitSha, validatedToken);
+					const mergeFile = await this.tryGetRemoteFileAtRefStrict(slug, prTrackedPath, mergeCommitSha, validatedToken);
 					if (mergeFile === null) {
 						return {
 							kind: 'conflict',
@@ -811,9 +991,29 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						};
 					}
 
+					let verifiedOldPathDeleted: boolean | undefined;
+					let oldPathCheckAmbiguous: boolean | undefined;
+					if (pendingMigration !== undefined) {
+						const oldCheck = await this.inspectOldPathAbsenceInCommit(
+							slug,
+							mergeCommitSha,
+							existingRecord.remotePath,
+							validatedToken,
+						);
+						if (oldCheck.ambiguous) {
+							oldPathCheckAmbiguous = true;
+							verifiedOldPathDeleted = false;
+						} else {
+							verifiedOldPathDeleted = oldCheck.deleted;
+						}
+					}
+
+					const targetFileAtPrPath = prTrackedPath === remotePath
+						? targetRemoteFile
+						: await this.getRemoteFileAtRef(slug, prTrackedPath, targetRef, validatedToken);
 					const submittedMismatch = existingRecord.lastSubmittedBlobSha !== null
 						&& mergeFile.blobSha !== existingRecord.lastSubmittedBlobSha;
-					const postMergeDrift = (targetRemoteFile?.blobSha ?? null) !== mergeFile.blobSha;
+					const postMergeDrift = (targetFileAtPrPath?.blobSha ?? null) !== mergeFile.blobSha;
 					const advisoryMessage = postMergeDrift && submittedMismatch
 						? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}); the merged content differed from your last submitted draft and the target branch changed afterward.`
 						: postMergeDrift
@@ -823,8 +1023,8 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 								: `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}). Local baseline updated to match the merged commit.`;
 
 					const updatedRecord: PublicationIndexRecordV2 = {
-						...existingRecord,
-						...v2Fields,
+						...stripPendingMigrationField(existingRecord),
+						remotePath: prTrackedPath,
 						lastMergedBlobSha: mergeFile.blobSha,
 						lastSubmittedBlobSha: mergeFile.blobSha,
 						lastCommitSha: mergeCommitSha,
@@ -844,10 +1044,13 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						postMergeDrift,
 						advisoryMessage,
 						updatedRecord,
+						...(verifiedOldPathDeleted !== undefined ? { verifiedOldPathDeleted } : {}),
+						...(oldPathCheckAmbiguous !== undefined ? { oldPathCheckAmbiguous } : {}),
 					};
 					effectiveLastMergedBlobSha = mergeFile.blobSha;
+					effectiveRecord = updatedRecord;
 
-					if (postMergeDrift) {
+					if (postMergeDrift && prTrackedPath === remotePath) {
 						return {
 							kind: 'conflict',
 							baseCommitSha: targetRef,
@@ -864,8 +1067,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						|| existingRecord.prHeadSha === null;
 					const advisoryMessage = `Pull request #${existingRecord.lastPrNumber} was closed without merging. Stale pull request tracking was cleared; nothing was merged or republished automatically.`;
 					const updatedRecord: PublicationIndexRecordV2 = {
-						...existingRecord,
-						...v2Fields,
+						...stripPendingMigrationField(existingRecord),
 						lastSubmittedBlobSha: existingRecord.lastMergedBlobSha,
 						lastCommitSha: shouldClearLastCommitSha ? null : existingRecord.lastCommitSha,
 						lastPrNumber: null,
@@ -882,6 +1084,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						updatedRecord,
 					};
 					effectiveLastMergedBlobSha = existingRecord.lastMergedBlobSha;
+					effectiveRecord = updatedRecord;
 				} else if (prState.state === 'open') {
 					const prBranch = existingRecord.prBranch ?? prState.headRef;
 					if (!prBranch || !isValidGitBranchName(prBranch)) {
@@ -908,7 +1111,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						};
 					}
 
-					const prFile = await this.getRemoteFileAtRef(slug, remotePath, actualPrHeadSha, validatedToken);
+					const prFile = await this.getRemoteFileAtRef(slug, prTrackedPath, actualPrHeadSha, validatedToken);
 					const prBlobDrifted = existingRecord.lastSubmittedBlobSha !== null
 						&& (prFile?.blobSha ?? null) !== existingRecord.lastSubmittedBlobSha;
 					const prHeadDrifted = existingRecord.prHeadSha !== null && actualPrHeadSha !== existingRecord.prHeadSha;
@@ -925,6 +1128,16 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					}
 
 					if (validProfile.publishMode === 'pr') {
+						if (existingRecord.remotePath !== remotePath) {
+							return {
+								kind: 'conflict',
+								baseCommitSha: targetRef,
+								remoteBlobSha: prFile?.blobSha ?? null,
+								remoteContent: prFile?.content ?? null,
+								expectedBaselineBlobSha: existingRecord.lastSubmittedBlobSha,
+								conflictReason: 'OPEN_PR_PATH_CHANGE_BLOCKED',
+							};
+						}
 						const prTreeSha = await this.fetchCommitTreeSha(slug, actualPrHeadSha, validatedToken);
 						const remoteTreeBlobs = await this.getTreeBlobs(
 							slug,
@@ -960,6 +1173,87 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 
 					openPrAdvisory = `Open pull request #${existingRecord.lastPrNumber} on "${prBranch}" is still open on GitHub. Publishing in direct mode will not close or update that pull request.`;
 				}
+			}
+
+			const isMigrating = effectiveRecord !== null && effectiveRecord.remotePath !== remotePath;
+			if (isMigrating && effectiveRecord !== null) {
+				const oldRemotePath = effectiveRecord.remotePath;
+				const canInspectOldInTree = isSafeDeletableMarkdownPath(oldRemotePath, validProfile.contentDir);
+				const mergedCandidates = canInspectOldInTree
+					? [...(candidateAssetPaths ?? []), oldRemotePath]
+					: candidateAssetPaths;
+				const exactModePaths = canInspectOldInTree ? new Set<string>([oldRemotePath]) : undefined;
+				const treeResult = await this.getTreeBlobsWithMeta(
+					slug,
+					targetTreeSha,
+					targetRef,
+					validatedToken,
+					mergedCandidates,
+					exactModePaths !== undefined ? { exactModePaths } : undefined,
+				);
+				const migrationStatus = await this.classifyOldRemoteFile(
+					slug,
+					oldRemotePath,
+					validProfile.contentDir,
+					targetTreeSha,
+					effectiveLastMergedBlobSha,
+					treeResult,
+					validatedToken,
+				);
+
+				const lowerNew = remotePath.normalize('NFC').toLowerCase();
+				const hasCaseVariant = hasRemoteCaseVariantCollision(treeResult, remotePath, lowerNew);
+				if (hasCaseVariant) {
+					return {
+						kind: 'conflict',
+						baseCommitSha: targetRef,
+						remoteBlobSha: null,
+						remoteContent: null,
+						expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+						conflictReason: 'REMOTE_CASE_VARIANT_PATH_COLLISION',
+						migration: migrationStatus,
+						...(recoveredBaseline ? { recoveredBaseline } : {}),
+					};
+				}
+
+				if (targetRemoteFile !== null) {
+					return {
+						kind: 'conflict',
+						baseCommitSha: targetRef,
+						remoteBlobSha: targetRemoteFile.blobSha,
+						remoteContent: targetRemoteFile.content,
+						expectedBaselineBlobSha: null,
+						conflictReason: 'REMOTE_FILE_ALREADY_EXISTS',
+						migration: migrationStatus,
+						...(recoveredBaseline ? { recoveredBaseline } : {}),
+					};
+				}
+
+				if (validProfile.publishMode === 'pr') {
+					return {
+						kind: 'ready-pr',
+						baseCommitSha: targetRef,
+						baseTreeSha: targetTreeSha,
+						remoteBlobSha: null,
+						remoteContent: null,
+						remoteTreeBlobs: treeResult.blobs,
+						existingOpenPr: null,
+						migration: migrationStatus,
+						...(recoveredBaseline ? { recoveredBaseline } : {}),
+					};
+				}
+
+				return {
+					kind: 'ready-direct',
+					baseCommitSha: targetRef,
+					baseTreeSha: targetTreeSha,
+					remoteBlobSha: null,
+					remoteContent: null,
+					remoteTreeBlobs: treeResult.blobs,
+					migration: migrationStatus,
+					...(openPrAdvisory !== undefined ? { openPrAdvisory } : {}),
+					...(recoveredBaseline ? { recoveredBaseline } : {}),
+				};
 			}
 
 			if (effectiveLastMergedBlobSha === null && targetRemoteFile !== null) {
@@ -1191,6 +1485,50 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			}
 		}
 
+		const commitTextCheck = validateBatchCommitText({
+			commitMessage: payload.commitMessage,
+			...(payload.prTitle !== undefined ? { prTitle: payload.prTitle } : {}),
+			...(payload.prBody !== undefined ? { prBody: payload.prBody } : {}),
+		});
+		if (!commitTextCheck.ok) {
+			return {
+				status: 'failed',
+				code: 'validation-error',
+				summary: commitTextCheck.error,
+				retryable: false,
+			};
+		}
+
+		const existingOpenPrNumber = payload.existingPrNumber ?? null;
+		const existingOpenPrBranch = payload.existingPrBranch ?? null;
+		const isUpdatingOpenPr = profile.publishMode === 'pr'
+			&& existingOpenPrNumber !== null
+			&& existingOpenPrBranch !== null;
+
+		const singleWritePaths: PosixRelativePath[] = [
+			payload.remotePath,
+			...payload.assets.map((asset) => asset.targetRepoPath),
+		];
+		const deleteValidation = validateDeletePaths({
+			deletePaths: payload.deletePaths,
+			contentDir: profile.contentDir,
+			noteWritePaths: [payload.remotePath],
+			writePaths: singleWritePaths,
+			reusablePaths: candidateReusableShas.size > 0 ? new Set(candidateReusableShas.keys()) : new Set(),
+			maxCount: 1,
+			baseCommitSha: payload.baseCommitSha,
+			baseTreeSha: payload.baseTreeSha,
+			isUpdatingOpenPr,
+		});
+		if (!deleteValidation.ok) {
+			return {
+				status: 'failed',
+				code: 'validation-error',
+				summary: deleteValidation.error,
+				retryable: false,
+			};
+		}
+
 		const slug = parseRepoSlug(profile.targetRepo);
 		const consumed = this.confirmationRegistry.consume(payload.confirmationSessionId, {
 			now: this.clock.nowIso(),
@@ -1205,6 +1543,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			},
 			snapshotHash: payload.snapshotHash,
 			artifactPins: buildConfirmationPins(payload),
+			...(deleteValidation.deletePins.length > 0 ? { deletePins: deleteValidation.deletePins } : {}),
 		});
 		if (!consumed.ok) {
 			return {
@@ -1214,6 +1553,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				retryable: false,
 			};
 		}
+		const consumedDeletePins = consumed.session.deletePins ?? [];
 
 		if (profile.publishMode === 'pr' && payload.baseCommitSha === null) {
 			return {
@@ -1262,7 +1602,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			let baseTreeSha: string | null = payload.baseTreeSha ?? null;
 			const verifiedReusablePaths = new Set<PosixRelativePath>();
 
-			if (candidateReusablePaths.length > 0 && payload.baseCommitSha !== null) {
+			if ((candidateReusablePaths.length > 0 || consumedDeletePins.length > 0) && payload.baseCommitSha !== null) {
 				emitProgress('verifying-base-tree');
 				const verifiedBaseTreeSha = await this.fetchCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
 				if (!GIT_SHA1_PATTERN.test(verifiedBaseTreeSha)) {
@@ -1283,13 +1623,16 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				}
 				baseTreeSha = verifiedBaseTreeSha;
 
-				const liveTreeBlobs = await this.getTreeBlobs(
+				const deletePinPaths = consumedDeletePins.map((pin) => pin.repoPath);
+				const liveTreeResult = await this.getTreeBlobsWithMeta(
 					slug,
 					verifiedBaseTreeSha,
 					payload.baseCommitSha,
 					validatedToken.token,
-					candidateReusablePaths,
+					[...candidateReusablePaths, ...deletePinPaths],
+					deletePinPaths.length > 0 ? { exactModePaths: new Set(deletePinPaths) } : undefined,
 				);
+				const liveTreeBlobs = liveTreeResult.blobs;
 				for (const repoPath of candidateReusablePaths) {
 					const expectedSha = candidateReusableShas.get(repoPath);
 					const remoteSha = Object.prototype.hasOwnProperty.call(liveTreeBlobs, repoPath)
@@ -1305,15 +1648,27 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					}
 					verifiedReusablePaths.add(repoPath);
 				}
+
+				if (consumedDeletePins.length > 0) {
+					const deleteCheck = await this.verifyDeletePinsInBaseTree(
+						slug,
+						verifiedBaseTreeSha,
+						consumedDeletePins,
+						liveTreeResult,
+						validatedToken.token,
+					);
+					if (!deleteCheck.ok) {
+						return {
+							status: 'conflict',
+							reason: deleteCheck.reason,
+							remoteCommitSha: payload.baseCommitSha,
+							remoteBlobSha: deleteCheck.observedBlobSha,
+						};
+					}
+				}
 			} else if (baseTreeSha === null && payload.baseCommitSha !== null) {
 				baseTreeSha = await this.fetchCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
 			}
-
-			const existingOpenPrNumber = payload.existingPrNumber ?? null;
-			const existingOpenPrBranch = payload.existingPrBranch ?? null;
-			const isUpdatingOpenPr = profile.publishMode === 'pr'
-				&& existingOpenPrNumber !== null
-				&& existingOpenPrBranch !== null;
 
 			let prBranch: string | null = null;
 			if (profile.publishMode === 'pr') {
@@ -1368,7 +1723,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				readonly path: string;
 				readonly mode: '100644';
 				readonly type: 'blob';
-				readonly sha: GitBlobSha1;
+				readonly sha: GitBlobSha1 | null;
 			}> = [
 				{
 					path: payload.remotePath,
@@ -1419,6 +1774,15 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					uploadedAssets += 1;
 					processedAssets += 1;
 				}
+			}
+
+			for (const deletePin of consumedDeletePins) {
+				treeEntries.push({
+					path: deletePin.repoPath,
+					mode: '100644',
+					type: 'blob',
+					sha: null,
+				});
 			}
 
 			emitProgress('creating-tree');
@@ -1592,7 +1956,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 							: `Publish ${payload.remotePath}`,
 						head: prBranch,
 						base: profile.targetBranch,
-						body: payload.prBody ?? `Published via Baukasten Press (${payload.intentId}).`,
+						body: payload.prBody ?? buildSafeSinglePrBody(payload, consumedDeletePins),
 					},
 					validatedToken.token,
 				);
@@ -1831,11 +2195,32 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						updatedAt: this.clock.nowIso(),
 					};
 				}
+				let verifiedOldPathDeleted: boolean | undefined;
+				if (pending.migratedFromRemotePath !== undefined) {
+					const oldCheck = await this.inspectOldPathAbsenceInCommit(
+						slug,
+						matchedCommitSha,
+						pending.migratedFromRemotePath,
+						validatedToken.token,
+					);
+					if (oldCheck.ambiguous) {
+						return {
+							status: 'unresolved-reconciliation-required',
+							reason: `Matched commit ${matchedCommitSha.slice(0, 8)} verified "${pending.remotePath}", but deletion status of "${stripBidiAndControlChars(pending.migratedFromRemotePath)}" could not be verified unambiguously.`,
+							historyUrl,
+							pagesFetched,
+							commitsScanned,
+							updatedAt: this.clock.nowIso(),
+						};
+					}
+					verifiedOldPathDeleted = oldCheck.deleted;
+				}
 				return {
 					status: 'committed-and-merged',
 					commitSha: matchedCommitSha,
 					blobSha: committedFile.blobSha,
 					updatedAt: this.clock.nowIso(),
+					...(verifiedOldPathDeleted !== undefined ? { verifiedOldPathDeleted } : {}),
 				};
 			}
 
@@ -2045,6 +2430,26 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 							updatedAt: this.clock.nowIso(),
 						};
 					}
+					let verifiedOldPathDeleted: boolean | undefined;
+					if (pending.migratedFromRemotePath !== undefined) {
+						const oldCheck = await this.inspectOldPathAbsenceInCommit(
+							slug,
+							matchedPr.mergeCommitSha,
+							pending.migratedFromRemotePath,
+							validatedToken.token,
+						);
+						if (oldCheck.ambiguous) {
+							return {
+								status: 'unresolved-reconciliation-required',
+								reason: `Merged pull request #${matchedPr.number} verified "${pending.remotePath}", but deletion status of "${stripBidiAndControlChars(pending.migratedFromRemotePath)}" could not be verified unambiguously.`,
+								historyUrl,
+								pagesFetched,
+								commitsScanned,
+								updatedAt: this.clock.nowIso(),
+							};
+						}
+						verifiedOldPathDeleted = oldCheck.deleted;
+					}
 					return {
 						status: 'pr-merged',
 						prNumber: matchedPr.number,
@@ -2053,6 +2458,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						commitSha: matchedPr.mergeCommitSha,
 						blobSha: mergedFile.blobSha,
 						updatedAt: normalizeGitHubTimestampOrFallback(matchedPr.mergedAt, this.clock.nowIso()),
+						...(verifiedOldPathDeleted !== undefined ? { verifiedOldPathDeleted } : {}),
 					};
 				}
 			}
@@ -2231,11 +2637,29 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			}
 
 			const remoteFile = await this.getRemoteFileAtRef(slug, remotePath, commitSha, validatedToken.token);
+			let verifiedOldPathDeleted: boolean | undefined;
+			let oldPathCheckAmbiguous: boolean | undefined;
+			if (pendingContext?.migratedFromRemotePath !== undefined && remoteFile !== null) {
+				const oldCheck = await this.inspectOldPathAbsenceInCommit(
+					slug,
+					commitSha,
+					pendingContext.migratedFromRemotePath,
+					validatedToken.token,
+				);
+				if (oldCheck.ambiguous) {
+					oldPathCheckAmbiguous = true;
+					verifiedOldPathDeleted = false;
+				} else {
+					verifiedOldPathDeleted = oldCheck.deleted;
+				}
+			}
 			return {
 				ok: true,
 				commitSha,
 				blobSha: remoteFile?.blobSha ?? null,
 				commitUrl: htmlUrl,
+				...(verifiedOldPathDeleted !== undefined ? { verifiedOldPathDeleted } : {}),
+				...(oldPathCheckAmbiguous !== undefined ? { oldPathCheckAmbiguous } : {}),
 			};
 		} catch (error: unknown) {
 			const providerError = toProviderError(error);
@@ -2397,6 +2821,22 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					summary: `Merged pull request #${matchedPr.number} commit ${matchedPr.mergeCommitSha.slice(0, 8)} does not contain "${remotePath}" on GitHub.`,
 				};
 			}
+			let verifiedOldPathDeleted: boolean | undefined;
+			let oldPathCheckAmbiguous: boolean | undefined;
+			if (pendingContext.migratedFromRemotePath !== undefined) {
+				const oldCheck = await this.inspectOldPathAbsenceInCommit(
+					slug,
+					matchedPr.mergeCommitSha,
+					pendingContext.migratedFromRemotePath,
+					token,
+				);
+				if (oldCheck.ambiguous) {
+					oldPathCheckAmbiguous = true;
+					verifiedOldPathDeleted = false;
+				} else {
+					verifiedOldPathDeleted = oldCheck.deleted;
+				}
+			}
 			return {
 				ok: true,
 				commitSha,
@@ -2412,6 +2852,8 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					mergeCommitSha: matchedPr.mergeCommitSha,
 					mergedBlobSha: mergedFile.blobSha,
 				},
+				...(verifiedOldPathDeleted !== undefined ? { verifiedOldPathDeleted } : {}),
+				...(oldPathCheckAmbiguous !== undefined ? { oldPathCheckAmbiguous } : {}),
 			};
 		}
 
@@ -3269,6 +3711,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		const seenLocal = new Set<string>();
 		const seenRemoteLower = new Set<string>();
 		const allCandidatePaths: PosixRelativePath[] = [];
+		const exactModePaths = new Set<string>();
 
 		for (const item of items) {
 			if (!isSafeBatchRepoTargetPath(item.targetNotePath)) {
@@ -3287,6 +3730,14 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			}
 			seenRemoteLower.add(lowerRemote);
 			allCandidatePaths.push(item.targetNotePath);
+			const candidateOldPath = item.oldRemotePath
+				?? (item.existingRecord !== null && item.existingRecord.remotePath !== item.targetNotePath
+					? item.existingRecord.remotePath
+					: null);
+			if (candidateOldPath !== null && isSafeDeletableMarkdownPath(candidateOldPath, validProfile.contentDir)) {
+				allCandidatePaths.push(candidateOldPath);
+				exactModePaths.add(candidateOldPath);
+			}
 		}
 
 		if (candidateAssetPaths !== undefined) {
@@ -3309,6 +3760,21 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					remoteTreeTruncated: false,
 					remoteTreeBlobs: new Map(),
 					notes: items.map((item) => {
+						const oldPath = item.oldRemotePath
+							?? (item.existingRecord !== null && item.existingRecord.remotePath !== item.targetNotePath
+								? item.existingRecord.remotePath
+								: null);
+						const migration: RemoteMigrationOldFileStatus | undefined = oldPath !== null
+							? {
+								oldRemotePath: oldPath,
+								status: isSafeDeletableMarkdownPath(oldPath, validProfile.contentDir)
+									? 'missing'
+									: 'outside-content-dir',
+								remoteBlobSha: null,
+								expectedBaselineBlobSha: item.existingRecord?.lastMergedBlobSha ?? null,
+								mode: null,
+							}
+							: undefined;
 						const remoteSync: RemoteSyncStatus = item.existingRecord?.pendingPublish !== undefined
 							? {
 								kind: 'reconciliation-required',
@@ -3328,6 +3794,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 							treeMatch: evaluateRemoteTreeMatch(remoteSync, item.expectedNoteBlobSha, []),
 							openPrAdvisory: false,
 							blockedByOpenPr: false,
+							...(migration !== undefined ? { migration } : {}),
 						};
 					}),
 				};
@@ -3341,6 +3808,21 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					remoteTreeTruncated: false,
 					remoteTreeBlobs: new Map(),
 					notes: items.map((item) => {
+						const oldPath = item.oldRemotePath
+							?? (item.existingRecord !== null && item.existingRecord.remotePath !== item.targetNotePath
+								? item.existingRecord.remotePath
+								: null);
+						const migration: RemoteMigrationOldFileStatus | undefined = oldPath !== null
+							? {
+								oldRemotePath: oldPath,
+								status: isSafeDeletableMarkdownPath(oldPath, validProfile.contentDir)
+									? 'missing'
+									: 'outside-content-dir',
+								remoteBlobSha: null,
+								expectedBaselineBlobSha: item.existingRecord?.lastMergedBlobSha ?? null,
+								mode: null,
+							}
+							: undefined;
 						const remoteSync: RemoteSyncStatus = item.existingRecord?.pendingPublish !== undefined
 							? {
 								kind: 'reconciliation-required',
@@ -3360,6 +3842,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 							treeMatch: evaluateRemoteTreeMatch(remoteSync, item.expectedNoteBlobSha, []),
 							openPrAdvisory: false,
 							blockedByOpenPr: false,
+							...(migration !== undefined ? { migration } : {}),
 						};
 					}),
 				};
@@ -3378,6 +3861,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				targetRef,
 				validatedToken,
 				allCandidatePaths,
+				exactModePaths.size > 0 ? { exactModePaths } : undefined,
 			);
 			const remoteTreeBlobsRecord = treeResult.blobs;
 			const remoteTreeBlobsMap = new Map<PosixRelativePath, GitBlobSha1>();
@@ -3389,6 +3873,12 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				const lower = repoPath.normalize('NFC').toLowerCase();
 				if (!remoteLowerToCanonical.has(lower)) {
 					remoteLowerToCanonical.set(lower, repoPath);
+				}
+			}
+			for (const nonRegPath of treeResult.nonRegularPaths) {
+				const lower = nonRegPath.normalize('NFC').toLowerCase();
+				if (!remoteLowerToCanonical.has(lower)) {
+					remoteLowerToCanonical.set(lower, nonRegPath);
 				}
 			}
 
@@ -3459,11 +3949,13 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				let blockedByOpenPr = false;
 				let existingOpenPrRef: { readonly prNumber: number; readonly prBranch: string; readonly prHeadSha: GitCommitSha1 } | null = null;
 				let effectiveLastMergedBlobSha: GitBlobSha1 | null = existingRecord?.lastMergedBlobSha ?? null;
+				let effectiveRecord: PublicationIndexRecordV2 | null = existingRecord;
 				let earlyConflict: RemoteSyncStatus | null = null;
 
 				if (existingRecord !== null && existingRecord.lastPrNumber !== null) {
 					const prState = await this.getPullRequest(slug, existingRecord.lastPrNumber, validatedToken);
-					const v2Fields = ensureRecordV2Fields(existingRecord);
+					const pendingMigration = existingRecord.pendingMigration;
+					const prTrackedPath = pendingMigration?.targetRemotePath ?? existingRecord.remotePath;
 
 					if (prState.merged) {
 						const mergeCommitSha = prState.mergeCommitSha;
@@ -3478,7 +3970,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 								conflictReason: 'MERGE_COMMIT_UNREACHABLE',
 							};
 						} else {
-							const mergeFile = await this.tryGetRemoteFileAtRefStrict(slug, item.targetNotePath, mergeCommitSha, validatedToken);
+							const mergeFile = await this.tryGetRemoteFileAtRefStrict(slug, prTrackedPath, mergeCommitSha, validatedToken);
 							if (mergeFile === null) {
 								const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
 								earlyConflict = {
@@ -3490,9 +3982,34 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 									conflictReason: 'MERGE_COMMIT_UNREACHABLE',
 								};
 							} else {
+								let verifiedOldPathDeleted: boolean | undefined;
+								let oldPathCheckAmbiguous: boolean | undefined;
+								if (pendingMigration !== undefined) {
+									const oldCheck = await this.inspectOldPathAbsenceInCommit(
+										slug,
+										mergeCommitSha,
+										existingRecord.remotePath,
+										validatedToken,
+									);
+									if (oldCheck.ambiguous) {
+										oldPathCheckAmbiguous = true;
+										verifiedOldPathDeleted = false;
+									} else {
+										verifiedOldPathDeleted = oldCheck.deleted;
+									}
+								}
+								let targetBlobAtPrPath: GitBlobSha1 | null = treeBlobSha;
+								if (prTrackedPath !== item.targetNotePath) {
+									if (Object.prototype.hasOwnProperty.call(remoteTreeBlobsRecord, prTrackedPath)) {
+										targetBlobAtPrPath = remoteTreeBlobsRecord[prTrackedPath] ?? null;
+									} else {
+										const fetched = await this.getRemoteFileAtRef(slug, prTrackedPath, targetRef, validatedToken);
+										targetBlobAtPrPath = fetched?.blobSha ?? null;
+									}
+								}
 								const submittedMismatch = existingRecord.lastSubmittedBlobSha !== null
 									&& mergeFile.blobSha !== existingRecord.lastSubmittedBlobSha;
-								const postMergeDrift = treeBlobSha !== mergeFile.blobSha;
+								const postMergeDrift = targetBlobAtPrPath !== mergeFile.blobSha;
 								const advisoryMessage = postMergeDrift && submittedMismatch
 									? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}); the merged content differed from your last submitted draft and the target branch changed afterward.`
 									: postMergeDrift
@@ -3501,8 +4018,8 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 											? `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}); the merged file differed from your last submitted draft. Local baseline updated to the merged commit.`
 											: `Pull request #${existingRecord.lastPrNumber} was merged (${mergeCommitSha.slice(0, 8)}). Local baseline updated to match the merged commit.`;
 								const updatedRecord: PublicationIndexRecordV2 = {
-									...existingRecord,
-									...v2Fields,
+									...stripPendingMigrationField(existingRecord),
+									remotePath: prTrackedPath,
 									lastMergedBlobSha: mergeFile.blobSha,
 									lastSubmittedBlobSha: mergeFile.blobSha,
 									lastCommitSha: mergeCommitSha,
@@ -3522,9 +4039,12 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 									postMergeDrift,
 									advisoryMessage,
 									updatedRecord,
+									...(verifiedOldPathDeleted !== undefined ? { verifiedOldPathDeleted } : {}),
+									...(oldPathCheckAmbiguous !== undefined ? { oldPathCheckAmbiguous } : {}),
 								};
 								effectiveLastMergedBlobSha = mergeFile.blobSha;
-								if (postMergeDrift) {
+								effectiveRecord = updatedRecord;
+								if (postMergeDrift && prTrackedPath === item.targetNotePath) {
 									const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
 									earlyConflict = {
 										kind: 'conflict',
@@ -3544,8 +4064,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 							|| existingRecord.prHeadSha === null;
 						const advisoryMessage = `Pull request #${existingRecord.lastPrNumber} was closed without merging. Stale pull request tracking was cleared; nothing was merged or republished automatically.`;
 						const updatedRecord: PublicationIndexRecordV2 = {
-							...existingRecord,
-							...v2Fields,
+							...stripPendingMigrationField(existingRecord),
 							lastSubmittedBlobSha: existingRecord.lastMergedBlobSha,
 							lastCommitSha: shouldClearLastCommitSha ? null : existingRecord.lastCommitSha,
 							lastPrNumber: null,
@@ -3562,6 +4081,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 							updatedRecord,
 						};
 						effectiveLastMergedBlobSha = existingRecord.lastMergedBlobSha;
+						effectiveRecord = updatedRecord;
 					} else if (prState.state === 'open') {
 						const prBranch = existingRecord.prBranch ?? prState.headRef;
 						if (!prBranch || !isValidGitBranchName(prBranch)) {
@@ -3587,7 +4107,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 									conflictReason: 'PR_BRANCH_DELETED',
 								};
 							} else {
-								const prFile = await this.getRemoteFileAtRef(slug, item.targetNotePath, actualPrHeadSha, validatedToken);
+								const prFile = await this.getRemoteFileAtRef(slug, prTrackedPath, actualPrHeadSha, validatedToken);
 								const prBlobDrifted = existingRecord.lastSubmittedBlobSha !== null
 									&& (prFile?.blobSha ?? null) !== existingRecord.lastSubmittedBlobSha;
 								const prHeadDrifted = existingRecord.prHeadSha !== null && actualPrHeadSha !== existingRecord.prHeadSha;
@@ -3616,13 +4136,31 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					}
 				}
 
+				const isMigrating = effectiveRecord !== null && effectiveRecord.remotePath !== item.targetNotePath;
+				let migrationStatus: RemoteMigrationOldFileStatus | undefined;
+				if (isMigrating && effectiveRecord !== null) {
+					migrationStatus = await this.classifyOldRemoteFile(
+						slug,
+						effectiveRecord.remotePath,
+						validProfile.contentDir,
+						baseTreeSha,
+						effectiveLastMergedBlobSha,
+						treeResult,
+						validatedToken,
+					);
+				}
+
 				if (earlyConflict !== null) {
+					const conflictWithMigration: RemoteSyncStatus = migrationStatus !== undefined && earlyConflict.kind === 'conflict'
+						? { ...earlyConflict, migration: migrationStatus }
+						: earlyConflict;
 					noteResults.push({
 						localPath: item.localPath,
-						remoteSync: earlyConflict,
-						treeMatch: evaluateRemoteTreeMatch(earlyConflict, item.expectedNoteBlobSha, []),
+						remoteSync: conflictWithMigration,
+						treeMatch: evaluateRemoteTreeMatch(conflictWithMigration, item.expectedNoteBlobSha, []),
 						openPrAdvisory: false,
 						blockedByOpenPr: false,
+						...(migrationStatus !== undefined ? { migration: migrationStatus } : {}),
 					});
 					continue;
 				}
@@ -3636,6 +4174,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						remoteContent: null,
 						remoteTreeBlobs: remoteTreeBlobsRecord,
 						existingOpenPr: existingOpenPrRef,
+						...(migrationStatus !== undefined ? { migration: migrationStatus } : {}),
 					};
 					noteResults.push({
 						localPath: item.localPath,
@@ -3643,11 +4182,35 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						treeMatch: evaluateRemoteTreeMatch(blockedPrSync, item.expectedNoteBlobSha, []),
 						openPrAdvisory: false,
 						blockedByOpenPr: true,
+						...(migrationStatus !== undefined ? { migration: migrationStatus } : {}),
 					});
 					continue;
 				}
 
-				if (effectiveLastMergedBlobSha === null && treeBlobSha !== null) {
+				if (isMigrating && treeBlobSha !== null) {
+					const remoteSnap = await loadRemoteFile();
+					const conflictSync: RemoteSyncStatus = {
+						kind: 'conflict',
+						baseCommitSha: targetRef,
+						remoteBlobSha: remoteSnap?.blobSha ?? treeBlobSha,
+						remoteContent: remoteSnap?.content ?? null,
+						expectedBaselineBlobSha: null,
+						conflictReason: 'REMOTE_FILE_ALREADY_EXISTS',
+						...(migrationStatus !== undefined ? { migration: migrationStatus } : {}),
+						...(recoveredBaseline ? { recoveredBaseline } : {}),
+					};
+					noteResults.push({
+						localPath: item.localPath,
+						remoteSync: conflictSync,
+						treeMatch: evaluateRemoteTreeMatch(conflictSync, item.expectedNoteBlobSha, []),
+						openPrAdvisory,
+						blockedByOpenPr: false,
+						...(migrationStatus !== undefined ? { migration: migrationStatus } : {}),
+					});
+					continue;
+				}
+
+				if (!isMigrating && effectiveLastMergedBlobSha === null && treeBlobSha !== null) {
 					const remoteSnap = await loadRemoteFile();
 					const conflictSync: RemoteSyncStatus = {
 						kind: 'conflict',
@@ -3668,7 +4231,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					continue;
 				}
 
-				if (effectiveLastMergedBlobSha !== null && treeBlobSha !== effectiveLastMergedBlobSha) {
+				if (!isMigrating && effectiveLastMergedBlobSha !== null && treeBlobSha !== effectiveLastMergedBlobSha) {
 					const remoteSnap = treeBlobSha !== null ? await loadRemoteFile() : null;
 					const conflictSync: RemoteSyncStatus = {
 						kind: 'conflict',
@@ -3689,26 +4252,29 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					continue;
 				}
 
-				const noteDiffers = treeBlobSha !== null && treeBlobSha !== item.expectedNoteBlobSha;
+				const noteDiffers = !isMigrating && treeBlobSha !== null && treeBlobSha !== item.expectedNoteBlobSha;
 				const remoteSnap = noteDiffers ? await loadRemoteFile() : null;
+				const effectiveRemoteBlobSha = isMigrating ? null : treeBlobSha;
 				const readySync: RemoteSyncStatus = validProfile.publishMode === 'pr'
 					? {
 						kind: 'ready-pr',
 						baseCommitSha: targetRef,
 						baseTreeSha,
-						remoteBlobSha: treeBlobSha,
+						remoteBlobSha: effectiveRemoteBlobSha,
 						remoteContent: remoteSnap?.content ?? null,
 						remoteTreeBlobs: remoteTreeBlobsRecord,
 						existingOpenPr: null,
+						...(migrationStatus !== undefined ? { migration: migrationStatus } : {}),
 						...(recoveredBaseline ? { recoveredBaseline } : {}),
 					}
 					: {
 						kind: 'ready-direct',
 						baseCommitSha: targetRef,
 						baseTreeSha,
-						remoteBlobSha: treeBlobSha,
+						remoteBlobSha: effectiveRemoteBlobSha,
 						remoteContent: remoteSnap?.content ?? null,
 						remoteTreeBlobs: remoteTreeBlobsRecord,
+						...(migrationStatus !== undefined ? { migration: migrationStatus } : {}),
 						...(openPrAdvisoryText !== undefined ? { openPrAdvisory: openPrAdvisoryText } : {}),
 						...(recoveredBaseline ? { recoveredBaseline } : {}),
 					};
@@ -3718,6 +4284,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					treeMatch: evaluateRemoteTreeMatch(readySync, item.expectedNoteBlobSha, []),
 					openPrAdvisory,
 					blockedByOpenPr: false,
+					...(migrationStatus !== undefined ? { migration: migrationStatus } : {}),
 				});
 			}
 
@@ -3923,6 +4490,20 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			}
 		}
 
+		const deleteValidation = validateDeletePaths({
+			deletePaths: payload.deletePaths,
+			contentDir: profile.contentDir,
+			noteWritePaths: payload.notes.map((note) => note.remotePath),
+			writePaths: allRepoPaths,
+			reusablePaths: candidateReusableShas.size > 0 ? new Set(candidateReusableShas.keys()) : new Set(),
+			maxCount: MAX_BATCH_NOTES,
+			baseCommitSha: payload.baseCommitSha,
+			baseTreeSha: payload.baseTreeSha,
+		});
+		if (!deleteValidation.ok) {
+			return fail('validation-error', deleteValidation.error);
+		}
+
 		const slug = parseRepoSlug(profile.targetRepo);
 		const consumed = this.confirmationRegistry.consume(payload.confirmationSessionId, {
 			now: this.clock.nowIso(),
@@ -3937,10 +4518,12 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			},
 			snapshotHash: payload.batchSnapshotHash,
 			artifactPins: buildBatchConfirmationPins(payload),
+			...(deleteValidation.deletePins.length > 0 ? { deletePins: deleteValidation.deletePins } : {}),
 		});
 		if (!consumed.ok) {
 			return fail('validation-error', consumed.reason);
 		}
+		const consumedDeletePins = consumed.session.deletePins ?? [];
 
 		const totalCount = payload.notes.length + payload.assets.length;
 		const emitProgress = (
@@ -3964,7 +4547,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			let baseTreeSha: string | null = payload.baseTreeSha ?? null;
 			const verifiedReusablePaths = new Set<PosixRelativePath>();
 
-			if (candidateReusablePaths.length > 0 && payload.baseCommitSha !== null) {
+			if ((candidateReusablePaths.length > 0 || consumedDeletePins.length > 0) && payload.baseCommitSha !== null) {
 				const verifiedBaseTreeSha = await this.fetchCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
 				if (!GIT_SHA1_PATTERN.test(verifiedBaseTreeSha)) {
 					return fail('validation-error', 'Verified base commit tree SHA is invalid.');
@@ -3973,13 +4556,16 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					return fail('validation-error', 'Supplied baseTreeSha does not match the pinned base commit tree on GitHub.');
 				}
 				baseTreeSha = verifiedBaseTreeSha;
-				const liveTreeBlobs = await this.getTreeBlobs(
+				const deletePinPaths = consumedDeletePins.map((pin) => pin.repoPath);
+				const liveTreeResult = await this.getTreeBlobsWithMeta(
 					slug,
 					verifiedBaseTreeSha,
 					payload.baseCommitSha,
 					validatedToken.token,
-					candidateReusablePaths,
+					[...candidateReusablePaths, ...deletePinPaths],
+					deletePinPaths.length > 0 ? { exactModePaths: new Set(deletePinPaths) } : undefined,
 				);
+				const liveTreeBlobs = liveTreeResult.blobs;
 				for (const repoPath of candidateReusablePaths) {
 					const expectedSha = candidateReusableShas.get(repoPath);
 					const remoteSha = Object.prototype.hasOwnProperty.call(liveTreeBlobs, repoPath)
@@ -3989,6 +4575,18 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						return fail('validation-error', `Reusable remote asset "${repoPath}" could not be re-verified in the base commit tree.`);
 					}
 					verifiedReusablePaths.add(repoPath);
+				}
+				if (consumedDeletePins.length > 0) {
+					const deleteCheck = await this.verifyDeletePinsInBaseTree(
+						slug,
+						verifiedBaseTreeSha,
+						consumedDeletePins,
+						liveTreeResult,
+						validatedToken.token,
+					);
+					if (!deleteCheck.ok) {
+						return { kind: 'conflict', reason: deleteCheck.reason };
+					}
 				}
 			} else if (baseTreeSha === null && payload.baseCommitSha !== null) {
 				baseTreeSha = await this.fetchCommitTreeSha(slug, payload.baseCommitSha, validatedToken.token);
@@ -4022,7 +4620,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				readonly path: string;
 				readonly mode: '100644';
 				readonly type: 'blob';
-				readonly sha: GitBlobSha1;
+				readonly sha: GitBlobSha1 | null;
 			}> = [];
 
 			let progressIndex = 0;
@@ -4110,6 +4708,15 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				uploadedBlobs += 1;
 			}
 
+			for (const deletePin of consumedDeletePins) {
+				treeEntries.push({
+					path: deletePin.repoPath,
+					mode: '100644',
+					type: 'blob',
+					sha: null,
+				});
+			}
+
 			if (options?.shouldAbortBeforeTree?.() === true) {
 				return fail('validation-error', 'Batch publish cancelled before creating Git tree.');
 			}
@@ -4188,7 +4795,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					: `Batch publish ${payload.notes.length} note(s)`;
 				const safeBody = payload.prBody !== undefined
 					? payload.prBody
-					: buildSafeBatchPrBody(payload.notes, assetTransfer, payload.intentId);
+					: buildSafeBatchPrBody(payload.notes, assetTransfer, payload.intentId, consumedDeletePins);
 				const createdPr = await this.createPullRequest(
 					slug,
 					{
@@ -4322,11 +4929,26 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		const historyUrl = buildBatchHistoryUrl(slug, activeBranch);
 
 		try {
+			const oldPathEntries: Array<{
+				readonly localPath: PosixRelativePath;
+				readonly oldRemotePath: PosixRelativePath;
+			}> = [];
+			if (outcome.status === 'committed-and-merged' || outcome.status === 'pr-merged') {
+				for (const record of records) {
+					if (record.pendingPublish?.migratedFromRemotePath !== undefined) {
+						oldPathEntries.push({
+							localPath: record.localPath,
+							oldRemotePath: record.pendingPublish.migratedFromRemotePath,
+						});
+					}
+				}
+			}
 			const verifiedMap = await this.verifyBatchPathsInCommitTree(
 				slug,
 				commitToInspect,
 				remotePaths,
 				validatedToken.token,
+				oldPathEntries,
 			);
 			if (!verifiedMap.ok) {
 				return {
@@ -4344,6 +4966,9 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					commitSha: outcome.commitSha,
 					verifiedNoteBlobShas: verifiedMap.blobs,
 					updatedAt: outcome.updatedAt,
+					...(verifiedMap.verifiedOldPathDeletedByLocalPath !== undefined
+						? { verifiedOldPathDeletedByLocalPath: verifiedMap.verifiedOldPathDeletedByLocalPath }
+						: {}),
 				};
 			}
 			if (outcome.status === 'pr-open') {
@@ -4364,6 +4989,9 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				commitSha: outcome.commitSha,
 				verifiedNoteBlobShas: verifiedMap.blobs,
 				updatedAt: outcome.updatedAt,
+				...(verifiedMap.verifiedOldPathDeletedByLocalPath !== undefined
+					? { verifiedOldPathDeletedByLocalPath: verifiedMap.verifiedOldPathDeletedByLocalPath }
+					: {}),
 			};
 		} catch (error: unknown) {
 			return {
@@ -4424,11 +5052,15 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			: commitSha;
 
 		try {
+			const checkOldPaths = pendingContext?.oldRemotePathEntries !== undefined
+				&& (pendingContext.publishMode === 'direct' || singleResult.associatedPr?.merged === true);
 			const verified = await this.verifyBatchPathsInCommitTree(
 				slug,
 				shaToVerify,
 				remotePaths,
 				validatedToken.token,
+				checkOldPaths ? pendingContext.oldRemotePathEntries : [],
+				{ allowAmbiguousOldPath: true },
 			);
 			if (!verified.ok) {
 				return {
@@ -4456,6 +5088,10 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						},
 					}
 					: {}),
+				...(verified.verifiedOldPathDeletedByLocalPath !== undefined
+					? { verifiedOldPathDeletedByLocalPath: verified.verifiedOldPathDeletedByLocalPath }
+					: {}),
+				...(verified.oldPathCheckAmbiguous === true ? { oldPathCheckAmbiguous: true } : {}),
 			};
 		} catch (error: unknown) {
 			const providerError = toProviderError(error);
@@ -4472,9 +5108,35 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		commitSha: GitCommitSha1,
 		remotePaths: readonly PosixRelativePath[],
 		token: string,
-	): Promise<{ readonly ok: true; readonly blobs: Readonly<Record<string, GitBlobSha1>> } | { readonly ok: false; readonly reason: string }> {
+		oldPathEntries: readonly { readonly localPath: PosixRelativePath; readonly oldRemotePath: PosixRelativePath }[] = [],
+		options?: { readonly allowAmbiguousOldPath?: boolean },
+	): Promise<
+		| {
+			readonly ok: true;
+			readonly blobs: Readonly<Record<string, GitBlobSha1>>;
+			readonly verifiedOldPathDeletedByLocalPath?: Readonly<Record<string, boolean>>;
+			readonly oldPathCheckAmbiguous?: boolean;
+		}
+		| { readonly ok: false; readonly reason: string }
+	> {
 		const treeSha = await this.fetchCommitTreeSha(slug, commitSha, token);
-		const treeBlobs = await this.getTreeBlobs(slug, treeSha, commitSha, token, remotePaths);
+		const safeOldPaths: PosixRelativePath[] = [];
+		const exactModePaths = new Set<string>();
+		for (const entry of oldPathEntries) {
+			if (isSafeCandidateAssetPath(entry.oldRemotePath)) {
+				safeOldPaths.push(entry.oldRemotePath);
+				exactModePaths.add(entry.oldRemotePath);
+			}
+		}
+		const treeResult = await this.getTreeBlobsWithMeta(
+			slug,
+			treeSha,
+			commitSha,
+			token,
+			[...remotePaths, ...safeOldPaths],
+			exactModePaths.size > 0 ? { exactModePaths } : undefined,
+		);
+		const treeBlobs = treeResult.blobs;
 		const verified = Object.create(null) as Record<string, GitBlobSha1>;
 		const missing: string[] = [];
 		for (const remotePath of remotePaths) {
@@ -4493,7 +5155,327 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				reason: `Commit ${commitSha.slice(0, 8)} is missing expected batch file(s): ${missing.join(', ')}.`,
 			};
 		}
-		return { ok: true, blobs: verified };
+		if (oldPathEntries.length === 0) {
+			return { ok: true, blobs: verified };
+		}
+
+		const deletedByLocal = Object.create(null) as Record<string, boolean>;
+		let anyAmbiguous = false;
+		for (const entry of oldPathEntries) {
+			const check = await this.inspectOldPathAbsenceFromTreeResult(
+				slug,
+				treeSha,
+				entry.oldRemotePath,
+				treeResult,
+				token,
+			);
+			if (check.ambiguous) {
+				if (options?.allowAmbiguousOldPath !== true) {
+					return {
+						ok: false,
+						reason: `Commit ${commitSha.slice(0, 8)} verified batch files, but deletion status of "${stripBidiAndControlChars(entry.oldRemotePath)}" could not be verified unambiguously.`,
+					};
+				}
+				anyAmbiguous = true;
+				deletedByLocal[entry.localPath] = false;
+			} else {
+				deletedByLocal[entry.localPath] = check.deleted;
+			}
+		}
+		return {
+			ok: true,
+			blobs: verified,
+			verifiedOldPathDeletedByLocalPath: deletedByLocal,
+			...(anyAmbiguous ? { oldPathCheckAmbiguous: true } : {}),
+		};
+	}
+
+	private async inspectPathModeInTree(
+		slug: ParsedRepoSlug,
+		rootTreeSha: string,
+		targetPath: PosixRelativePath,
+		token: string,
+	): Promise<PathModeInspectionResult> {
+		if (!GIT_SHA1_PATTERN.test(rootTreeSha)) {
+			return { state: 'unverified' };
+		}
+		const segments = targetPath.split('/');
+		let currentTreeSha = rootTreeSha;
+		for (let index = 0; index < segments.length; index += 1) {
+			const segment = segments[index];
+			if (!segment) {
+				return { state: 'unverified' };
+			}
+			const isLeaf = index === segments.length - 1;
+			let res: { readonly status: number; readonly headers: Readonly<Record<string, string>>; readonly body: unknown };
+			try {
+				res = await this.requestJson(
+					'GET',
+					`/repos/${slug.encodedOwner}/${slug.encodedRepo}/git/trees/${encodeURIComponent(currentTreeSha)}`,
+					token,
+				);
+			} catch {
+				return { state: 'unverified' };
+			}
+			if (res.status >= 400 || !isPlainRecord(res.body) || !isUnknownArray(res.body.tree)) {
+				return { state: 'unverified' };
+			}
+			if (res.body.truncated === true) {
+				return { state: 'unverified' };
+			}
+			const matches = res.body.tree.filter(
+				(item): item is Record<string, unknown> => isPlainRecord(item) && item.path === segment,
+			);
+			if (matches.length === 0) {
+				return { state: 'missing' };
+			}
+			if (matches.length > 1) {
+				return { state: 'non-regular', mode: null, sha: null };
+			}
+			const match = matches[0];
+			if (!match) {
+				return { state: 'missing' };
+			}
+			if (!isLeaf) {
+				if (match.type !== 'tree' || typeof match.sha !== 'string' || !GIT_SHA1_PATTERN.test(match.sha)) {
+					return { state: 'non-regular', mode: typeof match.mode === 'string' ? match.mode : null, sha: null };
+				}
+				currentTreeSha = match.sha;
+			} else {
+				const sha = isGitBlobSha1(match.sha) ? asGitBlobSha1(match.sha) : null;
+				const mode = typeof match.mode === 'string' ? match.mode : null;
+				if (match.type === 'blob' && mode === '100644' && sha !== null) {
+					return { state: 'regular', sha, mode: '100644' };
+				}
+				return { state: 'non-regular', mode, sha };
+			}
+		}
+		return { state: 'unverified' };
+	}
+
+	private async classifyOldRemoteFile(
+		slug: ParsedRepoSlug,
+		oldRemotePath: PosixRelativePath,
+		contentDir: PosixRelativePath,
+		treeSha: string,
+		effectiveLastMergedBlobSha: GitBlobSha1 | null,
+		treeResult: TreeBlobsWithMetaResult,
+		token: string,
+	): Promise<RemoteMigrationOldFileStatus> {
+		const isSafePath = isSafeDeletableMarkdownPath(oldRemotePath, contentDir);
+		const hasInBlobs = Object.prototype.hasOwnProperty.call(treeResult.blobs, oldRemotePath);
+		const treeBlobSha = hasInBlobs ? (treeResult.blobs[oldRemotePath] ?? null) : null;
+		const treeMode = Object.prototype.hasOwnProperty.call(treeResult.blobModes, oldRemotePath)
+			? (treeResult.blobModes[oldRemotePath] ?? null)
+			: null;
+
+		if (!isSafePath) {
+			return {
+				oldRemotePath,
+				status: 'outside-content-dir',
+				remoteBlobSha: treeBlobSha,
+				expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+				mode: treeMode,
+			};
+		}
+
+		if (treeResult.nonRegularPaths.has(oldRemotePath)) {
+			return {
+				oldRemotePath,
+				status: 'non-regular',
+				remoteBlobSha: null,
+				expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+				mode: treeMode,
+			};
+		}
+
+		let resolvedSha = treeBlobSha;
+		let resolvedMode = treeMode;
+
+		if (resolvedSha === null || resolvedMode === null) {
+			if (!treeResult.truncated) {
+				return {
+					oldRemotePath,
+					status: 'missing',
+					remoteBlobSha: null,
+					expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+					mode: null,
+				};
+			}
+			const inspected = await this.inspectPathModeInTree(slug, treeSha, oldRemotePath, token);
+			if (inspected.state === 'missing') {
+				return {
+					oldRemotePath,
+					status: 'missing',
+					remoteBlobSha: null,
+					expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+					mode: null,
+				};
+			}
+			if (inspected.state === 'non-regular' || inspected.state === 'unverified') {
+				return {
+					oldRemotePath,
+					status: 'non-regular',
+					remoteBlobSha: inspected.state === 'non-regular' ? inspected.sha : null,
+					expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+					mode: inspected.state === 'non-regular' ? inspected.mode : null,
+				};
+			}
+			resolvedSha = inspected.sha;
+			resolvedMode = inspected.mode;
+		}
+
+		if (resolvedMode !== '100644') {
+			return {
+				oldRemotePath,
+				status: 'non-regular',
+				remoteBlobSha: resolvedSha,
+				expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+				mode: resolvedMode,
+			};
+		}
+
+		if (effectiveLastMergedBlobSha === null) {
+			return {
+				oldRemotePath,
+				status: 'untracked-baseline',
+				remoteBlobSha: resolvedSha,
+				expectedBaselineBlobSha: null,
+				mode: resolvedMode,
+			};
+		}
+
+		if (resolvedSha === effectiveLastMergedBlobSha) {
+			return {
+				oldRemotePath,
+				status: 'present-clean',
+				remoteBlobSha: resolvedSha,
+				expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+				mode: resolvedMode,
+			};
+		}
+
+		return {
+			oldRemotePath,
+			status: 'present-drifted',
+			remoteBlobSha: resolvedSha,
+			expectedBaselineBlobSha: effectiveLastMergedBlobSha,
+			mode: resolvedMode,
+		};
+	}
+
+	private async verifyDeletePinsInBaseTree(
+		slug: ParsedRepoSlug,
+		baseTreeSha: string,
+		deletePins: readonly PublishConfirmationDeletePin[],
+		liveTreeResult: TreeBlobsWithMetaResult,
+		token: string,
+	): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string; readonly observedBlobSha: GitBlobSha1 }> {
+		for (const pin of deletePins) {
+			const safePath = stripBidiAndControlChars(pin.repoPath);
+			if (liveTreeResult.nonRegularPaths.has(pin.repoPath)) {
+				return {
+					ok: false,
+					reason: `Old remote file "${safePath}" is no longer a regular 100644 file; deletion aborted before uploading blobs.`,
+					observedBlobSha: pin.expectedBlobSha1,
+				};
+			}
+			let liveSha = Object.prototype.hasOwnProperty.call(liveTreeResult.blobs, pin.repoPath)
+				? (liveTreeResult.blobs[pin.repoPath] ?? null)
+				: null;
+			let liveMode = Object.prototype.hasOwnProperty.call(liveTreeResult.blobModes, pin.repoPath)
+				? (liveTreeResult.blobModes[pin.repoPath] ?? null)
+				: null;
+
+			if (liveSha === null || liveMode === null) {
+				if (!liveTreeResult.truncated) {
+					return {
+						ok: false,
+						reason: `Old remote file "${safePath}" disappeared before deletion could run; refresh pre-flight.`,
+						observedBlobSha: pin.expectedBlobSha1,
+					};
+				}
+				const inspected = await this.inspectPathModeInTree(slug, baseTreeSha, pin.repoPath, token);
+				if (inspected.state !== 'regular') {
+					return {
+						ok: false,
+						reason: inspected.state === 'missing'
+							? `Old remote file "${safePath}" disappeared before deletion could run; refresh pre-flight.`
+							: `Old remote file "${safePath}" mode could not be verified as regular 100644; deletion aborted.`,
+						observedBlobSha: inspected.state === 'non-regular' && inspected.sha !== null
+							? inspected.sha
+							: pin.expectedBlobSha1,
+					};
+				}
+				liveSha = inspected.sha;
+				liveMode = inspected.mode;
+			}
+
+			if (liveMode !== '100644') {
+				return {
+					ok: false,
+					reason: `Old remote file "${safePath}" mode changed to "${liveMode}"; deletion aborted before uploading blobs.`,
+					observedBlobSha: liveSha,
+				};
+			}
+			if (liveSha !== pin.expectedBlobSha1) {
+				return {
+					ok: false,
+					reason: `Old remote file "${safePath}" changed remotely after review; deletion aborted before uploading blobs.`,
+					observedBlobSha: liveSha,
+				};
+			}
+		}
+		return { ok: true };
+	}
+
+	private async inspectOldPathAbsenceFromTreeResult(
+		slug: ParsedRepoSlug,
+		treeSha: string,
+		oldRemotePath: PosixRelativePath,
+		treeResult: TreeBlobsWithMetaResult,
+		token: string,
+	): Promise<{ readonly deleted: boolean; readonly ambiguous: boolean }> {
+		if (
+			Object.prototype.hasOwnProperty.call(treeResult.blobs, oldRemotePath)
+			|| treeResult.nonRegularPaths.has(oldRemotePath)
+		) {
+			return { deleted: false, ambiguous: false };
+		}
+		if (!treeResult.truncated) {
+			return { deleted: true, ambiguous: false };
+		}
+		const inspected = await this.inspectPathModeInTree(slug, treeSha, oldRemotePath, token);
+		if (inspected.state === 'missing') {
+			return { deleted: true, ambiguous: false };
+		}
+		if (inspected.state === 'regular' || inspected.state === 'non-regular') {
+			return { deleted: false, ambiguous: false };
+		}
+		return { deleted: false, ambiguous: true };
+	}
+
+	private async inspectOldPathAbsenceInCommit(
+		slug: ParsedRepoSlug,
+		commitSha: GitCommitSha1,
+		oldRemotePath: PosixRelativePath,
+		token: string,
+	): Promise<{ readonly deleted: boolean; readonly ambiguous: boolean }> {
+		try {
+			const treeSha = await this.fetchCommitTreeSha(slug, commitSha, token);
+			const canCheck = isSafeCandidateAssetPath(oldRemotePath);
+			const treeResult = await this.getTreeBlobsWithMeta(
+				slug,
+				treeSha,
+				commitSha,
+				token,
+				canCheck ? [oldRemotePath] : [],
+				canCheck ? { exactModePaths: new Set([oldRemotePath]) } : undefined,
+			);
+			return await this.inspectOldPathAbsenceFromTreeResult(slug, treeSha, oldRemotePath, treeResult, token);
+		} catch {
+			return { deleted: false, ambiguous: true };
+		}
 	}
 
 	private async chooseNonCollidingBatchPrBranch(
@@ -4541,7 +5523,8 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		refSha: GitCommitSha1,
 		token: string,
 		candidateAssetPaths?: readonly PosixRelativePath[],
-	): Promise<{ readonly blobs: Readonly<Record<string, GitBlobSha1>>; readonly truncated: boolean }> {
+		options?: { readonly exactModePaths?: ReadonlySet<string> },
+	): Promise<TreeBlobsWithMetaResult> {
 		const res = await this.requestJson(
 			'GET',
 			`/repos/${slug.encodedOwner}/${slug.encodedRepo}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`,
@@ -4561,6 +5544,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		}
 
 		const blobs = Object.create(null) as Record<string, GitBlobSha1>;
+		const blobModes = Object.create(null) as Record<string, string>;
 		const nonRegularPaths = new Set<string>();
 		const nonDirectoryPrefixPaths = new Set<string>();
 		for (const item of res.body.tree) {
@@ -4570,28 +5554,33 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			if (item.type !== 'tree') {
 				nonDirectoryPrefixPaths.add(item.path);
 			}
-			const isRegularBlobMode = item.mode === '100644' || item.mode === '100755';
-			if (item.type !== 'blob' || !isRegularBlobMode || !isGitBlobSha1(item.sha)) {
+			if (item.type !== 'blob' || (item.mode !== '100644' && item.mode !== '100755') || !isGitBlobSha1(item.sha)) {
 				nonRegularPaths.add(item.path);
 				delete blobs[item.path];
+				delete blobModes[item.path];
 				continue;
 			}
 			if (nonRegularPaths.has(item.path)) {
 				delete blobs[item.path];
+				delete blobModes[item.path];
 				continue;
 			}
 			const validatedSha = asGitBlobSha1(item.sha);
+			const validatedMode = item.mode;
 			const existingSha = Object.prototype.hasOwnProperty.call(blobs, item.path)
 				? blobs[item.path]
 				: undefined;
 			if (existingSha !== undefined && existingSha !== validatedSha) {
 				nonRegularPaths.add(item.path);
 				delete blobs[item.path];
+				delete blobModes[item.path];
 				continue;
 			}
 			blobs[item.path] = validatedSha;
+			blobModes[item.path] = validatedMode;
 		}
 
+		const exactModePaths = options?.exactModePaths;
 		if (res.body.truncated !== true) {
 			if (candidateAssetPaths !== undefined) {
 				const seenPaths = new Set<string>();
@@ -4600,6 +5589,9 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 						continue;
 					}
 					seenPaths.add(assetPath);
+					if (exactModePaths?.has(assetPath) === true) {
+						continue;
+					}
 					assertRegularTreeCandidatePath(assetPath, nonRegularPaths, nonDirectoryPrefixPaths);
 				}
 			}
@@ -4623,6 +5615,10 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 					continue;
 				}
 				seenPaths.add(assetPath);
+
+				if (exactModePaths?.has(assetPath) === true) {
+					continue;
+				}
 
 				assertRegularTreeCandidatePath(assetPath, nonRegularPaths, nonDirectoryPrefixPaths);
 
@@ -4696,6 +5692,8 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 
 		return {
 			blobs,
+			blobModes,
+			nonRegularPaths,
 			truncated: res.body.truncated === true,
 		};
 	}
@@ -4973,10 +5971,16 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			readonly path: string;
 			readonly mode: '100644';
 			readonly type: 'blob';
-			readonly sha: GitBlobSha1;
+			readonly sha: GitBlobSha1 | null;
 		}[],
 		token: string,
 	): Promise<string> {
+		if (baseTreeSha === null && entries.some((entry) => entry.sha === null)) {
+			throw new GitHubProviderError(
+				'validation-error',
+				'Cannot create a Git tree with delete entries (sha: null) without a baseTreeSha.',
+			);
+		}
 		const body = baseTreeSha !== null
 			? { base_tree: baseTreeSha, tree: entries }
 			: { tree: entries };
@@ -4992,10 +5996,10 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				httpStatus: res.status,
 			});
 		}
-		if (!isPlainRecord(res.body) || typeof res.body.sha !== 'string' || res.body.sha.length === 0) {
-			throw new GitHubProviderError('api-error', 'GitHub tree creation did not return a tree SHA.');
+		if (!isPlainRecord(res.body) || !isGitCommitSha1(res.body.sha)) {
+			throw new GitHubProviderError('api-error', 'GitHub tree creation did not return a valid tree SHA-1.');
 		}
-		return res.body.sha;
+		return asGitCommitSha1(res.body.sha);
 	}
 
 	private async createGitCommit(

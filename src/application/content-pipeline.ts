@@ -32,6 +32,7 @@ import {
 	deriveTargetNoteSlugAndPath,
 	posixExtname,
 	posixJoin,
+	type RemotePathMigrationInfo,
 } from '../domain/astro-paths';
 import {
 	gitBlobSha1Text,
@@ -49,6 +50,7 @@ import {
 	safeRepoTargetPath,
 	safeVaultContentPath,
 	sanitizeErrorSummary,
+	stripBidiAndControlChars,
 } from '../contracts/v422-security';
 import type { AstroSiteProfileV1 } from '../contracts/site-profile';
 import type { PublicationIndexRecordV1 } from '../contracts/publication-index';
@@ -91,7 +93,9 @@ export type ContentDiagnosticCode =
 	| 'UNSUPPORTED_SYNTAX'
 	| 'SIZE_IGNORED'
 	| 'MISSING_ASSET'
-	| 'SLUG_CHANGE_UNSUPPORTED_IN_M1'
+	| 'REMOTE_PATH_MIGRATION'
+	| 'MIGRATION_CASE_ONLY_COLLISION'
+	| 'REMOTE_CASE_VARIANT_PATH_COLLISION'
 	| 'CALLOUT_FOLD_STRIPPED'
 	| 'UNSAFE_FRONTMATTER_KEYS';
 
@@ -121,6 +125,7 @@ export interface ProcessedContentResult {
 	readonly assetJobs: readonly AssetJob[];
 	readonly strippedCommentCount: number;
 	readonly diagnostics: readonly ContentDiagnostic[];
+	readonly migration: RemotePathMigrationInfo | null;
 }
 
 export interface SnapshotFreshnessResult {
@@ -749,7 +754,14 @@ export class ContentPipeline {
 		snapshot: { readonly sourcePath: PosixRelativePath; readonly rawMarkdown: string },
 		profile: AstroSiteProfileV1,
 		existingRecord: PublicationIndexRecordV1 | null,
-	): { readonly ok: true; readonly slug: string; readonly targetPath: PosixRelativePath } | { readonly ok: false } {
+	):
+		| {
+			readonly ok: true;
+			readonly slug: string;
+			readonly targetPath: PosixRelativePath;
+			readonly migration: RemotePathMigrationInfo | null;
+		}
+		| { readonly ok: false } {
 		const normalizedSource = normalizeLfText(snapshot.rawMarkdown);
 		const parsedRoot = markdownParser.parse(normalizedSource);
 		const stripped = stripObsidianComments(parsedRoot);
@@ -767,6 +779,7 @@ export class ContentPipeline {
 			ok: true,
 			slug: derived.slug,
 			targetPath: derived.targetPath,
+			migration: derived.migration,
 		};
 	}
 
@@ -899,12 +912,36 @@ export class ContentPipeline {
 
 		const targetNotePath = derivedPathResult.targetPath;
 		const slug = derivedPathResult.slug;
-		if (!safeRepoTargetPath(targetNotePath)) {
+		const isTargetPathSafe = safeRepoTargetPath(targetNotePath);
+		if (!isTargetPathSafe) {
 			diagnostics.push({
 				code: 'MALFORMED_YAML',
 				severity: 'blocking',
 				message: `Derived target note path "${targetNotePath}" violates repository safety constraints.`,
 			});
+		}
+
+		const migration = derivedPathResult.diagnostic === null && isTargetPathSafe
+			? derivedPathResult.migration
+			: null;
+		if (migration !== null) {
+			const oldLower = migration.oldRemotePath.normalize('NFC').toLowerCase();
+			const newLower = migration.newRemotePath.normalize('NFC').toLowerCase();
+			const safeOld = stripBidiAndControlChars(migration.oldRemotePath);
+			const safeNew = stripBidiAndControlChars(migration.newRemotePath);
+			if (oldLower === newLower) {
+				diagnostics.push({
+					code: 'MIGRATION_CASE_ONLY_COLLISION',
+					severity: 'blocking',
+					message: `Case-only renames are blocked for cross-OS safety (${safeOld} -> ${safeNew}). Migrate through a distinct intermediate slug or resolve casing on GitHub and relink.`,
+				});
+			} else {
+				diagnostics.push({
+					code: 'REMOTE_PATH_MIGRATION',
+					severity: 'advisory',
+					message: `Remote path migration detected: ${safeOld} -> ${safeNew}`,
+				});
+			}
 		}
 
 		const targetAssetDir = posixJoin(profile.assetsDir, slug);
@@ -1362,6 +1399,7 @@ export class ContentPipeline {
 			assetJobs,
 			strippedCommentCount: stripped.strippedCount,
 			diagnostics,
+			migration,
 		};
 	}
 
@@ -1387,6 +1425,7 @@ export class ContentPipeline {
 			assetJobs: [],
 			strippedCommentCount,
 			diagnostics,
+			migration: null,
 		};
 	}
 }

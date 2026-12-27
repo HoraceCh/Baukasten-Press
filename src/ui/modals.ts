@@ -10,6 +10,7 @@ import type {
 	PublishWorkflowCoordinator,
 	UnresolvedPrivateLinkItem,
 } from '../application/publish-workflow';
+import { formatOldRemoteFileStatusText } from '../application/publish-workflow';
 import type { PendingPublishIntentV1 } from '../contracts/publication-index';
 import type { AstroSiteProfileV1 } from '../contracts/site-profile';
 import {
@@ -38,6 +39,7 @@ export interface ConfirmationModalOutcome {
 	readonly confirmed: true;
 	readonly commitMessage: string;
 	readonly prTitle: string;
+	readonly deleteOldRemotePathAcked: boolean;
 }
 
 export interface RelinkModalSubmission {
@@ -308,14 +310,64 @@ export class PublicationConfirmModal extends Modal {
 		appendKvPair(kvList, 'Action', this.summary.actionLabel);
 		appendKvPair(kvList, 'Mode', this.summary.publishMode === 'direct' ? 'Direct commit' : 'Pull request');
 		appendKvPair(kvList, 'Destination', this.summary.destinationSummary);
+		if (this.summary.migration !== null) {
+			const safeOld = stripBidiAndControlChars(this.summary.migration.oldRemotePath);
+			const safeNew = stripBidiAndControlChars(this.summary.migration.newRemotePath);
+			appendKvPair(kvList, 'Migration', `${safeOld} -> ${safeNew}`);
+			appendKvPair(
+				kvList,
+				'Old remote file',
+				this.summary.deleteOldRemotePath !== null
+					? 'Delete in the same commit'
+					: 'Keep old remote file',
+			);
+		}
 		appendKvPair(kvList, 'Source snapshot', this.summary.snapshotHash.slice(0, 12));
 		appendKvPair(kvList, 'Note hash', this.summary.noteBlobSha1.slice(0, 12));
+
+		if (this.summary.migration !== null) {
+			const timingText = this.summary.deleteOldRemotePath !== null
+				? this.summary.publishMode === 'direct'
+					? 'Old remote file deletion applies immediately upon commit.'
+					: 'Old remote file is deleted only when this pull request is merged.'
+				: 'Old remote file remains on GitHub.';
+			contentEl.createDiv({
+				text: timingText,
+				cls: this.summary.deleteOldRemotePath !== null
+					? 'bp-banner bp-banner--warning'
+					: 'bp-banner bp-banner--neutral',
+			});
+		}
 
 		const filesSection = contentEl.createDiv({ cls: 'bp-modal-section' });
 		filesSection.createDiv({ text: 'Files to write', cls: 'bp-field-label' });
 		const fileList = filesSection.createEl('ul', { cls: 'bp-simple-list bp-mono' });
 		for (const filePath of this.summary.filesToWrite) {
-			fileList.createEl('li', { text: filePath });
+			fileList.createEl('li', { text: stripBidiAndControlChars(filePath) });
+		}
+
+		let deleteAckCheckbox: HTMLInputElement | null = null;
+		let deleteHelper: HTMLParagraphElement | null = null;
+		if (this.summary.deleteOldRemotePath !== null) {
+			const safeDeletePath = stripBidiAndControlChars(this.summary.deleteOldRemotePath);
+			const deleteSection = contentEl.createDiv({ cls: 'bp-modal-section bp-delete-box' });
+			deleteSection.createDiv({ text: 'Files to delete (same commit)', cls: 'bp-field-label' });
+			const deleteList = deleteSection.createEl('ul', { cls: 'bp-simple-list bp-mono' });
+			deleteList.createEl('li', { text: safeDeletePath });
+
+			const deleteCheckLabel = deleteSection.createEl('label', { cls: 'bp-checkbox-row' });
+			deleteAckCheckbox = deleteCheckLabel.createEl('input');
+			deleteAckCheckbox.type = 'checkbox';
+			deleteAckCheckbox.checked = false;
+			deleteAckCheckbox.id = 'bp-confirm-delete-old-checkbox';
+			deleteCheckLabel.createSpan({
+				text: `Confirm deleting ${safeDeletePath} in the same commit`,
+			});
+			deleteHelper = deleteSection.createEl('p', {
+				text: 'Check the delete acknowledgement box above to enable commit confirmation.',
+				cls: 'bp-disabled-reason',
+			});
+			deleteHelper.id = 'bp-confirm-delete-disabled-reason';
 		}
 
 		if (this.summary.advisories.length > 0) {
@@ -386,32 +438,42 @@ export class PublicationConfirmModal extends Modal {
 		const confirmText = this.summary.actionLabel === 'Direct commit'
 			? 'Confirm direct commit'
 			: 'Confirm pull request commit';
+		const isWarningAction = this.summary.hasConflict || this.summary.deleteOldRemotePath !== null;
 		const confirmButton = actions.createEl('button', {
 			text: confirmText,
-			cls: this.summary.hasConflict ? 'bp-button mod-warning' : 'bp-button mod-cta',
+			cls: isWarningAction ? 'bp-button mod-warning' : 'bp-button mod-cta',
 		});
 		confirmButton.type = 'button';
 
 		const syncConfirmState = (): void => {
-			if (!this.summary.hasConflict || overwriteAckCheckbox === null) {
-				confirmButton.disabled = false;
-				confirmButton.removeAttribute('aria-describedby');
-				return;
-			}
-			const acked = overwriteAckCheckbox.checked;
-			confirmButton.disabled = !acked;
+			const conflictOk = !this.summary.hasConflict || (overwriteAckCheckbox?.checked === true);
+			const deleteOk = this.summary.deleteOldRemotePath === null || (deleteAckCheckbox?.checked === true);
+			const describedBy: string[] = [];
 			if (conflictHelper) {
-				conflictHelper.hidden = acked;
-				if (!acked) {
-					confirmButton.setAttribute('aria-describedby', 'bp-confirm-overwrite-disabled-reason');
-				} else {
-					confirmButton.removeAttribute('aria-describedby');
+				conflictHelper.hidden = conflictOk;
+				if (!conflictOk) {
+					describedBy.push(conflictHelper.id);
 				}
+			}
+			if (deleteHelper) {
+				deleteHelper.hidden = deleteOk;
+				if (!deleteOk) {
+					describedBy.push(deleteHelper.id);
+				}
+			}
+			confirmButton.disabled = !(conflictOk && deleteOk);
+			if (describedBy.length > 0) {
+				confirmButton.setAttribute('aria-describedby', describedBy.join(' '));
+			} else {
+				confirmButton.removeAttribute('aria-describedby');
 			}
 		};
 
 		if (overwriteAckCheckbox) {
 			overwriteAckCheckbox.addEventListener('change', syncConfirmState);
+		}
+		if (deleteAckCheckbox) {
+			deleteAckCheckbox.addEventListener('change', syncConfirmState);
 		}
 		syncConfirmState();
 
@@ -422,10 +484,14 @@ export class PublicationConfirmModal extends Modal {
 			if (this.summary.hasConflict && (!overwriteAckCheckbox || !overwriteAckCheckbox.checked)) {
 				return;
 			}
+			if (this.summary.deleteOldRemotePath !== null && (!deleteAckCheckbox || !deleteAckCheckbox.checked)) {
+				return;
+			}
 			this.finish({
 				confirmed: true,
 				commitMessage: commitInput.value.trim() || this.summary.defaultCommitMessage,
 				prTitle: prTitleInput ? (prTitleInput.value.trim() || this.summary.defaultPrTitle) : this.summary.defaultPrTitle,
+				deleteOldRemotePathAcked: deleteAckCheckbox?.checked === true,
 			});
 		});
 	}
@@ -974,6 +1040,7 @@ export interface BatchConfirmModalOutcome {
 	readonly commitMessage: string;
 	readonly prTitle: string;
 	readonly acknowledgedConflictPaths: readonly PosixRelativePath[];
+	readonly acknowledgedDeleteOldPaths: readonly PosixRelativePath[];
 }
 
 const ALL_FOLDERS_VALUE = '__all__';
@@ -1048,6 +1115,41 @@ export class BatchPublishConfirmModal extends Modal {
 		const fileList = filesSection.createEl('ul', { cls: 'bp-simple-list bp-mono bp-batch-file-list' });
 		for (const filePath of this.summary.filesToWrite) {
 			fileList.createEl('li', { text: stripBidiAndControlChars(filePath) });
+		}
+
+		const deleteChecks = new Map<PosixRelativePath, HTMLInputElement>();
+		let deleteHelper: HTMLParagraphElement | null = null;
+		if (this.summary.filesToDelete.length > 0) {
+			const deleteSection = contentEl.createDiv({ cls: 'bp-modal-section bp-delete-box' });
+			deleteSection.createDiv({
+				text: `Files to delete (same commit) (${this.summary.filesToDelete.length})`,
+				cls: 'bp-field-label',
+			});
+			const timingText = this.summary.publishMode === 'direct'
+				? 'Old remote file deletions apply immediately upon commit.'
+				: 'Old remote files are deleted only when this pull request is merged.';
+			deleteSection.createEl('p', { text: timingText, cls: 'bp-muted' });
+			const deleteList = deleteSection.createEl('ul', { cls: 'bp-simple-list bp-mono bp-batch-file-list' });
+			for (const deletePath of this.summary.filesToDelete) {
+				deleteList.createEl('li', { text: stripBidiAndControlChars(deletePath) });
+			}
+			this.summary.filesToDelete.forEach((deletePath, index) => {
+				const safeDeletePath = stripBidiAndControlChars(deletePath);
+				const checkLabel = deleteSection.createEl('label', { cls: 'bp-checkbox-row' });
+				const checkbox = checkLabel.createEl('input');
+				checkbox.type = 'checkbox';
+				checkbox.checked = false;
+				checkbox.id = `bp-batch-confirm-delete-${index}`;
+				checkLabel.createSpan({
+					text: `Confirm deleting ${safeDeletePath} in the same commit`,
+				});
+				deleteChecks.set(deletePath, checkbox);
+			});
+			deleteHelper = deleteSection.createEl('p', {
+				text: 'Check every file deletion box above to enable batch confirmation.',
+				cls: 'bp-disabled-reason',
+			});
+			deleteHelper.id = 'bp-batch-confirm-delete-helper';
 		}
 
 		if (this.summary.skippedNotes.length > 0) {
@@ -1138,11 +1240,12 @@ export class BatchPublishConfirmModal extends Modal {
 		});
 		backButton.type = 'button';
 
+		const isWarningAction = this.summary.includedConflictPaths.length > 0 || this.summary.filesToDelete.length > 0;
 		const confirmButton = actions.createEl('button', {
 			text: this.summary.publishMode === 'direct'
 				? 'Confirm batch direct commit'
 				: 'Confirm batch pull request',
-			cls: this.summary.includedConflictPaths.length > 0 ? 'bp-button mod-warning' : 'bp-button mod-cta',
+			cls: isWarningAction ? 'bp-button mod-warning' : 'bp-button mod-cta',
 		});
 		confirmButton.type = 'button';
 
@@ -1156,6 +1259,9 @@ export class BatchPublishConfirmModal extends Modal {
 			const allConflictsAcked = this.summary.includedConflictPaths.every(
 				(conflictPath) => conflictChecks.get(conflictPath)?.checked === true,
 			);
+			const allDeletesAcked = this.summary.filesToDelete.every(
+				(deletePath) => deleteChecks.get(deletePath)?.checked === true,
+			);
 
 			if (!textCheck.ok) {
 				validationEl.hidden = false;
@@ -1167,6 +1273,9 @@ export class BatchPublishConfirmModal extends Modal {
 			if (conflictHelper) {
 				conflictHelper.hidden = allConflictsAcked;
 			}
+			if (deleteHelper) {
+				deleteHelper.hidden = allDeletesAcked;
+			}
 
 			const describedBy: string[] = [];
 			if (!textCheck.ok) {
@@ -1175,7 +1284,10 @@ export class BatchPublishConfirmModal extends Modal {
 			if (!allConflictsAcked && conflictHelper) {
 				describedBy.push(conflictHelper.id);
 			}
-			const enabled = textCheck.ok && allConflictsAcked;
+			if (!allDeletesAcked && deleteHelper) {
+				describedBy.push(deleteHelper.id);
+			}
+			const enabled = textCheck.ok && allConflictsAcked && allDeletesAcked;
 			confirmButton.disabled = !enabled;
 			if (describedBy.length > 0) {
 				confirmButton.setAttribute('aria-describedby', describedBy.join(' '));
@@ -1191,6 +1303,9 @@ export class BatchPublishConfirmModal extends Modal {
 		for (const checkbox of conflictChecks.values()) {
 			checkbox.addEventListener('change', syncState);
 		}
+		for (const checkbox of deleteChecks.values()) {
+			checkbox.addEventListener('change', syncState);
+		}
 		syncState();
 
 		backButton.addEventListener('click', () => {
@@ -1204,7 +1319,14 @@ export class BatchPublishConfirmModal extends Modal {
 			const acknowledgedConflictPaths = this.summary.includedConflictPaths.filter(
 				(conflictPath) => conflictChecks.get(conflictPath)?.checked === true,
 			);
-			if (!textCheck.ok || acknowledgedConflictPaths.length !== this.summary.includedConflictPaths.length) {
+			const acknowledgedDeleteOldPaths = this.summary.filesToDelete.filter(
+				(deletePath) => deleteChecks.get(deletePath)?.checked === true,
+			);
+			if (
+				!textCheck.ok
+				|| acknowledgedConflictPaths.length !== this.summary.includedConflictPaths.length
+				|| acknowledgedDeleteOldPaths.length !== this.summary.filesToDelete.length
+			) {
 				syncState();
 				return;
 			}
@@ -1213,6 +1335,7 @@ export class BatchPublishConfirmModal extends Modal {
 				commitMessage: commitInput.value,
 				prTitle: prTitleInput ? prTitleInput.value : this.summary.defaultPrTitle,
 				acknowledgedConflictPaths,
+				acknowledgedDeleteOldPaths,
 			});
 		});
 	}
@@ -1241,6 +1364,7 @@ export class BatchPublishModal extends Modal {
 	private allNotes: readonly PosixRelativePath[] = [];
 	private selectedPaths = new Set<PosixRelativePath>();
 	private includedConflictPaths = new Set<PosixRelativePath>();
+	private deleteOldLocalPaths = new Set<PosixRelativePath>();
 	private folderFilter: string = ALL_FOLDERS_VALUE;
 	private searchQuery = '';
 	private childConfirmModal: BatchPublishConfirmModal | null = null;
@@ -1293,6 +1417,7 @@ export class BatchPublishModal extends Modal {
 		if (state.kind === 'preparing') {
 			this.coordinator.cancelBatchPreflight();
 		} else if (state.kind === 'confirming') {
+			this.deleteOldLocalPaths.clear();
 			this.coordinator.resetBatchState();
 		} else if (
 			state.kind === 'review-ready'
@@ -1300,6 +1425,7 @@ export class BatchPublishModal extends Modal {
 			|| state.kind === 'error'
 			|| state.kind === 'completed'
 		) {
+			this.deleteOldLocalPaths.clear();
 			this.coordinator.resetBatchState();
 		}
 		this.modalEl.removeClass('baukasten-press', 'bp-batch-modal-shell');
@@ -1526,6 +1652,7 @@ export class BatchPublishModal extends Modal {
 				return;
 			}
 			this.includedConflictPaths.clear();
+			this.deleteOldLocalPaths.clear();
 			this.phase = 'workflow';
 			void this.coordinator.prepareBatch(Array.from(this.selectedPaths));
 		});
@@ -1601,6 +1728,111 @@ export class BatchPublishModal extends Modal {
 				headRow.createEl('th', { text: 'Details', attr: { scope: 'col' } });
 
 				const tbody = table.createEl('tbody');
+				const migratedNotes = review.notes.filter(
+					(note): note is BatchPreparedNote & { readonly migration: NonNullable<BatchPreparedNote['migration']> } => (
+						note.migration !== null
+					),
+				);
+				const migrationControls = new Map<PosixRelativePath, {
+					readonly keepRadio: HTMLInputElement;
+					readonly deleteRadio: HTMLInputElement;
+					readonly reasonEl: HTMLParagraphElement;
+					readonly note: BatchPreparedNote & { readonly migration: NonNullable<BatchPreparedNote['migration']> };
+				}>();
+
+				const syncMigrationControls = (): void => {
+					for (const ctrl of migrationControls.values()) {
+						const { note, keepRadio, deleteRadio, reasonEl } = ctrl;
+						const excludedConflict = note.classification === 'conflict' && !this.includedConflictPaths.has(note.localPath);
+						const blocked = note.classification === 'blocked';
+						const isConfirming = state.kind === 'confirming';
+						const disabled = !note.migration.deleteOldEligible || blocked || excludedConflict || isConfirming;
+						if (disabled && this.deleteOldLocalPaths.has(note.localPath)) {
+							this.deleteOldLocalPaths.delete(note.localPath);
+						}
+						const shouldDelete = this.deleteOldLocalPaths.has(note.localPath);
+						keepRadio.checked = !shouldDelete;
+						deleteRadio.checked = shouldDelete;
+						keepRadio.disabled = isConfirming || blocked || excludedConflict;
+						deleteRadio.disabled = disabled;
+						const reasonText = isConfirming
+							? 'Confirmation dialog is open.'
+							: blocked
+								? 'Resolve blocking diagnostics before deleting this old remote file.'
+								: excludedConflict
+									? 'Include this conflicting note above to enable old file cleanup.'
+									: !note.migration.deleteOldEligible
+										? note.migration.deleteOldIneligibleReason
+										: null;
+						if (reasonText !== null) {
+							reasonEl.hidden = false;
+							reasonEl.setText(reasonText);
+							deleteRadio.setAttribute('aria-describedby', reasonEl.id);
+						} else {
+							reasonEl.hidden = true;
+							reasonEl.setText('');
+							deleteRadio.removeAttribute('aria-describedby');
+						}
+					}
+				};
+
+				if (migratedNotes.length > 0) {
+					const migrationsSection = contentEl.createDiv({ cls: 'bp-batch-migrations' });
+					migrationsSection.createEl('h4', {
+						text: `Path migrations (${migratedNotes.length})`,
+						cls: 'bp-panel-title',
+					});
+					migrationsSection.createEl('p', {
+						text: 'Deletion removes only the tracked old Markdown file. Previously published media assets are not deleted.',
+						cls: 'bp-muted bp-migration-note',
+					});
+					migratedNotes.forEach((note, mIndex) => {
+						const safeOld = stripBidiAndControlChars(note.migration.oldRemotePath);
+						const safeNew = stripBidiAndControlChars(note.migration.newRemotePath);
+						const fieldset = migrationsSection.createEl('fieldset', { cls: 'bp-panel bp-batch-migration-card' });
+						fieldset.createEl('legend', {
+							text: `${safeOld} -> ${safeNew}`,
+							cls: 'bp-field-label bp-mono bp-migration-header',
+						});
+						fieldset.createEl('p', {
+							text: `Old remote file status: ${formatOldRemoteFileStatusText(note.migration.oldFileStatus)}`,
+							cls: 'bp-muted',
+						});
+
+						const radioName = `bp-batch-migration-${mIndex}`;
+						const keepLabel = fieldset.createEl('label', { cls: 'bp-radio-row' });
+						const keepRadio = keepLabel.createEl('input');
+						keepRadio.type = 'radio';
+						keepRadio.name = radioName;
+						keepRadio.value = 'keep-old';
+						keepRadio.addEventListener('change', () => {
+							if (keepRadio.checked) {
+								this.deleteOldLocalPaths.delete(note.localPath);
+								syncMigrationControls();
+							}
+						});
+						keepLabel.createSpan({ text: 'Keep old remote file' });
+
+						const deleteLabel = fieldset.createEl('label', { cls: 'bp-radio-row' });
+						const deleteRadio = deleteLabel.createEl('input');
+						deleteRadio.type = 'radio';
+						deleteRadio.name = radioName;
+						deleteRadio.value = 'delete-old';
+						deleteRadio.addEventListener('change', () => {
+							if (deleteRadio.checked && note.migration.deleteOldEligible) {
+								this.deleteOldLocalPaths.add(note.localPath);
+								syncMigrationControls();
+							}
+						});
+						deleteLabel.createSpan({ text: 'Delete old remote file in the same commit' });
+
+						const reasonEl = fieldset.createEl('p', { cls: 'bp-disabled-reason' });
+						reasonEl.id = `bp-batch-migration-reason-${mIndex}`;
+						reasonEl.hidden = true;
+						migrationControls.set(note.localPath, { keepRadio, deleteRadio, reasonEl, note });
+					});
+				}
+
 				const helperEl = contentEl.createEl('p', { cls: 'bp-disabled-reason' });
 				helperEl.id = 'bp-batch-review-disabled-reason';
 
@@ -1636,6 +1868,7 @@ export class BatchPublishModal extends Modal {
 						helperEl.hidden = true;
 						confirmBtn.removeAttribute('aria-describedby');
 					}
+					syncMigrationControls();
 				};
 
 				review.notes.forEach((note, index) => {
@@ -1653,6 +1886,7 @@ export class BatchPublishModal extends Modal {
 								this.includedConflictPaths.add(note.localPath);
 							} else {
 								this.includedConflictPaths.delete(note.localPath);
+								this.deleteOldLocalPaths.delete(note.localPath);
 							}
 							syncReviewFooter();
 						});
@@ -1666,13 +1900,23 @@ export class BatchPublishModal extends Modal {
 					statusBadge.setAttribute('data-state', badgeInfo.dataState);
 
 					row.createEl('td', { text: stripBidiAndControlChars(note.localPath), cls: 'bp-mono' });
+					const targetText = note.migration !== null
+						? `${stripBidiAndControlChars(note.migration.oldRemotePath)} -> ${stripBidiAndControlChars(note.migration.newRemotePath)}`
+						: note.targetNotePath
+							? stripBidiAndControlChars(note.targetNotePath)
+							: '—';
 					row.createEl('td', {
-						text: note.targetNotePath ? stripBidiAndControlChars(note.targetNotePath) : '—',
+						text: targetText,
 						cls: 'bp-mono',
 					});
 					row.createEl('td', { text: String(note.processedAssets.length), cls: 'bp-mono' });
 
 					const detailParts: string[] = [];
+					if (note.migration !== null) {
+						detailParts.push(
+							`Remote path migration detected: ${stripBidiAndControlChars(note.migration.oldRemotePath)} -> ${stripBidiAndControlChars(note.migration.newRemotePath)}`,
+						);
+					}
 					if (note.conflictReason) {
 						detailParts.push(stripBidiAndControlChars(note.conflictReason));
 					}
@@ -1689,6 +1933,7 @@ export class BatchPublishModal extends Modal {
 
 				backBtn.addEventListener('click', () => {
 					this.phase = 'selection';
+					this.deleteOldLocalPaths.clear();
 					this.coordinator.resetBatchState();
 				});
 				confirmBtn.addEventListener('click', () => {
@@ -1907,7 +2152,10 @@ export class BatchPublishModal extends Modal {
 			return;
 		}
 		try {
-			const summary = await this.coordinator.requestBatchConfirmation(Array.from(this.includedConflictPaths));
+			const summary = await this.coordinator.requestBatchConfirmation(
+				Array.from(this.includedConflictPaths),
+				Array.from(this.deleteOldLocalPaths),
+			);
 			const outcome = await new Promise<BatchConfirmModalOutcome | null>((resolve) => {
 				const modal = new BatchPublishConfirmModal(this.app, summary, resolve);
 				this.childConfirmModal = modal;
@@ -1915,6 +2163,7 @@ export class BatchPublishModal extends Modal {
 			});
 			this.childConfirmModal = null;
 			if (outcome === null) {
+				this.deleteOldLocalPaths.clear();
 				this.coordinator.cancelBatchConfirmation();
 				return;
 			}
@@ -1922,6 +2171,7 @@ export class BatchPublishModal extends Modal {
 				commitMessage: outcome.commitMessage,
 				prTitle: outcome.prTitle,
 				acknowledgedConflictPaths: outcome.acknowledgedConflictPaths,
+				acknowledgedDeleteOldPaths: outcome.acknowledgedDeleteOldPaths,
 			});
 		} catch (error: unknown) {
 			this.childConfirmModal = null;
