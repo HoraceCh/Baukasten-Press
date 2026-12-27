@@ -105,4 +105,32 @@ export class ObsidianVaultSourceAdapter implements VaultSourcePort {
 		}
 		return relativePath;
 	}
+
+	public listMarkdownNotes(): readonly PosixRelativePath[] {
+		const configDir = this.getConfigDir();
+		const seen = new Set<string>();
+		const notes: PosixRelativePath[] = [];
+
+		for (const file of this.app.vault.getMarkdownFiles()) {
+			const normalized = normalizePath(file.path);
+			if (!isPosixRelativePath(normalized) || !normalized.toLowerCase().endsWith('.md')) {
+				continue;
+			}
+			const relativePath = asPosixRelativePath(normalized);
+			if (!safeVaultContentPath(relativePath, configDir)) {
+				continue;
+			}
+			if (relativePath.split('/').some((segment) => segment.startsWith('.'))) {
+				continue;
+			}
+			if (seen.has(relativePath)) {
+				continue;
+			}
+			seen.add(relativePath);
+			notes.push(relativePath);
+		}
+
+		notes.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+		return notes;
+	}
 }

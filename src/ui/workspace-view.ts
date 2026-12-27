@@ -1,14 +1,21 @@
-import { ItemView, Notice, type WorkspaceLeaf } from 'obsidian';
+import { ItemView, Notice, type Modal, type WorkspaceLeaf } from 'obsidian';
 
+import type { VaultSourcePort } from '../application/ports';
 import type {
+	BatchWorkflowState,
+	CompletedMigrationSummary,
 	CompletedPublishOutcome,
 	PreflightDiagnosticItem,
+	PreparedPathMigration,
 	PreparedReviewData,
 	PublishWorkflowCoordinator,
 	WorkflowContextSummary,
 	WorkflowViewState,
 } from '../application/publish-workflow';
-import { DEPLOYMENT_TRUTH_NOTICE } from '../application/publish-workflow';
+import {
+	DEPLOYMENT_TRUTH_NOTICE,
+	formatOldRemoteFileStatusText,
+} from '../application/publish-workflow';
 import {
 	isSafeGitHubRepoUrl,
 	sanitizeDisplayText,
@@ -23,15 +30,22 @@ import type {
 	PublicationHistoryEntryV2,
 	PublicationIndexRecordV2,
 } from '../contracts/publication-index';
-import { isValidGitHubRepoSlug, sanitizeErrorSummary } from '../contracts/v422-security';
+import {
+	isValidGitHubRepoSlug,
+	sanitizeErrorSummary,
+	stripBidiAndControlChars,
+} from '../contracts/v422-security';
 import type { DiffLine, PosixRelativePath } from '../domain/v422-types';
 import {
+	BatchPublishModal,
 	ManualRelinkModal,
+	PrivateLinkResolutionModal,
+	PublicationConfirmModal,
 	TimeoutReconcileModal,
-	promptPrivateLinkResolutionModal,
-	promptPublicationConfirmModal,
-	promptUnsavedBufferModal,
+	UnsavedBufferModal,
+	type ConfirmationModalOutcome,
 } from './modals';
+import type { UnresolvedRefAction } from '../application/content-pipeline';
 
 export const PUBLISHING_WORKSPACE_VIEW_TYPE = 'baukasten-press-workspace';
 
@@ -82,6 +96,7 @@ let nextTruthRailInstanceId = 0;
 export class PublishingWorkspaceView extends ItemView {
 	private unsubscribe: (() => void) | null = null;
 	private unsubscribeObservation: (() => void) | null = null;
+	private unsubscribeBatch: (() => void) | null = null;
 	private truthRailHostEl: HTMLElement | null = null;
 	private truthRailDom: TruthRailDom | null = null;
 	private historyHostEl: HTMLElement | null = null;
@@ -91,11 +106,14 @@ export class PublishingWorkspaceView extends ItemView {
 	private readonly truthRailInstanceId: string;
 	private pendingTruthRailFocus: 'ci' | 'live' | null = null;
 	private modalOpen = false;
+	private activeWorkflowModal: Modal | null = null;
+	private activeModalProfileId: string | null = null;
 
 	public constructor(
 		leaf: WorkspaceLeaf,
 		private readonly coordinator: PublishWorkflowCoordinator,
 		private readonly onOpenSettings: () => void,
+		private readonly vault?: VaultSourcePort,
 	) {
 		super(leaf);
 		nextTruthRailInstanceId += 1;
@@ -123,6 +141,9 @@ export class PublishingWorkspaceView extends ItemView {
 			this.patchTruthRail();
 			this.patchHistoryPanel();
 		});
+		this.unsubscribeBatch = this.coordinator.subscribeBatch(() => {
+			this.refreshView();
+		});
 		this.refreshView();
 		return Promise.resolve();
 	}
@@ -136,18 +157,36 @@ export class PublishingWorkspaceView extends ItemView {
 			this.unsubscribeObservation();
 			this.unsubscribeObservation = null;
 		}
+		if (this.unsubscribeBatch) {
+			this.unsubscribeBatch();
+			this.unsubscribeBatch = null;
+		}
 		this.truthRailHostEl = null;
 		this.truthRailDom = null;
 		this.historyHostEl = null;
 		this.historyPanelDom = null;
 		this.activeHistoryDetailsEl = null;
 		this.pendingTruthRailFocus = null;
+		this.closeActiveWorkflowModal();
 		this.contentEl.empty();
 		return Promise.resolve();
 	}
 
+	private closeActiveWorkflowModal(): void {
+		if (this.activeWorkflowModal !== null) {
+			const modal = this.activeWorkflowModal;
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
+			modal.close();
+		}
+	}
+
 	public refreshView(): void {
 		const state = this.coordinator.getState();
+		const currentProfileId = state.context.profile?.profileId ?? null;
+		if (this.activeWorkflowModal !== null && currentProfileId !== this.activeModalProfileId) {
+			this.closeActiveWorkflowModal();
+		}
 		const container = this.contentEl;
 		container.empty();
 		container.addClass('baukasten-press', 'bp-workspace');
@@ -156,12 +195,14 @@ export class PublishingWorkspaceView extends ItemView {
 		this.historyHostEl = null;
 		this.historyPanelDom = null;
 		this.activeHistoryDetailsEl = null;
+		this.pendingTruthRailFocus = null;
 
 		const busy = state.kind === 'preparing' || state.kind === 'publishing' || state.kind === 'reconciling';
 		container.setAttribute('aria-busy', busy ? 'true' : 'false');
 
 		this.renderHeader(container, state);
 		this.renderLiveStatus(container, state);
+		this.renderBatchStatusBanner(container, this.coordinator.getBatchState());
 		this.renderContextBanners(container, state.context);
 		if (shouldShowTruthRail(state)) {
 			this.truthRailHostEl = container.createDiv({ cls: 'bp-truth-rail-host' });
@@ -284,7 +325,22 @@ export class PublishingWorkspaceView extends ItemView {
 		if (entry.prNumber !== null) {
 			detailParts.push(`PR #${entry.prNumber}`);
 		}
-		detailParts.push(sanitizeDisplayText(entry.remotePath, 120));
+		if (entry.migratedFromRemotePath !== undefined && entry.oldPathDisposition !== undefined) {
+			const safeOld = stripBidiAndControlChars(entry.migratedFromRemotePath);
+			const safeNew = stripBidiAndControlChars(entry.remotePath);
+			const suffix = entry.oldPathDeleted === true
+				? 'deleted'
+				: entry.oldPathDisposition === 'delete-old'
+					? (entry.kind === 'pr-opened' || entry.kind === 'pr-updated')
+						? 'pending PR merge'
+						: (entry.kind === 'committed-direct' || entry.kind === 'pr-merged')
+							? 'still present'
+							: 'not deleted'
+					: 'kept';
+			detailParts.push(`${safeOld} -> ${safeNew} (old file ${suffix})`);
+		} else {
+			detailParts.push(sanitizeDisplayText(entry.remotePath, 120));
+		}
 		detailParts.push(resolveHistorySourceLabel(entry.source));
 		if (entry.kind === 'verified-live' && entry.environment !== undefined) {
 			detailParts.push(`env ${sanitizeDisplayText(entry.environment, 64)}`);
@@ -735,9 +791,13 @@ export class PublishingWorkspaceView extends ItemView {
 
 		const profile = state.context.profile;
 		const profileSummary = profile !== null && isValidGitHubRepoSlug(profile.targetRepo)
-			? `${profile.targetRepo}@${profile.targetBranch} · ${profile.publishMode === 'direct' ? 'Direct commit' : 'Pull request mode'}${state.context.hasPat ? '' : ' · Missing token'}`
-			: 'Repository profile not configured';
+			? `${profile.profileId} · ${profile.targetRepo}@${profile.targetBranch} · ${profile.publishMode === 'direct' ? 'Direct commit' : 'Pull request mode'}${state.context.hasPat ? '' : ` · Missing token for ${profile.profileId}`}`
+			: profile === null && state.context.availableProfiles.length > 0
+				? 'No active profile selected'
+				: 'Repository profile not configured';
 		metaCol.createDiv({ text: profileSummary, cls: 'bp-profile-summary' });
+
+		this.renderProfileSwitcher(metaCol, state);
 
 		const actionCol = header.createDiv({ cls: 'bp-actions-col' });
 		const actionRow = actionCol.createDiv({ cls: 'bp-actions' });
@@ -763,10 +823,39 @@ export class PublishingWorkspaceView extends ItemView {
 				cls: 'bp-button',
 			});
 			relinkBtn.type = 'button';
-			relinkBtn.disabled = state.kind === 'preparing' || state.kind === 'publishing' || state.kind === 'reconciling';
+			relinkBtn.disabled = state.kind === 'preparing'
+				|| state.kind === 'publishing'
+				|| state.kind === 'reconciling'
+				|| state.context.existingRecord?.pendingPublish !== undefined;
 			relinkBtn.addEventListener('click', () => {
-				this.openRelinkModal(notePath, state.context.existingRecord?.remotePath ?? '');
+				this.openRelinkModal(
+					profile.profileId,
+					notePath,
+					state.context.existingRecord?.remotePath ?? '',
+				);
 			});
+		}
+
+		const batchState = this.coordinator.getBatchState();
+		const batchBtn = actionRow.createEl('button', {
+			text: 'Batch publish...',
+			cls: 'bp-button',
+		});
+		batchBtn.type = 'button';
+		const batchDisabledReason = resolveBatchButtonDisabledReason(state, batchState);
+		batchBtn.disabled = batchDisabledReason !== null;
+		batchBtn.addEventListener('click', () => {
+			if (batchDisabledReason === null) {
+				this.openBatchPublishModal();
+			}
+		});
+		if (batchDisabledReason !== null) {
+			const batchReasonEl = actionCol.createEl('p', {
+				text: batchDisabledReason,
+				cls: 'bp-disabled-reason',
+			});
+			batchReasonEl.id = 'bp-batch-action-disabled-reason';
+			batchBtn.setAttribute('aria-describedby', batchReasonEl.id);
 		}
 
 		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo) || !state.context.hasPat) {
@@ -788,6 +877,151 @@ export class PublishingWorkspaceView extends ItemView {
 			disabledReasonEl.id = 'bp-primary-action-disabled-reason';
 			primaryBtn.setAttribute('aria-describedby', 'bp-primary-action-disabled-reason');
 		}
+	}
+
+	private renderBatchStatusBanner(container: HTMLElement, batchState: BatchWorkflowState): void {
+		if (batchState.kind === 'idle') {
+			return;
+		}
+		const isUrgent = batchState.kind === 'reconciliation-required'
+			|| batchState.kind === 'error'
+			|| batchState.kind === 'stale'
+			|| batchState.kind === 'index-corrupted';
+		const banner = container.createDiv({
+			cls: isUrgent ? 'bp-banner bp-banner--warning bp-batch-banner' : 'bp-banner bp-banner--accent bp-batch-banner',
+		});
+		banner.setAttribute('aria-live', isUrgent ? 'assertive' : 'polite');
+		const summaryText = batchState.kind === 'preparing'
+			? `Batch pre-flight running (${batchState.currentIndex}/${batchState.totalCount}).`
+			: batchState.kind === 'publishing'
+				? 'Batch publish in progress on GitHub.'
+				: batchState.kind === 'reconciling'
+					? 'Reconciling pending batch publish...'
+					: batchState.kind === 'reconciliation-required'
+						? `Batch publish requires reconciliation across ${batchState.pendingRecords.length} notes.`
+						: batchState.kind === 'completed'
+							? `Batch publish recorded (${batchState.outcome.publishedRemotePaths.length} notes).`
+							: batchState.kind === 'review-ready'
+								? 'Batch review is ready.'
+								: batchState.kind === 'confirming'
+									? 'Batch confirmation is active.'
+									: batchState.kind === 'stale'
+										? 'Batch publish aborted due to changed files.'
+										: batchState.kind === 'index-corrupted'
+											? 'Local publication index is locked.'
+											: `Batch publish did not complete: ${sanitizeDisplayText(batchState.summary, 180)}`;
+		banner.createSpan({ text: summaryText });
+		const openBtn = banner.createEl('button', {
+			text: 'Open batch publish...',
+			cls: 'bp-button',
+		});
+		openBtn.type = 'button';
+		openBtn.addEventListener('click', () => {
+			this.openBatchPublishModal();
+		});
+	}
+
+	private openBatchPublishModal(): void {
+		if (this.modalOpen) {
+			return;
+		}
+		this.modalOpen = true;
+		const profileId = this.coordinator.getState().context.profile?.profileId ?? null;
+		const modal = new BatchPublishModal(this.app, this.coordinator, this.vault, () => {
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
+			this.modalOpen = false;
+		});
+		this.activeWorkflowModal = modal;
+		this.activeModalProfileId = profileId;
+		try {
+			modal.open();
+		} catch (error: unknown) {
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
+			this.modalOpen = false;
+			new Notice(sanitizeErrorSummary(error));
+		}
+	}
+
+	private renderProfileSwitcher(parent: HTMLElement, state: WorkflowViewState): void {
+		const wrapper = parent.createDiv({ cls: 'bp-profile-switcher' });
+		const selectId = `bp-workspace-profile-select-${this.truthRailInstanceId}`;
+		const reasonId = `bp-profile-switcher-reason-${this.truthRailInstanceId}`;
+
+		const label = wrapper.createEl('label', {
+			text: 'Site profile',
+			cls: 'bp-profile-switcher-label',
+		});
+		label.htmlFor = selectId;
+
+		const selectEl = wrapper.createEl('select', {
+			cls: 'dropdown bp-select bp-profile-switcher-select',
+		});
+		selectEl.id = selectId;
+
+		const reasonEl = wrapper.createEl('p', {
+			cls: 'bp-profile-switcher-reason',
+		});
+		reasonEl.id = reasonId;
+		reasonEl.setAttribute('aria-live', 'polite');
+		reasonEl.hidden = true;
+
+		const { settingsCorruptedReason, availableProfiles, profile } = state.context;
+		const switchCheck = this.coordinator.canSwitchProfile();
+
+		if (settingsCorruptedReason !== null) {
+			const opt = selectEl.createEl('option', { text: 'Settings unavailable' });
+			opt.value = '';
+			selectEl.disabled = true;
+			reasonEl.hidden = false;
+			reasonEl.setText('Plugin settings are corrupted or unsupported; open settings for details.');
+			selectEl.setAttribute('aria-describedby', reasonId);
+			return;
+		}
+
+		if (availableProfiles.length === 0) {
+			const opt = selectEl.createEl('option', { text: 'No profiles configured' });
+			opt.value = '';
+			selectEl.disabled = true;
+			reasonEl.hidden = false;
+			reasonEl.setText('Create a site profile in settings to enable switching.');
+			selectEl.setAttribute('aria-describedby', reasonId);
+			return;
+		}
+
+		if (profile === null) {
+			const placeholder = selectEl.createEl('option', { text: 'Select a site profile' });
+			placeholder.value = '';
+		}
+		for (const item of availableProfiles) {
+			const opt = selectEl.createEl('option', {
+				text: `${item.profileId} (${item.targetRepo})`,
+			});
+			opt.value = item.profileId;
+		}
+		const previousProfileId = profile?.profileId ?? '';
+		selectEl.value = previousProfileId;
+
+		if (!switchCheck.allowed) {
+			selectEl.disabled = true;
+			reasonEl.hidden = false;
+			reasonEl.setText(switchCheck.reason ?? 'Wait for the active workflow step to finish before switching.');
+			selectEl.setAttribute('aria-describedby', reasonId);
+			return;
+		}
+
+		selectEl.addEventListener('change', () => {
+			const chosenValue = selectEl.value.length > 0 ? selectEl.value : null;
+			reasonEl.hidden = true;
+			reasonEl.setText('');
+			void this.coordinator.switchProfile(chosenValue).catch((error: unknown) => {
+				selectEl.value = previousProfileId;
+				reasonEl.hidden = false;
+				reasonEl.setText(sanitizeErrorSummary(error));
+				selectEl.setAttribute('aria-describedby', reasonId);
+			});
+		});
 	}
 
 	private resolvePrimaryAction(state: WorkflowViewState): PrimaryActionSpec {
@@ -909,8 +1143,9 @@ export class PublishingWorkspaceView extends ItemView {
 						? 'Select a note with an active profile after repairing the corrupted index file.'
 						: null,
 					onClick: () => {
-						if (state.context.activeSourcePath !== null) {
+						if (state.context.activeSourcePath !== null && state.context.profile !== null) {
 							this.openRelinkModal(
+								state.context.profile.profileId,
 								state.context.activeSourcePath,
 								state.context.existingRecord?.remotePath ?? '',
 							);
@@ -948,6 +1183,12 @@ export class PublishingWorkspaceView extends ItemView {
 			container.createDiv({
 				text: 'Local publication index recovered automatically from the backup file.',
 				cls: 'bp-banner bp-banner--warning',
+			});
+		}
+		if (context.isLegacyV3Settings) {
+			container.createDiv({
+				text: 'Legacy settings (v3) are loaded in read-only compatibility mode. Upgrade to v4 in settings to enable multi-site profiles.',
+				cls: 'bp-banner bp-banner--neutral',
 			});
 		}
 		if (context.legacyQueueWarning) {
@@ -1129,13 +1370,20 @@ export class PublishingWorkspaceView extends ItemView {
 			case 'stale': {
 				const alertBox = container.createDiv({ cls: 'bp-state-message' });
 				alertBox.setAttribute('role', 'alert');
-				alertBox.createEl('h3', { text: 'Source files changed after preparation', cls: 'bp-panel-title' });
-				alertBox.createEl('p', {
-					text: 'Publication aborted safely before writing to the local index or GitHub because source or asset files changed after snapshot capture.',
-				});
-				const list = alertBox.createEl('ul', { cls: 'bp-simple-list bp-mono' });
-				for (const path of state.driftedPaths) {
-					list.createEl('li', { text: path });
+				if (state.driftedPaths.length === 0) {
+					alertBox.createEl('h3', { text: 'Active profile or workflow state changed', cls: 'bp-panel-title' });
+					alertBox.createEl('p', {
+						text: 'The active site profile or publication state changed before publishing could proceed. Run preflight again.',
+					});
+				} else {
+					alertBox.createEl('h3', { text: 'Source files changed after preparation', cls: 'bp-panel-title' });
+					alertBox.createEl('p', {
+						text: 'Publication aborted safely before writing to the local index or GitHub because source or asset files changed after snapshot capture.',
+					});
+					const list = alertBox.createEl('ul', { cls: 'bp-simple-list bp-mono' });
+					for (const path of state.driftedPaths) {
+						list.createEl('li', { text: path });
+					}
 				}
 				const btn = alertBox.createEl('button', {
 					text: 'Refresh pre-flight',
@@ -1232,6 +1480,10 @@ export class PublishingWorkspaceView extends ItemView {
 			});
 		}
 
+		if (review.migration !== null) {
+			this.renderMigrationPanel(container, review.migration, isConfirming);
+		}
+
 		if (review.hasConflict) {
 			const conflictPanel = container.createDiv({ cls: 'bp-confirmation' });
 			conflictPanel.createEl('h3', { text: 'Remote baseline difference detected', cls: 'bp-panel-title' });
@@ -1265,6 +1517,81 @@ export class PublishingWorkspaceView extends ItemView {
 			review.remoteDiffLines,
 			review.hasConflict || showOpenPrDiff || review.remoteDiffLines.length > 0,
 		);
+	}
+
+	private renderMigrationPanel(
+		container: HTMLElement,
+		migration: PreparedPathMigration,
+		isConfirming: boolean,
+	): void {
+		const safeOld = stripBidiAndControlChars(migration.oldRemotePath);
+		const safeNew = stripBidiAndControlChars(migration.newRemotePath);
+		const panel = container.createDiv({ cls: 'bp-panel bp-migration-box' });
+		const body = panel.createDiv({ cls: 'bp-panel-body' });
+		body.createEl('p', {
+			text: `Remote path migration detected: ${safeOld} -> ${safeNew}`,
+			cls: 'bp-mono bp-migration-header',
+		});
+		body.createEl('p', {
+			text: `Old remote file status: ${formatOldRemoteFileStatusText(migration.oldFileStatus)}`,
+			cls: 'bp-muted',
+		});
+
+		const fieldset = body.createEl('fieldset', { cls: 'bp-migration-fieldset' });
+		fieldset.createEl('legend', {
+			text: 'Old remote file cleanup',
+			cls: 'bp-field-label',
+		});
+
+		const radioName = `bp-migration-disposition-${this.truthRailInstanceId}`;
+		const keepLabel = fieldset.createEl('label', { cls: 'bp-radio-row' });
+		const keepRadio = keepLabel.createEl('input');
+		keepRadio.type = 'radio';
+		keepRadio.name = radioName;
+		keepRadio.value = 'keep-old';
+		keepRadio.checked = migration.oldPathDisposition === 'keep-old';
+		keepRadio.disabled = isConfirming;
+		keepRadio.addEventListener('change', () => {
+			if (keepRadio.checked) {
+				this.coordinator.setMigrationDeleteOldFile(false);
+			}
+		});
+		keepLabel.createSpan({ text: 'Keep old remote file' });
+
+		const deleteLabel = fieldset.createEl('label', { cls: 'bp-radio-row' });
+		const deleteRadio = deleteLabel.createEl('input');
+		deleteRadio.type = 'radio';
+		deleteRadio.name = radioName;
+		deleteRadio.value = 'delete-old';
+		deleteRadio.checked = migration.oldPathDisposition === 'delete-old';
+		const deleteDisabled = !migration.deleteOldEligible || isConfirming;
+		deleteRadio.disabled = deleteDisabled;
+		deleteRadio.addEventListener('change', () => {
+			if (deleteRadio.checked) {
+				this.coordinator.setMigrationDeleteOldFile(true);
+			}
+		});
+		deleteLabel.createSpan({ text: 'Delete old remote file in the same commit' });
+
+		const reasonText = !migration.deleteOldEligible
+			? migration.deleteOldIneligibleReason
+			: isConfirming
+				? 'Confirmation dialog is open.'
+				: null;
+		if (reasonText !== null) {
+			const reasonId = `bp-migration-delete-reason-${this.truthRailInstanceId}`;
+			const reasonEl = fieldset.createEl('p', {
+				text: reasonText,
+				cls: 'bp-disabled-reason',
+			});
+			reasonEl.id = reasonId;
+			deleteRadio.setAttribute('aria-describedby', reasonId);
+		}
+
+		body.createEl('p', {
+			text: 'Deletion removes only the tracked old Markdown file. Previously published media assets are not deleted.',
+			cls: 'bp-muted bp-migration-note',
+		});
 	}
 
 	private renderDiagnosticsSection(
@@ -1424,6 +1751,9 @@ export class PublishingWorkspaceView extends ItemView {
 		if (result.outcome === 'committed-direct') {
 			const kv = body.createEl('dl', { cls: 'bp-kv-list' });
 			appendKv(kv, 'Remote path', result.remotePath);
+			if (result.migration !== undefined) {
+				appendKv(kv, 'Migration', formatCompletedMigrationText(result.migration, false));
+			}
 			appendKv(kv, 'Commit hash', result.commitSha);
 			appendKv(kv, 'Blob hash', result.publishedBlobSha);
 			if (result.assetTransfer && result.assetTransfer.totalAssets > 0) {
@@ -1442,6 +1772,9 @@ export class PublishingWorkspaceView extends ItemView {
 		} else if (result.outcome === 'committed-pr') {
 			const kv = body.createEl('dl', { cls: 'bp-kv-list' });
 			appendKv(kv, 'Remote path', result.remotePath);
+			if (result.migration !== undefined) {
+				appendKv(kv, 'Migration', formatCompletedMigrationText(result.migration, true));
+			}
 			appendKv(kv, 'Pull request', `#${result.prNumber}`);
 			appendKv(kv, 'Branch', result.prBranch);
 			appendKv(kv, 'Commit hash', result.commitSha);
@@ -1461,6 +1794,14 @@ export class PublishingWorkspaceView extends ItemView {
 		} else {
 			body.createEl('p', { text: result.summary });
 			body.createDiv({ text: `Remote path: ${result.remotePath}`, cls: 'bp-mono' });
+			if (result.migration !== undefined) {
+				const isOpenPrReconcile = result.updatedRecord?.lastPrNumber !== null
+					&& result.updatedRecord?.lastPrNumber !== undefined;
+				body.createDiv({
+					text: `Migration: ${formatCompletedMigrationText(result.migration, isOpenPrReconcile)}`,
+					cls: 'bp-mono bp-migration-header',
+				});
+			}
 		}
 
 		body.createDiv({
@@ -1474,12 +1815,22 @@ export class PublishingWorkspaceView extends ItemView {
 			return;
 		}
 		this.modalOpen = true;
+		const profileId = this.coordinator.getState().context.profile?.profileId ?? null;
 		try {
-			const shouldSave = await promptUnsavedBufferModal(this.app, sourcePath, unsavedViews);
+			const shouldSave = await new Promise<boolean>((resolve) => {
+				const modal = new UnsavedBufferModal(this.app, sourcePath, unsavedViews, resolve);
+				this.activeWorkflowModal = modal;
+				this.activeModalProfileId = profileId;
+				modal.open();
+			});
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
 			if (shouldSave) {
 				await this.coordinator.saveUnsavedAndContinue(sourcePath);
 			}
 		} finally {
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
 			this.modalOpen = false;
 		}
 	}
@@ -1491,16 +1842,27 @@ export class PublishingWorkspaceView extends ItemView {
 			return;
 		}
 		this.modalOpen = true;
+		const profileId = state.context.profile?.profileId ?? null;
 		try {
-			const chosen = await promptPrivateLinkResolutionModal(
-				this.app,
-				state.unresolvedPrivateLinks,
-				state.appliedResolutions,
-			);
+			const chosen = await new Promise<Readonly<Record<string, UnresolvedRefAction>> | null>((resolve) => {
+				const modal = new PrivateLinkResolutionModal(
+					this.app,
+					state.unresolvedPrivateLinks,
+					state.appliedResolutions,
+					resolve,
+				);
+				this.activeWorkflowModal = modal;
+				this.activeModalProfileId = profileId;
+				modal.open();
+			});
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
 			if (chosen !== null) {
 				await this.coordinator.resolvePrivateReferences(chosen);
 			}
 		} finally {
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
 			this.modalOpen = false;
 		}
 	}
@@ -1511,8 +1873,19 @@ export class PublishingWorkspaceView extends ItemView {
 		}
 		this.modalOpen = true;
 		try {
-			const summary = this.coordinator.requestConfirmation();
-			const outcome = await promptPublicationConfirmModal(this.app, summary);
+			const summary = await this.coordinator.requestConfirmation();
+			const latest = this.coordinator.getState();
+			if (latest.kind !== 'confirming' || latest.context.profile?.profileId !== summary.profileId) {
+				return;
+			}
+			const outcome = await new Promise<ConfirmationModalOutcome | null>((resolve) => {
+				const modal = new PublicationConfirmModal(this.app, summary, resolve);
+				this.activeWorkflowModal = modal;
+				this.activeModalProfileId = summary.profileId;
+				modal.open();
+			});
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
 			if (outcome === null) {
 				this.coordinator.cancelConfirmation();
 				return;
@@ -1521,6 +1894,7 @@ export class PublishingWorkspaceView extends ItemView {
 				summary.session.sessionId,
 				outcome.commitMessage,
 				outcome.prTitle,
+				outcome.deleteOldRemotePathAcked,
 			);
 			if (nextState.kind === 'completed') {
 				new Notice('GitHub publication update finished.');
@@ -1530,6 +1904,8 @@ export class PublishingWorkspaceView extends ItemView {
 		} catch (error: unknown) {
 			new Notice(sanitizeErrorSummary(error));
 		} finally {
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
 			this.modalOpen = false;
 		}
 	}
@@ -1541,48 +1917,81 @@ export class PublishingWorkspaceView extends ItemView {
 			return;
 		}
 		this.modalOpen = true;
-		const modal = new TimeoutReconcileModal(
-			this.app,
-			state.pendingPublish,
-			state.reason,
-			state.historyUrl,
-			state.pagesFetched,
-			state.commitsScanned,
-			{
-				onBindCommitSha: async (commitSha) => {
-					const updated = await this.coordinator.manualBindCommitSha(commitSha);
-					if (updated.kind === 'reconciliation-required' && updated.actionError) {
-						return updated.actionError;
+		const profileId = state.context.profile?.profileId ?? 'Unknown';
+		const rawProfileId = state.context.profile?.profileId ?? null;
+		this.activeModalProfileId = rawProfileId;
+		void this.coordinator
+			.getSiblingPendingCount(state.pendingPublish, rawProfileId ?? '')
+			.then(
+				(siblingCount) => {
+					if (!this.modalOpen || (this.coordinator.getState().context.profile?.profileId ?? null) !== rawProfileId) {
+						this.activeModalProfileId = null;
+						this.modalOpen = false;
+						return;
 					}
-					return null;
-				},
-				onConfirmNotLanded: async () => {
-					const updated = await this.coordinator.manualConfirmNotLanded();
-					if (updated.kind === 'reconciliation-required' && updated.actionError) {
-						return updated.actionError;
+					const modal = new TimeoutReconcileModal(
+						this.app,
+						profileId,
+						state.pendingPublish,
+						state.reason,
+						state.historyUrl,
+						state.pagesFetched,
+						state.commitsScanned,
+						{
+							onBindCommitSha: async (commitSha) => {
+								const updated = await this.coordinator.manualBindCommitSha(commitSha);
+								if (updated.kind === 'reconciliation-required' && updated.actionError) {
+									return updated.actionError;
+								}
+								return null;
+							},
+							onConfirmNotLanded: async () => {
+								const updated = await this.coordinator.manualConfirmNotLanded();
+								if (updated.kind === 'reconciliation-required' && updated.actionError) {
+									return updated.actionError;
+								}
+								return null;
+							},
+						},
+						() => {
+							this.activeWorkflowModal = null;
+							this.activeModalProfileId = null;
+							this.modalOpen = false;
+						},
+						siblingCount > 1 ? siblingCount : undefined,
+					);
+					this.activeWorkflowModal = modal;
+					this.activeModalProfileId = rawProfileId;
+					try {
+						modal.open();
+					} catch (error: unknown) {
+						this.activeWorkflowModal = null;
+						this.activeModalProfileId = null;
+						this.modalOpen = false;
+						new Notice(sanitizeErrorSummary(error));
 					}
-					return null;
 				},
-			},
-			() => {
-				this.modalOpen = false;
-			},
-		);
-		try {
-			modal.open();
-		} catch (error: unknown) {
-			this.modalOpen = false;
-			new Notice(sanitizeErrorSummary(error));
-		}
+				(error: unknown) => {
+					this.activeWorkflowModal = null;
+					this.activeModalProfileId = null;
+					this.modalOpen = false;
+					new Notice(sanitizeErrorSummary(error));
+				},
+			);
 	}
 
-	private openRelinkModal(localPath: PosixRelativePath, initialRemotePath: string): void {
+	private openRelinkModal(
+		profileId: string,
+		localPath: PosixRelativePath,
+		initialRemotePath: string,
+	): void {
 		if (this.modalOpen) {
 			return;
 		}
 		this.modalOpen = true;
 		const modal = new ManualRelinkModal(
 			this.app,
+			profileId,
 			localPath,
 			initialRemotePath,
 			async (submission) => {
@@ -1599,16 +2008,50 @@ export class PublishingWorkspaceView extends ItemView {
 				return null;
 			},
 			() => {
+				this.activeWorkflowModal = null;
+				this.activeModalProfileId = null;
 				this.modalOpen = false;
 			},
 		);
+		this.activeWorkflowModal = modal;
+		this.activeModalProfileId = profileId;
 		try {
 			modal.open();
 		} catch (error: unknown) {
+			this.activeWorkflowModal = null;
+			this.activeModalProfileId = null;
 			this.modalOpen = false;
 			new Notice(sanitizeErrorSummary(error));
 		}
 	}
+}
+
+function resolveBatchButtonDisabledReason(
+	state: WorkflowViewState,
+	batchState: BatchWorkflowState,
+): string | null {
+	if (batchState.kind === 'preparing' || batchState.kind === 'publishing' || batchState.kind === 'reconciling') {
+		return null;
+	}
+	if (state.kind === 'index-corrupted' || batchState.kind === 'index-corrupted') {
+		return 'Repair the corrupted local publication index before batch publishing.';
+	}
+	if (
+		state.kind === 'preparing'
+		|| state.kind === 'confirming'
+		|| state.kind === 'publishing'
+		|| state.kind === 'reconciling'
+		|| state.kind === 'reconciliation-required'
+	) {
+		return 'Finish or reconcile the active single-note step before starting a batch publish.';
+	}
+	const hasValidSetup = state.context.profile !== null
+		&& isValidGitHubRepoSlug(state.context.profile.targetRepo)
+		&& state.context.hasPat;
+	if (!hasValidSetup && batchState.kind === 'idle') {
+		return 'Configure target repository and GitHub token in settings before batch publishing.';
+	}
+	return null;
 }
 
 function resolveStatusDisplay(state: WorkflowViewState): {
@@ -1772,6 +2215,24 @@ function formatPublishProgressMessage(progress: PublishProgressEvent): string {
 		case 'creating-pr':
 			return 'Opening pull request on GitHub...';
 	}
+}
+
+function formatCompletedMigrationText(
+	migration: CompletedMigrationSummary,
+	isOpenPr: boolean,
+): string {
+	const safeOld = stripBidiAndControlChars(migration.oldRemotePath);
+	const safeNew = stripBidiAndControlChars(migration.newRemotePath);
+	const statusText = isOpenPr
+		? (migration.oldPathDisposition === 'delete-old'
+			? 'old file scheduled for deletion when PR merges'
+			: 'old file kept')
+		: migration.oldPathDeleted
+			? 'old file deleted'
+			: migration.oldPathDisposition === 'delete-old'
+				? 'old file still present'
+				: 'old file kept';
+	return `${safeOld} -> ${safeNew} (${statusText})`;
 }
 
 function appendKv(dl: HTMLElement, key: string, value: string): void {

@@ -32,6 +32,7 @@ import {
 	deriveTargetNoteSlugAndPath,
 	posixExtname,
 	posixJoin,
+	type RemotePathMigrationInfo,
 } from '../domain/astro-paths';
 import {
 	gitBlobSha1Text,
@@ -44,11 +45,13 @@ import {
 	type PosixRelativePath,
 } from '../domain/v422-types';
 import {
+	hasBidiOrInvisibleChar,
 	hasUnsafeKeysDeep,
 	isPlainRecord,
 	safeRepoTargetPath,
 	safeVaultContentPath,
 	sanitizeErrorSummary,
+	stripBidiAndControlChars,
 } from '../contracts/v422-security';
 import type { AstroSiteProfileV1 } from '../contracts/site-profile';
 import type { PublicationIndexRecordV1 } from '../contracts/publication-index';
@@ -91,7 +94,9 @@ export type ContentDiagnosticCode =
 	| 'UNSUPPORTED_SYNTAX'
 	| 'SIZE_IGNORED'
 	| 'MISSING_ASSET'
-	| 'SLUG_CHANGE_UNSUPPORTED_IN_M1'
+	| 'REMOTE_PATH_MIGRATION'
+	| 'MIGRATION_CASE_ONLY_COLLISION'
+	| 'REMOTE_CASE_VARIANT_PATH_COLLISION'
 	| 'CALLOUT_FOLD_STRIPPED'
 	| 'UNSAFE_FRONTMATTER_KEYS';
 
@@ -121,6 +126,7 @@ export interface ProcessedContentResult {
 	readonly assetJobs: readonly AssetJob[];
 	readonly strippedCommentCount: number;
 	readonly diagnostics: readonly ContentDiagnostic[];
+	readonly migration: RemotePathMigrationInfo | null;
 }
 
 export interface SnapshotFreshnessResult {
@@ -138,6 +144,7 @@ export interface ContentProcessOptions {
 	readonly resolutions?: ResolutionLookup;
 	readonly processedAssetPathsBySource: AssetPathLookup;
 	readonly resolveVaultAssetPath: (linkTarget: string, fromSourcePath: PosixRelativePath) => PosixRelativePath | null;
+	readonly onResolvedPublishedLink?: (noteTarget: string, resolvedUrl: string) => void;
 }
 
 function isReadonlyMap<T>(value: ReadonlyMap<string, T> | Readonly<Record<string, T>>): value is ReadonlyMap<string, T> {
@@ -157,33 +164,49 @@ function lookupMapOrRecord<T>(source: ReadonlyMap<string, T> | Readonly<Record<s
 	return undefined;
 }
 
+function normLookupKey(value: string): string {
+	return value.normalize('NFC').toLowerCase();
+}
+
 function lookupPublishedUrl(publishedSlugMap: StringLookup, noteTarget: string): string | undefined {
+	if (hasBidiOrInvisibleChar(noteTarget)) {
+		return undefined;
+	}
 	const direct = lookupMapOrRecord(publishedSlugMap, noteTarget);
 	if (direct !== undefined) {
 		return direct;
 	}
-	if (!noteTarget.toLowerCase().endsWith('.md')) {
+	// Only append ".md" for path-qualified targets; bare stems must never bypass root-note stem-ambiguity suppression.
+	const allowMdFallback = noteTarget.includes('/') && !noteTarget.toLowerCase().endsWith('.md');
+	if (allowMdFallback) {
 		const withExt = lookupMapOrRecord(publishedSlugMap, `${noteTarget}.md`);
 		if (withExt !== undefined) {
 			return withExt;
 		}
 	}
-	const targetLower = noteTarget.toLowerCase();
-	const targetWithMdLower = targetLower.endsWith('.md') ? targetLower : `${targetLower}.md`;
-	if (isReadonlyMap(publishedSlugMap)) {
-		for (const [key, value] of publishedSlugMap.entries()) {
-			const lower = key.toLowerCase();
-			if (lower === targetLower || lower === targetWithMdLower) {
-				return value;
-			}
+	const targetNorm = normLookupKey(noteTarget);
+	const targetWithMdNorm = allowMdFallback ? `${targetNorm}.md` : null;
+	const exactMatches = new Set<string>();
+	const withMdMatches = new Set<string>();
+	const matchedUrls = new Set<string>();
+	const entries: Iterable<[string, string]> = isReadonlyMap(publishedSlugMap)
+		? publishedSlugMap.entries()
+		: Object.entries<string>(publishedSlugMap);
+	for (const [key, value] of entries) {
+		const keyNorm = normLookupKey(key);
+		if (keyNorm === targetNorm) {
+			exactMatches.add(key);
+			matchedUrls.add(value);
+		} else if (targetWithMdNorm !== null && keyNorm === targetWithMdNorm) {
+			withMdMatches.add(key);
+			matchedUrls.add(value);
 		}
-	} else {
-		for (const [key, value] of Object.entries<string>(publishedSlugMap)) {
-			const lower = key.toLowerCase();
-			if (lower === targetLower || lower === targetWithMdLower) {
-				return value;
-			}
-		}
+	}
+	if (exactMatches.size > 1 || withMdMatches.size > 1 || matchedUrls.size !== 1) {
+		return undefined;
+	}
+	for (const url of matchedUrls) {
+		return url;
 	}
 	return undefined;
 }
@@ -749,7 +772,14 @@ export class ContentPipeline {
 		snapshot: { readonly sourcePath: PosixRelativePath; readonly rawMarkdown: string },
 		profile: AstroSiteProfileV1,
 		existingRecord: PublicationIndexRecordV1 | null,
-	): { readonly ok: true; readonly slug: string; readonly targetPath: PosixRelativePath } | { readonly ok: false } {
+	):
+		| {
+			readonly ok: true;
+			readonly slug: string;
+			readonly targetPath: PosixRelativePath;
+			readonly migration: RemotePathMigrationInfo | null;
+		}
+		| { readonly ok: false } {
 		const normalizedSource = normalizeLfText(snapshot.rawMarkdown);
 		const parsedRoot = markdownParser.parse(normalizedSource);
 		const stripped = stripObsidianComments(parsedRoot);
@@ -767,6 +797,7 @@ export class ContentPipeline {
 			ok: true,
 			slug: derived.slug,
 			targetPath: derived.targetPath,
+			migration: derived.migration,
 		};
 	}
 
@@ -899,12 +930,36 @@ export class ContentPipeline {
 
 		const targetNotePath = derivedPathResult.targetPath;
 		const slug = derivedPathResult.slug;
-		if (!safeRepoTargetPath(targetNotePath)) {
+		const isTargetPathSafe = safeRepoTargetPath(targetNotePath);
+		if (!isTargetPathSafe) {
 			diagnostics.push({
 				code: 'MALFORMED_YAML',
 				severity: 'blocking',
 				message: `Derived target note path "${targetNotePath}" violates repository safety constraints.`,
 			});
+		}
+
+		const migration = derivedPathResult.diagnostic === null && isTargetPathSafe
+			? derivedPathResult.migration
+			: null;
+		if (migration !== null) {
+			const oldLower = migration.oldRemotePath.normalize('NFC').toLowerCase();
+			const newLower = migration.newRemotePath.normalize('NFC').toLowerCase();
+			const safeOld = stripBidiAndControlChars(migration.oldRemotePath);
+			const safeNew = stripBidiAndControlChars(migration.newRemotePath);
+			if (oldLower === newLower) {
+				diagnostics.push({
+					code: 'MIGRATION_CASE_ONLY_COLLISION',
+					severity: 'blocking',
+					message: `Case-only renames are blocked for cross-OS safety (${safeOld} -> ${safeNew}). Migrate through a distinct intermediate slug or resolve casing on GitHub and relink.`,
+				});
+			} else {
+				diagnostics.push({
+					code: 'REMOTE_PATH_MIGRATION',
+					severity: 'advisory',
+					message: `Remote path migration detected: ${safeOld} -> ${safeNew}`,
+				});
+			}
 		}
 
 		const targetAssetDir = posixJoin(profile.assetsDir, slug);
@@ -1117,6 +1172,7 @@ export class ContentPipeline {
 						if (insideLink) {
 							output.push({ type: 'text', value: label });
 						} else {
+							options.onResolvedPublishedLink?.(noteTarget, publishedUrl);
 							const linkNode: Link = {
 								type: 'link',
 								url: `${publishedUrl}${headingAnchor}`,
@@ -1136,7 +1192,7 @@ export class ContentPipeline {
 								code: 'PRIVATE_WIKILINK',
 								severity: 'blocking',
 								refId,
-								message: `Unpublished wikilink "[[${token.inner}]]" cannot be published without an explicit resolution ("redact" or "plain-text-confirmed").`,
+								message: `Unpublished wikilink "[[${stripBidiAndControlChars(token.inner)}]]" cannot be published without an explicit resolution ("redact" or "plain-text-confirmed").`,
 								...(tokenLine !== undefined ? { line: tokenLine } : {}),
 							});
 							output.push({ type: 'text', value: `[[${token.inner}]]` });
@@ -1362,6 +1418,7 @@ export class ContentPipeline {
 			assetJobs,
 			strippedCommentCount: stripped.strippedCount,
 			diagnostics,
+			migration,
 		};
 	}
 
@@ -1387,6 +1444,7 @@ export class ContentPipeline {
 			assetJobs: [],
 			strippedCommentCount,
 			diagnostics,
+			migration: null,
 		};
 	}
 }

@@ -14,11 +14,19 @@ import {
 	deriveReusableRemoteAssetBlobs,
 	evaluateRemoteTreeMatch,
 	type AssetTransferSummary,
+	type BatchAssetTransferSummary,
+	type BatchNoteSyncInput,
+	type BatchPublishExecutionResult,
+	type BatchPublishProgressEvent,
+	type BatchReconcileResult,
 	type GitHubPublishPayload,
 	type GitPublishAssetEntry,
 	type PendingCommitVerificationContext,
 	type PublishExecutionResult,
 	type PublishProgressEvent,
+	type RemoteMigrationOldFileStatus,
+	type RemoteMigrationPayloadInfo,
+	type RemotePathDeletionEntry,
 	type RemoteSyncStatus,
 } from '../contracts/git-provider';
 import {
@@ -27,6 +35,8 @@ import {
 	isSafeHistoryIntentId,
 	isVerifiedLiveFresh,
 	toVerifiedLiveEvidence,
+	type OldPathDisposition,
+	type PendingMigrationV2,
 	type PendingPublishIntentV1,
 	type PublicationHistoryEntryV2,
 	type PublicationIndexRecordV2,
@@ -38,20 +48,47 @@ import {
 } from '../contracts/site-profile';
 import {
 	ConfirmationSessionRegistry,
+	MAX_BATCH_ASSET_READS,
+	MAX_BATCH_NOTES,
+	MAX_BATCH_NOTE_BYTES,
+	MAX_BATCH_ROTATED_IMAGES,
+	MAX_BATCH_TOTAL_FILES,
+	MAX_BATCH_TOTAL_MARKDOWN_BYTES,
+	MAX_BATCH_TOTAL_MEDIA_BYTES,
+	MAX_BATCH_TOTAL_UPLOAD_BYTES,
+	hasBidiOrInvisibleChar,
+	isSafeBatchRepoTargetPath,
+	isSafeDeletableMarkdownPath,
 	isSafeHttpsUrl,
 	isValidGitHubRepoSlug,
 	safeRepoTargetPath,
 	safeVaultContentPath,
 	sanitizeErrorSummary,
+	stripBidiAndControlChars,
+	validateBatchCommitText,
 	type PublishConfirmationArtifactPin,
+	type PublishConfirmationDeletePin,
+	type PublishConfirmationDestination,
 	type PublishConfirmationSession,
 } from '../contracts/v422-security';
-import { deriveDefaultPrBranch, posixJoin } from '../domain/astro-paths';
+import {
+	buildPublishedSlugMapFromEntries,
+	computePublishedNoteUrl,
+	deriveDefaultBatchPrBranch,
+	deriveDefaultPrBranch,
+	isEligiblePublishedSlugRecord,
+	posixBasename,
+	posixJoin,
+	type PublishedSlugEntry,
+} from '../domain/astro-paths';
 import {
 	asIsoUtcTimestamp,
 	computeLineDiff,
 	isGitBlobSha1,
 	isGitCommitSha1,
+	sha256Bytes,
+	sha256Text,
+	sha256TextSync,
 	type ContentSha256,
 	type DiffLine,
 	type GitBlobSha1,
@@ -71,6 +108,7 @@ import {
 	type SnapshotAssetPin,
 } from './media-pipeline';
 import {
+	type BatchPendingPublishEntry,
 	type ClockPort,
 	type GitHubObservationPort,
 	type GitProviderPort,
@@ -122,10 +160,20 @@ export interface UnresolvedPrivateLinkItem {
 	readonly lines: readonly number[];
 }
 
+export interface SiteProfileSummary {
+	readonly profileId: string;
+	readonly targetRepo: string;
+	readonly targetBranch: string;
+	readonly publishMode: 'direct' | 'pr';
+}
+
 export interface WorkflowContextSummary {
 	readonly activeSourcePath: PosixRelativePath | null;
 	readonly protectedNoteReason: string | null;
 	readonly profile: AstroSiteProfileV1 | null;
+	readonly availableProfiles: readonly SiteProfileSummary[];
+	readonly settingsCorruptedReason: string | null;
+	readonly isLegacyV3Settings: boolean;
 	readonly hasPat: boolean;
 	readonly existingRecord: PublicationIndexRecordV2 | null;
 	readonly legacyQueueWarning: string | null;
@@ -133,6 +181,23 @@ export interface WorkflowContextSummary {
 	readonly sourceChangedFromBaseline: boolean;
 	readonly baselineShaShort: string | null;
 	readonly syncAdvisory: string | null;
+}
+
+export interface PreparedPathMigration {
+	readonly oldRemotePath: PosixRelativePath;
+	readonly newRemotePath: PosixRelativePath;
+	readonly oldFileStatus: RemoteMigrationOldFileStatus;
+	readonly deleteOldEligible: boolean;
+	readonly deleteOldIneligibleReason: string | null;
+	readonly oldPathDisposition: OldPathDisposition;
+	readonly expectedOldRemoteBlobSha: GitBlobSha1 | null;
+}
+
+export interface CompletedMigrationSummary {
+	readonly oldRemotePath: PosixRelativePath;
+	readonly newRemotePath: PosixRelativePath;
+	readonly oldPathDisposition: OldPathDisposition;
+	readonly oldPathDeleted: boolean;
 }
 
 export interface PreparedReviewData {
@@ -151,16 +216,23 @@ export interface PreparedReviewData {
 	readonly requiresExplicitOverwriteAck: boolean;
 	readonly explicitOverwriteAcked: boolean;
 	readonly appliedResolutions: Readonly<Record<string, UnresolvedRefAction>>;
+	readonly migration: PreparedPathMigration | null;
 }
 
 export interface PublishConfirmationSummary {
 	readonly session: PublishConfirmationSession;
+	readonly profileId: string;
+	readonly targetRepo: string;
+	readonly publishMode: 'direct' | 'pr';
 	readonly actionLabel: 'Direct commit' | 'Create pull request' | 'Update pull request';
 	readonly destinationSummary: string;
 	readonly targetBranch: string;
 	readonly existingPrNumber: number | null;
 	readonly remoteNotePath: PosixRelativePath;
 	readonly filesToWrite: readonly PosixRelativePath[];
+	readonly filesToDelete: readonly PosixRelativePath[];
+	readonly deleteOldRemotePath: PosixRelativePath | null;
+	readonly migration: PreparedPathMigration | null;
 	readonly snapshotHash: ContentSha256;
 	readonly noteBlobSha1: GitBlobSha1;
 	readonly advisories: readonly PreflightDiagnosticItem[];
@@ -181,6 +253,7 @@ export type CompletedPublishOutcome =
 		readonly updatedRecord: PublicationIndexRecordV2;
 		readonly deploymentTruthNotice: string;
 		readonly assetTransfer?: AssetTransferSummary;
+		readonly migration?: CompletedMigrationSummary;
 	}
 	| {
 		readonly outcome: 'committed-pr';
@@ -194,6 +267,7 @@ export type CompletedPublishOutcome =
 		readonly updatedRecord: PublicationIndexRecordV2;
 		readonly deploymentTruthNotice: string;
 		readonly assetTransfer?: AssetTransferSummary;
+		readonly migration?: CompletedMigrationSummary;
 	}
 	| {
 		readonly outcome: 'unchanged-noop';
@@ -209,6 +283,7 @@ export type CompletedPublishOutcome =
 		readonly remotePath: PosixRelativePath;
 		readonly updatedRecord: PublicationIndexRecordV2 | null;
 		readonly deploymentTruthNotice: string;
+		readonly migration?: CompletedMigrationSummary;
 	};
 
 export type WorkflowViewState =
@@ -328,6 +403,602 @@ export interface PublishWorkflowCoordinatorDeps {
 export type WorkflowStateListener = (state: WorkflowViewState) => void;
 export type ObservationSnapshotListener = (snapshot: DeploymentObservationSnapshot) => void;
 
+export type BatchNoteClassification = 'ready' | 'conflict' | 'unchanged' | 'blocked';
+
+export interface BatchPreparedNote {
+	readonly localPath: PosixRelativePath;
+	readonly targetNotePath: PosixRelativePath | null;
+	readonly slug: string | null;
+	readonly classification: BatchNoteClassification;
+	readonly snapshot: PublishSnapshot | null;
+	readonly processedContent: ProcessedContentResult | null;
+	readonly processedAssets: readonly GitPublishAssetEntry[];
+	readonly reusableAssetPaths: readonly PosixRelativePath[];
+	readonly deduplicatedAssetPaths: readonly PosixRelativePath[];
+	readonly existingRecord: PublicationIndexRecordV2 | null;
+	readonly remoteSync: RemoteSyncStatus | null;
+	readonly conflictReason: string | null;
+	readonly explicitOverwriteAcked: boolean;
+	readonly openPrAdvisory: string | null;
+	readonly syncAdvisory: string | null;
+	readonly diagnostics: readonly PreflightDiagnosticItem[];
+	readonly rawBytes: number;
+	readonly derivedBytes: number;
+	readonly migration: PreparedPathMigration | null;
+	readonly intraBatchLinkCount?: number;
+	readonly blockedByExcludedBatchLink?: boolean;
+	readonly resolvedLegacyBaseLocalPaths?: readonly PosixRelativePath[];
+}
+
+export interface BatchPreparedSummary {
+	readonly totalSelected: number;
+	readonly readyCount: number;
+	readonly conflictCount: number;
+	readonly unchangedCount: number;
+	readonly blockedCount: number;
+	readonly totalAssetPaths: number;
+	readonly uploadAssetBlobs: number;
+	readonly reusableRemoteBlobs: number;
+	readonly deduplicatedWithinBatch: number;
+	readonly totalMarkdownBytes: number;
+	readonly totalMediaBytes: number;
+	readonly estimatedUploadBytes: number;
+	readonly rotatedImageCount: number;
+}
+
+export interface BatchPreparedReview {
+	readonly profile: AstroSiteProfileV1;
+	readonly baseCommitSha: GitCommitSha1 | null;
+	readonly baseTreeSha: GitCommitSha1 | null;
+	readonly isEmptyRepository: boolean;
+	readonly notes: readonly BatchPreparedNote[];
+	readonly summary: BatchPreparedSummary;
+	readonly advisories: readonly PreflightDiagnosticItem[];
+	readonly baseSlugMapSnapshot: ReadonlyMap<string, string>;
+}
+
+export interface BatchConfirmationSummary {
+	readonly session: PublishConfirmationSession;
+	readonly profileId: string;
+	readonly targetRepo: string;
+	readonly targetBranch: string;
+	readonly publishMode: 'direct' | 'pr';
+	readonly actionLabel: 'Direct batch commit' | 'Create batch pull request';
+	readonly destinationSummary: string;
+	readonly batchSnapshotHash: ContentSha256;
+	readonly notesToPublish: readonly BatchPreparedNote[];
+	readonly includedConflictPaths: readonly PosixRelativePath[];
+	readonly skippedNotes: readonly BatchPreparedNote[];
+	readonly filesToWrite: readonly PosixRelativePath[];
+	readonly filesToDelete: readonly PosixRelativePath[];
+	readonly deleteEntries: readonly RemotePathDeletionEntry[];
+	readonly migratedNotes: readonly {
+		readonly localPath: PosixRelativePath;
+		readonly oldRemotePath: PosixRelativePath;
+		readonly newRemotePath: PosixRelativePath;
+		readonly oldPathDisposition: OldPathDisposition;
+		readonly expectedOldRemoteBlobSha: GitBlobSha1 | null;
+	}[];
+	readonly assetCounts: {
+		readonly totalAssetPaths: number;
+		readonly uploadBlobs: number;
+		readonly reusableRemoteBlobs: number;
+		readonly deduplicatedWithinBatch: number;
+	};
+	readonly advisories: readonly PreflightDiagnosticItem[];
+	readonly defaultCommitMessage: string;
+	readonly defaultPrTitle: string;
+	readonly deploymentTruthNotice: string;
+	readonly baseSlugMapSnapshot: ReadonlyMap<string, string>;
+}
+
+export interface BatchCompletedOutcome {
+	readonly mode: 'direct' | 'pr';
+	readonly commitSha: GitCommitSha1;
+	readonly commitUrl: string | null;
+	readonly prNumber: number | null;
+	readonly prBranch: string | null;
+	readonly prUrl: string | null;
+	readonly publishedPaths: readonly PosixRelativePath[];
+	readonly publishedRemotePaths: readonly PosixRelativePath[];
+	readonly skippedNotes: readonly {
+		readonly localPath: PosixRelativePath;
+		readonly classification: BatchNoteClassification;
+		readonly reason: string;
+	}[];
+	readonly assetTransfer: BatchAssetTransferSummary;
+	readonly deploymentTruthNotice: string;
+	readonly migrations?: readonly (CompletedMigrationSummary & { readonly localPath: PosixRelativePath })[];
+}
+
+export type BatchWorkflowState =
+	| { readonly kind: 'idle' }
+	| {
+		readonly kind: 'preparing';
+		readonly profile: AstroSiteProfileV1;
+		readonly currentIndex: number;
+		readonly totalCount: number;
+		readonly currentPath: PosixRelativePath | null;
+	}
+	| {
+		readonly kind: 'review-ready';
+		readonly review: BatchPreparedReview;
+	}
+	| {
+		readonly kind: 'confirming';
+		readonly review: BatchPreparedReview;
+		readonly confirmation: BatchConfirmationSummary;
+	}
+	| {
+		readonly kind: 'publishing';
+		readonly review: BatchPreparedReview;
+		readonly confirmation: BatchConfirmationSummary;
+		readonly progress: BatchPublishProgressEvent | null;
+	}
+	| {
+		readonly kind: 'stale';
+		readonly review: BatchPreparedReview;
+		readonly driftedPaths: readonly PosixRelativePath[];
+		readonly reason: string;
+	}
+	| {
+		readonly kind: 'reconciling';
+		readonly profile: AstroSiteProfileV1;
+		readonly pendingPublish: PendingPublishIntentV1;
+		readonly pendingRecords: readonly PublicationIndexRecordV2[];
+		readonly reason: string;
+	}
+	| {
+		readonly kind: 'reconciliation-required';
+		readonly profile: AstroSiteProfileV1;
+		readonly pendingPublish: PendingPublishIntentV1;
+		readonly pendingRecords: readonly PublicationIndexRecordV2[];
+		readonly reason: string;
+		readonly historyUrl: string;
+		readonly pagesFetched: number;
+		readonly commitsScanned: number;
+		readonly actionError: string | null;
+	}
+	| {
+		readonly kind: 'completed';
+		readonly outcome: BatchCompletedOutcome;
+	}
+	| {
+		readonly kind: 'error';
+		readonly summary: string;
+		readonly unchangedMessage: string;
+		readonly retryable: boolean;
+	}
+	| {
+		readonly kind: 'index-corrupted';
+		readonly primaryError: string;
+		readonly backupError: string | null;
+		readonly actionError: string | null;
+	};
+
+export type BatchWorkflowStateListener = (state: BatchWorkflowState) => void;
+
+export interface BatchSnapshotHashNoteInput {
+	readonly sourcePath: PosixRelativePath;
+	readonly sourceSha256: ContentSha256;
+	readonly remotePath: PosixRelativePath;
+	readonly noteSha256: ContentSha256;
+	readonly noteGitBlobSha1: GitBlobSha1;
+	readonly assets: readonly {
+		readonly vaultPath: PosixRelativePath;
+		readonly assetSha256: ContentSha256;
+		readonly targetRepoPath: PosixRelativePath;
+		readonly outputSha256: ContentSha256;
+		readonly gitBlobSha1: GitBlobSha1;
+	}[];
+	readonly migration?: RemoteMigrationPayloadInfo;
+}
+
+export async function computeBatchSnapshotHash(
+	profile: AstroSiteProfileV1,
+	notes: readonly BatchSnapshotHashNoteInput[],
+): Promise<ContentSha256> {
+	const hasAnyMigration = notes.some((note) => note.migration !== undefined);
+	const sortedNotes = [...notes]
+		.sort((left, right) => (left.sourcePath < right.sourcePath ? -1 : left.sourcePath > right.sourcePath ? 1 : 0))
+		.map((note) => {
+			const base = {
+				sourcePath: note.sourcePath,
+				sourceSha256: note.sourceSha256,
+				remotePath: note.remotePath,
+				noteSha256: note.noteSha256,
+				noteGitBlobSha1: note.noteGitBlobSha1,
+				assets: [...note.assets]
+					.sort((left, right) => (left.targetRepoPath < right.targetRepoPath ? -1 : left.targetRepoPath > right.targetRepoPath ? 1 : 0))
+					.map((asset) => ({
+						vaultPath: asset.vaultPath,
+						assetSha256: asset.assetSha256,
+						targetRepoPath: asset.targetRepoPath,
+						outputSha256: asset.outputSha256,
+						gitBlobSha1: asset.gitBlobSha1,
+					})),
+			};
+			if (!hasAnyMigration) {
+				return base;
+			}
+			return {
+				...base,
+				migration: note.migration !== undefined
+					? {
+						oldRemotePath: note.migration.oldRemotePath,
+						newRemotePath: note.migration.newRemotePath,
+						oldPathDisposition: note.migration.oldPathDisposition,
+						expectedOldRemoteBlobSha: note.migration.oldPathDisposition === 'delete-old'
+							? note.migration.expectedOldRemoteBlobSha
+							: null,
+					}
+					: null,
+			};
+		});
+	const canonical = JSON.stringify({
+		schema: hasAnyMigration ? 'baukasten-batch-snapshot-v2' : 'baukasten-batch-snapshot-v1',
+		destination: {
+			profileId: profile.profileId,
+			targetRepo: profile.targetRepo,
+			targetBranch: profile.targetBranch,
+			publishMode: profile.publishMode,
+			contentDir: profile.contentDir,
+			assetsDir: profile.assetsDir,
+			siteBase: profile.siteBase,
+		},
+		notes: sortedNotes,
+	});
+	return sha256Text(canonical);
+}
+
+function computeSingleMigrationSnapshotHash(
+	sourceSha256: ContentSha256,
+	migration: PreparedPathMigration | null,
+): ContentSha256 {
+	if (migration === null) {
+		return sourceSha256;
+	}
+	return sha256TextSync(JSON.stringify({
+		schema: 'baukasten-single-migration-snapshot-v1',
+		sourceSha256,
+		oldRemotePath: migration.oldRemotePath,
+		newRemotePath: migration.newRemotePath,
+		oldPathDisposition: migration.oldPathDisposition,
+		expectedOldRemoteBlobSha: migration.oldPathDisposition === 'delete-old'
+			? migration.expectedOldRemoteBlobSha
+			: null,
+	}));
+}
+
+function buildDeleteOldIneligibleReason(
+	oldFileStatus: RemoteMigrationOldFileStatus,
+	contentDir: PosixRelativePath,
+	claimedByOtherPending: boolean,
+	exceedsFileCap: boolean,
+): string | null {
+	const safeOld = stripBidiAndControlChars(oldFileStatus.oldRemotePath);
+	const safeContentDir = stripBidiAndControlChars(contentDir);
+	if (oldFileStatus.status === 'outside-content-dir') {
+		return `Old remote file "${safeOld}" is outside the active content directory ("${safeContentDir}") or uses an unsupported path, so automatic deletion is disabled.`;
+	}
+	if (oldFileStatus.status === 'missing') {
+		return `Old remote file "${safeOld}" is already absent on GitHub; nothing needs to be deleted.`;
+	}
+	if (oldFileStatus.status === 'non-regular') {
+		return `Old remote file "${safeOld}" is not a verified regular 100644 Markdown file, so automatic deletion is disabled.`;
+	}
+	if (oldFileStatus.status === 'untracked-baseline') {
+		return `No last merged baseline hash is recorded for "${safeOld}", so automatic deletion is disabled.`;
+	}
+	if (oldFileStatus.status === 'present-drifted') {
+		return `Old remote file "${safeOld}" was modified externally on GitHub since the last published baseline; remove or reconcile it manually instead.`;
+	}
+	if (claimedByOtherPending) {
+		return `Another tracked note's pending publication or migration targets "${safeOld}", so automatic deletion is disabled.`;
+	}
+	if (exceedsFileCap) {
+		return `Deleting "${safeOld}" in the same commit would exceed the ${MAX_BATCH_TOTAL_FILES}-file limit.`;
+	}
+	if (oldFileStatus.remoteBlobSha === null) {
+		return `Old remote file "${safeOld}" has no verified blob hash, so automatic deletion is disabled.`;
+	}
+	return null;
+}
+
+export function formatOldRemoteFileStatusText(status: RemoteMigrationOldFileStatus): string {
+	switch (status.status) {
+		case 'present-clean':
+			return status.remoteBlobSha !== null
+				? `Matches last published baseline (${status.remoteBlobSha.slice(0, 8)})`
+				: 'Matches last published baseline';
+		case 'present-drifted':
+			return 'Modified externally on GitHub since last published baseline';
+		case 'missing':
+			return 'Already absent on GitHub';
+		case 'outside-content-dir':
+			return 'Outside active content directory';
+		case 'non-regular':
+			return 'Not a verified regular Markdown file';
+		case 'untracked-baseline':
+			return 'No merged baseline hash recorded';
+	}
+}
+
+function buildPreparedPathMigration(input: {
+	readonly oldRemotePath: PosixRelativePath;
+	readonly newRemotePath: PosixRelativePath;
+	readonly oldFileStatus: RemoteMigrationOldFileStatus;
+	readonly contentDir: PosixRelativePath;
+	readonly claimedByOtherPending: boolean;
+	readonly exceedsFileCap: boolean;
+}): PreparedPathMigration {
+	const ineligibleReason = buildDeleteOldIneligibleReason(
+		input.oldFileStatus,
+		input.contentDir,
+		input.claimedByOtherPending,
+		input.exceedsFileCap,
+	);
+	return {
+		oldRemotePath: input.oldRemotePath,
+		newRemotePath: input.newRemotePath,
+		oldFileStatus: input.oldFileStatus,
+		deleteOldEligible: ineligibleReason === null,
+		deleteOldIneligibleReason: ineligibleReason,
+		oldPathDisposition: 'keep-old',
+		expectedOldRemoteBlobSha: null,
+	};
+}
+
+function sortDeletePins(pins: readonly PublishConfirmationDeletePin[]): PublishConfirmationDeletePin[] {
+	return [...pins].sort((left, right) => (
+		left.repoPath < right.repoPath ? -1 : left.repoPath > right.repoPath ? 1 : 0
+	));
+}
+
+const batchTextEncoder = new TextEncoder();
+
+function normSlugLookupKey(value: string): string {
+	return value.normalize('NFC').toLowerCase();
+}
+
+function stripMdExt(value: string): string {
+	return value.length > 3 && value.slice(-3).toLowerCase() === '.md'
+		? value.slice(0, -3)
+		: value;
+}
+
+function hasNonDotfileMdExt(value: string): boolean {
+	const base = posixBasename(value);
+	const dotIndex = base.lastIndexOf('.');
+	return dotIndex > 0 && base.slice(dotIndex).toLowerCase() === '.md';
+}
+
+function slugMapsEqual(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
+	if (a.size !== b.size) {
+		return false;
+	}
+	for (const [key, value] of a.entries()) {
+		if (!b.has(key) || b.get(key) !== value) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function buildTargetToLocalPathsIndex(
+	entries: readonly { readonly localPath: PosixRelativePath }[],
+): ReadonlyMap<string, readonly PosixRelativePath[]> {
+	const map = new Map<string, PosixRelativePath[]>();
+	const add = (rawKey: string, localPath: PosixRelativePath): void => {
+		const k = normSlugLookupKey(rawKey);
+		const list = map.get(k);
+		if (list) {
+			if (!list.includes(localPath)) {
+				list.push(localPath);
+			}
+		} else {
+			map.set(k, [localPath]);
+		}
+	};
+	for (const entry of entries) {
+		add(entry.localPath, entry.localPath);
+		add(stripMdExt(entry.localPath), entry.localPath);
+		add(posixBasename(entry.localPath), entry.localPath);
+		add(stripMdExt(posixBasename(entry.localPath)), entry.localPath);
+	}
+	return map;
+}
+
+function extractWikilinkNoteTarget(refId: string): string {
+	const inner = refId.startsWith('wikilink:') ? refId.slice('wikilink:'.length) : refId;
+	const pipeIdx = inner.indexOf('|');
+	const targetPart = (pipeIdx === -1 ? inner : inner.slice(0, pipeIdx)).trim();
+	const hashIdx = targetPart.indexOf('#');
+	return (hashIdx === -1 ? targetPart : targetPart.slice(0, hashIdx)).trim();
+}
+
+const AMBIGUOUS_BATCH_CONFLICT_REASONS: ReadonlySet<string> = new Set([
+	'MERGE_COMMIT_UNREACHABLE',
+	'PR_BRANCH_DELETED',
+	'PR_BRANCH_EXTERNAL_MODIFICATION',
+	'REMOTE_CASE_VARIANT_PATH_COLLISION',
+	'OPEN_PR_PATH_CHANGE_BLOCKED',
+]);
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) {
+		return false;
+	}
+	for (let index = 0; index < a.length; index += 1) {
+		if (a[index] !== b[index]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function stringRecordsEqual(
+	a: Readonly<Record<string, string>>,
+	b: Readonly<Record<string, string>>,
+): boolean {
+	const aKeys = Object.keys(a);
+	const bKeys = Object.keys(b);
+	if (aKeys.length !== bKeys.length) {
+		return false;
+	}
+	for (const key of aKeys) {
+		if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isBatchActiveLockState(kind: BatchWorkflowState['kind']): boolean {
+	return (
+		kind === 'preparing'
+		|| kind === 'review-ready'
+		|| kind === 'confirming'
+		|| kind === 'publishing'
+		|| kind === 'reconciling'
+	);
+}
+
+function isBatchObservationLockedState(kind: BatchWorkflowState['kind']): boolean {
+	return (
+		kind === 'preparing'
+		|| kind === 'review-ready'
+		|| kind === 'confirming'
+		|| kind === 'publishing'
+		|| kind === 'reconciling'
+		|| kind === 'reconciliation-required'
+		|| kind === 'index-corrupted'
+	);
+}
+
+function stripAssetBytesFromBatchReview(review: BatchPreparedReview): BatchPreparedReview {
+	const empty = new Uint8Array(0);
+	return {
+		...review,
+		notes: review.notes.map((note) => ({
+			...note,
+			processedAssets: note.processedAssets.map((asset) => ({
+				...asset,
+				outputBytes: empty,
+			})),
+		})),
+	};
+}
+
+function collectUniqueBatchAssets(
+	notes: readonly BatchPreparedNote[],
+): readonly GitPublishAssetEntry[] {
+	const byRepoPath = new Map<string, GitPublishAssetEntry>();
+	for (const note of notes) {
+		for (const asset of note.processedAssets) {
+			if (!byRepoPath.has(asset.targetRepoPath)) {
+				byRepoPath.set(asset.targetRepoPath, asset);
+			}
+		}
+	}
+	return Array.from(byRepoPath.values()).sort((left, right) => (
+		left.targetRepoPath < right.targetRepoPath ? -1 : left.targetRepoPath > right.targetRepoPath ? 1 : 0
+	));
+}
+
+function computeBatchAssetStats(
+	notes: readonly BatchPreparedNote[],
+	allowRemoteReuse: boolean,
+): {
+	readonly totalAssetPaths: number;
+	readonly uploadAssetBlobs: number;
+	readonly reusableRemoteBlobs: number;
+	readonly deduplicatedWithinBatch: number;
+	readonly totalMediaBytes: number;
+	readonly uploadBytes: number;
+	readonly totalMarkdownBytes: number;
+	readonly rotatedImageCount: number;
+} {
+	const uniqueAssets = collectUniqueBatchAssets(notes);
+	const reusablePathSet = new Set<string>();
+	if (allowRemoteReuse) {
+		for (const note of notes) {
+			for (const p of note.reusableAssetPaths) {
+				reusablePathSet.add(p);
+			}
+		}
+	}
+	let totalMarkdownBytes = 0;
+	for (const note of notes) {
+		totalMarkdownBytes += note.derivedBytes;
+	}
+	let totalMediaBytes = 0;
+	let uploadBytes = totalMarkdownBytes;
+	let uploadAssetBlobs = 0;
+	let reusableRemoteBlobs = 0;
+	let deduplicatedWithinBatch = 0;
+	let rotatedImageCount = 0;
+	const uploadedDigests = new Set<string>();
+	const seenRotatedSources = new Set<string>();
+
+	for (const asset of uniqueAssets) {
+		totalMediaBytes += asset.outputBytes.byteLength;
+		if (asset.transformKind === 'oriented-srgb-reencode' && !seenRotatedSources.has(asset.sourceVaultPath)) {
+			seenRotatedSources.add(asset.sourceVaultPath);
+			rotatedImageCount += 1;
+		}
+		if (allowRemoteReuse && reusablePathSet.has(asset.targetRepoPath)) {
+			reusableRemoteBlobs += 1;
+			continue;
+		}
+		if (uploadedDigests.has(asset.gitBlobSha1)) {
+			deduplicatedWithinBatch += 1;
+			continue;
+		}
+		uploadedDigests.add(asset.gitBlobSha1);
+		uploadAssetBlobs += 1;
+		uploadBytes += asset.outputBytes.byteLength;
+	}
+
+	return {
+		totalAssetPaths: uniqueAssets.length,
+		uploadAssetBlobs,
+		reusableRemoteBlobs,
+		deduplicatedWithinBatch,
+		totalMediaBytes,
+		uploadBytes,
+		totalMarkdownBytes,
+		rotatedImageCount,
+	};
+}
+
+function recordBaselineMatches(
+	expected: PublicationIndexRecordV2 | null,
+	actual: PublicationIndexRecordV2 | null,
+): boolean {
+	if (actual?.pendingPublish !== undefined) {
+		return false;
+	}
+	if (expected === null && actual === null) {
+		return true;
+	}
+	if (expected === null || actual === null) {
+		return false;
+	}
+	return (
+		expected.profileId === actual.profileId
+		&& expected.targetRepo === actual.targetRepo
+		&& expected.targetBranch === actual.targetBranch
+		&& expected.remotePath === actual.remotePath
+		&& expected.lastMergedBlobSha === actual.lastMergedBlobSha
+		&& expected.lastSubmittedBlobSha === actual.lastSubmittedBlobSha
+		&& expected.lastCommitSha === actual.lastCommitSha
+		&& expected.lastPrNumber === actual.lastPrNumber
+		&& expected.prBranch === actual.prBranch
+		&& expected.prHeadSha === actual.prHeadSha
+	);
+}
+
 interface StoredSessionVerifiedEntry extends SessionVerifiedEntry {
 	readonly siteOriginUrl: string;
 	readonly siteBase: string;
@@ -335,6 +1006,7 @@ interface StoredSessionVerifiedEntry extends SessionVerifiedEntry {
 }
 
 interface DeploymentObservationEntry {
+	readonly profileId: string;
 	readonly ciBySha: Map<string, CiObservationResult>;
 	readonly liveBySha: Map<string, LiveVerificationResult>;
 	lastVerifiedInSession?: StoredSessionVerifiedEntry;
@@ -346,6 +1018,7 @@ interface DeploymentObservationEntry {
 interface ObservationPin {
 	readonly targetVersion: number;
 	readonly recordKey: string;
+	readonly profileId: string;
 	readonly targetKind: 'merged-commit' | 'pr-head';
 	readonly commitSha: GitCommitSha1;
 	readonly targetRepo: string;
@@ -356,6 +1029,40 @@ interface ObservationPin {
 	readonly siteOriginUrl: string;
 	readonly beaconRelativePath: BeaconRelativePath | null;
 	readonly enabled: boolean;
+}
+
+interface ActiveConfirmationHandle {
+	readonly sessionId: string;
+	readonly profileId: string;
+	readonly destination: PublishConfirmationDestination;
+	readonly snapshotHash: ContentSha256;
+	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins: readonly PublishConfirmationDeletePin[];
+}
+
+function profilesMatchForPublish(a: AstroSiteProfileV1, b: AstroSiteProfileV1): boolean {
+	return (
+		a.profileId === b.profileId
+		&& a.targetRepo === b.targetRepo
+		&& a.targetBranch === b.targetBranch
+		&& a.publishMode === b.publishMode
+		&& a.contentDir === b.contentDir
+		&& a.assetMode === b.assetMode
+		&& a.assetsDir === b.assetsDir
+		&& a.siteBase === b.siteBase
+		&& a.calloutMode === b.calloutMode
+		&& stringArraysEqual(a.frontmatterImageKeys, b.frontmatterImageKeys)
+		&& stringRecordsEqual(a.frontmatterFieldMap, b.frontmatterFieldMap)
+	);
+}
+
+function toProfileSummaries(profiles: readonly AstroSiteProfileV1[]): readonly SiteProfileSummary[] {
+	return profiles.map((profile) => ({
+		profileId: profile.profileId,
+		targetRepo: profile.targetRepo,
+		targetBranch: profile.targetBranch,
+		publishMode: profile.publishMode,
+	}));
 }
 
 function isObservationLockedState(kind: WorkflowStateKind): boolean {
@@ -419,6 +1126,9 @@ function buildEmptyContext(): WorkflowContextSummary {
 		activeSourcePath: null,
 		protectedNoteReason: null,
 		profile: null,
+		availableProfiles: [],
+		settingsCorruptedReason: null,
+		isLegacyV3Settings: false,
 		hasPat: false,
 		existingRecord: null,
 		legacyQueueWarning: null,
@@ -570,6 +1280,10 @@ function formatConflictExplanation(conflictReason: string | undefined): string {
 			return 'The tracked pull request branch was deleted on GitHub.';
 		case 'PR_BRANCH_EXTERNAL_MODIFICATION':
 			return 'The open pull request branch contains external commits not recorded locally.';
+		case 'REMOTE_CASE_VARIANT_PATH_COLLISION':
+			return 'A file with the same path using different letter casing already exists on GitHub; resolve the casing conflict before publishing.';
+		case 'OPEN_PR_PATH_CHANGE_BLOCKED':
+			return 'An open pull request already exists for this note. Merge or close the open pull request before changing its remote path.';
 		default:
 			return 'Remote repository state differs from the expected local baseline.';
 	}
@@ -581,7 +1295,10 @@ export class PublishWorkflowCoordinator {
 		context: buildEmptyContext(),
 	};
 
+	private batchState: BatchWorkflowState = { kind: 'idle' };
+
 	private readonly listeners = new Set<WorkflowStateListener>();
+	private readonly batchListeners = new Set<BatchWorkflowStateListener>();
 	private readonly observationListeners = new Set<ObservationSnapshotListener>();
 	private readonly observationMap = new Map<string, DeploymentObservationEntry>();
 	private readonly uuidFactory: () => string;
@@ -592,9 +1309,228 @@ export class PublishWorkflowCoordinator {
 	private lastSourceChangedFlag = false;
 	private activeCiInFlight: { readonly pinKey: string; readonly promise: Promise<DeploymentObservationSnapshot> } | null = null;
 	private activeLiveInFlight: { readonly pinKey: string; readonly promise: Promise<DeploymentObservationSnapshot> } | null = null;
+	private activeConfirmationHandle: ActiveConfirmationHandle | null = null;
+	private activeBatchConfirmationHandle: ActiveConfirmationHandle | null = null;
+	private batchPreflightCancelled = false;
 
 	public constructor(private readonly deps: PublishWorkflowCoordinatorDeps) {
 		this.uuidFactory = deps.uuidFactory ?? (() => crypto.randomUUID());
+	}
+
+	public canSwitchProfile(): { readonly allowed: boolean; readonly reason: string | null } {
+		if (
+			this.state.kind === 'preparing'
+			|| this.state.kind === 'confirming'
+			|| this.state.kind === 'publishing'
+			|| this.state.kind === 'reconciling'
+			|| isBatchActiveLockState(this.batchState.kind)
+		) {
+			return {
+				allowed: false,
+				reason: 'Finish or cancel the active workflow step before switching site profiles.',
+			};
+		}
+		return { allowed: true, reason: null };
+	}
+
+	public isWriteOperationInFlight(): boolean {
+		return (
+			this.state.kind === 'publishing'
+			|| this.state.kind === 'reconciling'
+			|| this.batchState.kind === 'publishing'
+			|| this.batchState.kind === 'reconciling'
+		);
+	}
+
+	public getBatchState(): BatchWorkflowState {
+		return this.batchState;
+	}
+
+	public subscribeBatch(listener: BatchWorkflowStateListener): () => void {
+		this.batchListeners.add(listener);
+		return () => {
+			this.batchListeners.delete(listener);
+		};
+	}
+
+	public getSiblingPendingCount(pendingPublish: PendingPublishIntentV1, profileId: string): Promise<number> {
+		if (!profileId || !pendingPublish.intentId) {
+			return Promise.resolve(0);
+		}
+		return this.deps.indexService
+			.getRecordsByPendingIntentId(pendingPublish.intentId, profileId)
+			.then((records) => records.length, () => 0);
+	}
+
+	public cancelBatchPreflight(): void {
+		this.batchPreflightCancelled = true;
+	}
+
+	public cancelBatchConfirmation(): BatchWorkflowState {
+		this.revokeActiveBatchConfirmationQuietly();
+		if (this.batchState.kind !== 'confirming') {
+			return this.batchState;
+		}
+		return this.emitBatch({
+			kind: 'review-ready',
+			review: this.batchState.review,
+		});
+	}
+
+	public resetBatchState(): BatchWorkflowState {
+		if (this.batchState.kind === 'publishing' || this.batchState.kind === 'reconciling') {
+			return this.batchState;
+		}
+		this.batchPreflightCancelled = true;
+		this.revokeActiveBatchConfirmationQuietly();
+		return this.emitBatch({ kind: 'idle' });
+	}
+
+	protected resolveBatchSlugMap(
+		profile: AstroSiteProfileV1,
+		basePublishedSlugMap: ReadonlyMap<string, string>,
+		plannedNotes: readonly {
+			readonly localPath: PosixRelativePath;
+			readonly targetPath: PosixRelativePath;
+			readonly slug: string;
+		}[],
+		baseEligibleEntries?: readonly PublishedSlugEntry[],
+	): ReadonlyMap<string, string> {
+		if (baseEligibleEntries !== undefined) {
+			const groupedBase = new Map<string, PublishedSlugEntry[]>();
+			for (const entry of baseEligibleEntries) {
+				const key = normSlugLookupKey(entry.localPath);
+				const list = groupedBase.get(key);
+				if (list) {
+					list.push(entry);
+				} else {
+					groupedBase.set(key, [entry]);
+				}
+			}
+			const poisonedBaseKeys = new Set<string>();
+			const poisonedBaseEntries: PublishedSlugEntry[] = [];
+			const byLocalKey = new Map<string, PublishedSlugEntry>();
+			for (const [key, group] of groupedBase.entries()) {
+				const distinctMembers = new Set(group.map((entry) => `${entry.localPath}\0${entry.remotePath}`));
+				if (distinctMembers.size >= 2) {
+					poisonedBaseKeys.add(key);
+					poisonedBaseEntries.push(...group);
+				} else if (group[0] !== undefined) {
+					byLocalKey.set(key, group[0]);
+				}
+			}
+
+			const contentPrefix = `${profile.contentDir}/`;
+			const extraPoisonedEntries: PublishedSlugEntry[] = [];
+			for (const planned of plannedNotes) {
+				if (
+					hasBidiOrInvisibleChar(planned.localPath)
+					|| hasBidiOrInvisibleChar(planned.targetPath)
+					|| !isSafeBatchRepoTargetPath(planned.targetPath)
+					|| !hasNonDotfileMdExt(planned.localPath)
+					|| !hasNonDotfileMdExt(planned.targetPath)
+					|| !planned.targetPath.startsWith(contentPrefix)
+					|| planned.targetPath.length <= contentPrefix.length
+				) {
+					continue;
+				}
+				const key = normSlugLookupKey(planned.localPath);
+				const nextEntry: PublishedSlugEntry = {
+					localPath: planned.localPath,
+					remotePath: planned.targetPath,
+				};
+				if (poisonedBaseKeys.has(key)) {
+					extraPoisonedEntries.push(nextEntry);
+				} else {
+					byLocalKey.set(key, nextEntry);
+				}
+			}
+
+			const mergedEntries: PublishedSlugEntry[] = [
+				...poisonedBaseEntries,
+				...extraPoisonedEntries,
+				...byLocalKey.values(),
+			];
+			return buildPublishedSlugMapFromEntries(profile, mergedEntries);
+		}
+
+		// Legacy fallback when baseEligibleEntries is omitted: merge base + overlay fail-closed on NFC-lowercase collisions.
+		const overlayMap = buildPublishedSlugMapFromEntries(
+			profile,
+			plannedNotes.map((note) => ({
+				localPath: note.localPath,
+				remotePath: note.targetPath,
+			})),
+		);
+		const buckets = new Map<string, { readonly members: Set<string>; readonly urls: Set<string>; firstKey: string; firstUrl: string }>();
+		const recordEntry = (key: string, url: string): void => {
+			const norm = normSlugLookupKey(key);
+			const existing = buckets.get(norm);
+			if (existing) {
+				existing.members.add(`${key}\0${url}`);
+				existing.urls.add(url);
+			} else {
+				buckets.set(norm, {
+					members: new Set([`${key}\0${url}`]),
+					urls: new Set([url]),
+					firstKey: key,
+					firstUrl: url,
+				});
+			}
+		};
+		for (const [key, url] of basePublishedSlugMap.entries()) {
+			recordEntry(key, url);
+		}
+		for (const [key, url] of overlayMap.entries()) {
+			recordEntry(key, url);
+		}
+		const merged = new Map<string, string>();
+		for (const bucket of buckets.values()) {
+			if (bucket.members.size === 1 && bucket.urls.size === 1) {
+				merged.set(bucket.firstKey, bucket.firstUrl);
+			}
+		}
+		return merged;
+	}
+
+	public clearObservationsForProfile(profileId: string): void {
+		for (const [key, entry] of this.observationMap.entries()) {
+			if (entry.profileId === profileId) {
+				this.observationMap.delete(key);
+			}
+		}
+		if (this.state.context.profile?.profileId === profileId) {
+			this.activeCiInFlight = null;
+			this.activeLiveInFlight = null;
+			this.targetVersion += 1;
+			this.emitObservation();
+		}
+	}
+
+	public switchProfile(profileId: string | null): Promise<WorkflowViewState> {
+		if (!this.canSwitchProfile().allowed) {
+			return Promise.resolve(this.state);
+		}
+		return this.enqueue(async () => {
+			if (!this.canSwitchProfile().allowed) {
+				return this.state;
+			}
+			const currentProfileId = this.state.context.profile?.profileId ?? null;
+			if (
+				profileId === currentProfileId
+				&& !this.state.context.isLegacyV3Settings
+				&& this.state.context.settingsCorruptedReason === null
+			) {
+				return this.state;
+			}
+			await this.deps.siteProfileService.setActiveProfile(profileId);
+			this.revokeActiveConfirmationQuietly();
+			this.pendingResolutions = {};
+			this.activeCiInFlight = null;
+			this.activeLiveInFlight = null;
+			this.targetVersion += 1;
+			return this.selectNoteInternal(this.state.context.activeSourcePath, { forceRefresh: true });
+		});
 	}
 
 	public getState(): WorkflowViewState {
@@ -672,7 +1608,7 @@ export class PublishWorkflowCoordinator {
 	}
 
 	public observeActionsStatus(): Promise<DeploymentObservationSnapshot> {
-		if (isObservationLockedState(this.state.kind)) {
+		if (isObservationLockedState(this.state.kind) || isBatchObservationLockedState(this.batchState.kind)) {
 			return Promise.resolve(this.getDeploymentObservation());
 		}
 		const ctx = this.state.context;
@@ -695,12 +1631,12 @@ export class PublishWorkflowCoordinator {
 			return this.activeCiInFlight.promise;
 		}
 
-		const entry = this.getOrCreateObservationEntry(pin.recordKey);
+		const entry = this.getOrCreateObservationEntry(pin.recordKey, pin.profileId);
 		const observer = this.deps.gitObserver;
 
 		const run = (async (): Promise<DeploymentObservationSnapshot> => {
 			try {
-				const token = await this.deps.secretStore.getGitHubPat();
+				const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(pin.profileId);
 				if (!this.isObservationPinValid(pin)) {
 					return this.getDeploymentObservation();
 				}
@@ -771,7 +1707,7 @@ export class PublishWorkflowCoordinator {
 	public verifyLiveDeployment(
 		options?: { readonly expectedReleaseId?: string },
 	): Promise<DeploymentObservationSnapshot> {
-		if (isObservationLockedState(this.state.kind)) {
+		if (isObservationLockedState(this.state.kind) || isBatchObservationLockedState(this.batchState.kind)) {
 			return Promise.resolve(this.getDeploymentObservation());
 		}
 		const ctx = this.state.context;
@@ -786,7 +1722,7 @@ export class PublishWorkflowCoordinator {
 
 		const dv = profile.deploymentVerification;
 		const configuredEnv = dv?.githubEnvironment ?? 'github-pages';
-		const entry = this.getOrCreateObservationEntry(recordKey);
+		const entry = this.getOrCreateObservationEntry(recordKey, profile.profileId);
 
 		if (target.kind === 'none') {
 			return Promise.resolve(this.getDeploymentObservation());
@@ -892,7 +1828,7 @@ export class PublishWorkflowCoordinator {
 					return finishLive();
 				};
 
-				const token = await this.deps.secretStore.getGitHubPat();
+				const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(pin.profileId);
 				if (!this.isObservationPinValid(pin)) {
 					return this.getDeploymentObservation();
 				}
@@ -1263,6 +2199,9 @@ export class PublishWorkflowCoordinator {
 		}
 
 		this.pendingResolutions = {};
+		if (this.state.kind === 'confirming') {
+			this.revokeActiveConfirmationQuietly();
+		}
 
 		if (sourcePath === null) {
 			const ctx = await this.loadBaseContext(null, null);
@@ -1335,6 +2274,16 @@ export class PublishWorkflowCoordinator {
 		sourcePath: PosixRelativePath,
 		resolutions?: Readonly<Record<string, UnresolvedRefAction>>,
 	): Promise<WorkflowViewState> {
+		if (isBatchActiveLockState(this.batchState.kind) || this.batchState.kind === 'reconciliation-required') {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: 'Finish or cancel the active batch publish workflow before preparing a single note.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
 		if (!safeVaultContentPath(sourcePath, this.deps.vault.getConfigDir())) {
 			const ctx = await this.loadBaseContext(null, 'Protected vault configuration files cannot be published.');
 			return this.emit({
@@ -1343,6 +2292,7 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
+		const prevProfileId = this.state.context.profile?.profileId ?? null;
 		if (resolutions !== undefined) {
 			this.pendingResolutions = { ...resolutions };
 		} else if (this.state.context.activeSourcePath !== sourcePath) {
@@ -1361,6 +2311,9 @@ export class PublishWorkflowCoordinator {
 		}
 
 		let context = ctxLoad.context;
+		if ((context.profile?.profileId ?? null) !== prevProfileId) {
+			this.pendingResolutions = resolutions !== undefined ? { ...resolutions } : {};
+		}
 		const existingPending = context.existingRecord?.pendingPublish;
 		if (existingPending) {
 			return this.emit({
@@ -1393,6 +2346,33 @@ export class PublishWorkflowCoordinator {
 				processedAssets: [],
 				mediaDiagnostics: [],
 				diagnostics: [configDiag],
+				unresolvedPrivateLinks: [],
+				appliedResolutions: { ...this.pendingResolutions },
+			});
+		}
+
+		if (
+			context.existingRecord !== null
+			&& (
+				context.existingRecord.targetRepo !== profile.targetRepo
+				|| context.existingRecord.targetBranch !== profile.targetBranch
+			)
+		) {
+			const mismatchDiag: PreflightDiagnosticItem = {
+				source: 'config',
+				code: 'DESTINATION_MISMATCH',
+				severity: 'blocking',
+				message: `Local publication record targets ${context.existingRecord.targetRepo}@${context.existingRecord.targetBranch}, but active profile "${profile.profileId}" targets ${profile.targetRepo}@${profile.targetBranch}. Relink this note or revert the profile destination before preparing.`,
+			};
+			return this.emit({
+				kind: 'preflight-blocked',
+				context,
+				sourcePath,
+				snapshot: null,
+				processedContent: null,
+				processedAssets: [],
+				mediaDiagnostics: [],
+				diagnostics: [mismatchDiag],
 				unresolvedPrivateLinks: [],
 				appliedResolutions: { ...this.pendingResolutions },
 			});
@@ -1468,7 +2448,7 @@ export class PublishWorkflowCoordinator {
 				baselineShaShort: baselineSha ? baselineSha.slice(0, 8) : null,
 			};
 
-			const token = await this.deps.secretStore.getGitHubPat();
+			const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
 			if (!context.hasPat || token === null) {
 				extraDiagnostics.push({
 					source: 'config',
@@ -1504,6 +2484,54 @@ export class PublishWorkflowCoordinator {
 			}
 
 			let effectiveRecord = context.existingRecord;
+			let preloadedIndexRecords: readonly PublicationIndexRecordV2[] | null = null;
+			if (effectiveRecord !== null && effectiveRecord.remotePath !== processedContent.targetNotePath) {
+				const newRemotePath = processedContent.targetNotePath;
+				const newLower = newRemotePath.normalize('NFC').toLowerCase();
+				const { index } = await this.deps.indexService.loadWithStatus();
+				preloadedIndexRecords = Object.values(index.records);
+				for (const other of preloadedIndexRecords) {
+					if (
+						other.profileId !== profile.profileId
+						|| other.targetRepo !== profile.targetRepo
+						|| other.targetBranch !== profile.targetBranch
+						|| other.localPath === sourcePath
+					) {
+						continue;
+					}
+					const otherIsActive = other.lastMergedBlobSha !== null
+						|| other.lastPrNumber !== null
+						|| other.pendingPublish !== undefined;
+					const otherRemoteLower = other.remotePath.normalize('NFC').toLowerCase();
+					const otherPendingTargetLower = other.pendingMigration?.targetRemotePath.normalize('NFC').toLowerCase();
+					const otherPendingPublishLower = other.pendingPublish?.remotePath.normalize('NFC').toLowerCase();
+					if (
+						(otherIsActive && otherRemoteLower === newLower)
+						|| otherPendingTargetLower === newLower
+						|| otherPendingPublishLower === newLower
+					) {
+						allDiagnostics.push({
+							source: 'sync',
+							code: 'MIGRATION_TARGET_CLAIMED_BY_OTHER_NOTE',
+							severity: 'blocking',
+							message: `Target path "${stripBidiAndControlChars(newRemotePath)}" is already tracked or pending for another note ("${stripBidiAndControlChars(other.localPath)}").`,
+						});
+						return this.emit({
+							kind: 'preflight-blocked',
+							context,
+							sourcePath,
+							snapshot,
+							processedContent,
+							processedAssets,
+							mediaDiagnostics,
+							diagnostics: allDiagnostics,
+							unresolvedPrivateLinks: [],
+							appliedResolutions: { ...this.pendingResolutions },
+						});
+					}
+				}
+			}
+
 			const remoteSync = await this.deps.gitProvider.checkRemoteSyncStatus(
 				profile,
 				token,
@@ -1514,6 +2542,31 @@ export class PublishWorkflowCoordinator {
 
 			if ('recoveredBaseline' in remoteSync && remoteSync.recoveredBaseline !== undefined) {
 				const rb = remoteSync.recoveredBaseline;
+				const priorPendingMigration = effectiveRecord?.pendingMigration;
+				const priorRemotePath = effectiveRecord?.remotePath;
+				let migrationAdvisorySuffix = '';
+				let migrationHistoryFields: {
+					readonly remotePath: PosixRelativePath;
+					readonly migratedFromRemotePath?: PosixRelativePath;
+					readonly oldPathDisposition?: OldPathDisposition;
+					readonly oldPathDeleted?: boolean;
+				} = { remotePath: rb.updatedRecord.remotePath };
+				if (rb.kind === 'pr-merged' && priorPendingMigration !== undefined && priorRemotePath !== undefined) {
+					const oldPathDeleted = priorPendingMigration.oldPathDisposition === 'delete-old'
+						&& rb.oldPathCheckAmbiguous !== true
+						&& rb.verifiedOldPathDeleted === true;
+					migrationHistoryFields = {
+						remotePath: priorPendingMigration.targetRemotePath,
+						migratedFromRemotePath: priorRemotePath,
+						oldPathDisposition: priorPendingMigration.oldPathDisposition,
+						oldPathDeleted,
+					};
+					if (priorPendingMigration.oldPathDisposition === 'delete-old' && !oldPathDeleted) {
+						migrationAdvisorySuffix = rb.oldPathCheckAmbiguous === true
+							? ` Deletion status for "${stripBidiAndControlChars(priorRemotePath)}" could not be verified automatically; check GitHub manually.`
+							: ` Old remote file "${stripBidiAndControlChars(priorRemotePath)}" is still present on GitHub; review or remove it manually.`;
+					}
+				}
 				const historyEntry: PublicationHistoryEntryV2 = rb.kind === 'pr-merged'
 					? {
 						entryId: this.nextHistoryEntryId(rb.updatedRecord.history),
@@ -1522,7 +2575,7 @@ export class PublishWorkflowCoordinator {
 						recordedAt: rb.updatedRecord.updatedAt,
 						targetRepo: rb.updatedRecord.targetRepo,
 						targetBranch: rb.updatedRecord.targetBranch,
-						remotePath: rb.updatedRecord.remotePath,
+						remotePath: migrationHistoryFields.remotePath,
 						commitSha: rb.mergedCommitSha,
 						blobSha: rb.promotedMergedBlobSha,
 						snapshotHash: null,
@@ -1531,6 +2584,13 @@ export class PublishWorkflowCoordinator {
 						intentId: null,
 						postMergeDrift: rb.postMergeDrift,
 						submittedMismatch: rb.submittedMismatch,
+						...(migrationHistoryFields.migratedFromRemotePath !== undefined
+							? {
+								migratedFromRemotePath: migrationHistoryFields.migratedFromRemotePath,
+								oldPathDisposition: migrationHistoryFields.oldPathDisposition,
+								oldPathDeleted: migrationHistoryFields.oldPathDeleted,
+							}
+							: {}),
 					}
 					: {
 						entryId: this.nextHistoryEntryId(rb.updatedRecord.history),
@@ -1539,13 +2599,20 @@ export class PublishWorkflowCoordinator {
 						recordedAt: rb.updatedRecord.updatedAt,
 						targetRepo: rb.updatedRecord.targetRepo,
 						targetBranch: rb.updatedRecord.targetBranch,
-						remotePath: rb.updatedRecord.remotePath,
+						remotePath: priorPendingMigration?.targetRemotePath ?? rb.updatedRecord.remotePath,
 						commitSha: rb.prHeadSha,
 						blobSha: null,
 						snapshotHash: null,
 						prNumber: rb.prNumber,
 						prBranch: rb.prBranch,
 						intentId: null,
+						...(priorPendingMigration !== undefined && priorRemotePath !== undefined
+							? {
+								migratedFromRemotePath: priorRemotePath,
+								oldPathDisposition: priorPendingMigration.oldPathDisposition,
+								oldPathDeleted: false,
+							}
+							: {}),
 					};
 				const recordWithHistory: PublicationIndexRecordV2 = {
 					...rb.updatedRecord,
@@ -1559,7 +2626,7 @@ export class PublishWorkflowCoordinator {
 					existingRecord: effectiveRecord,
 					sourceChangedFromBaseline: refreshedBaseline !== null && processedContent.noteGitBlobSha1 !== refreshedBaseline,
 					baselineShaShort: refreshedBaseline ? refreshedBaseline.slice(0, 8) : null,
-					syncAdvisory: rb.advisoryMessage,
+					syncAdvisory: `${rb.advisoryMessage}${migrationAdvisorySuffix}`,
 				};
 			}
 
@@ -1583,6 +2650,33 @@ export class PublishWorkflowCoordinator {
 					code: 'EMPTY_REPOSITORY_PR_UNSUPPORTED',
 					severity: 'blocking',
 					message: 'Target branch does not exist on GitHub yet. Create an initial commit on GitHub or switch to direct commit mode before opening a pull request.',
+				});
+				return this.emit({
+					kind: 'preflight-blocked',
+					context,
+					sourcePath,
+					snapshot,
+					processedContent,
+					processedAssets,
+					mediaDiagnostics,
+					diagnostics: allDiagnostics,
+					unresolvedPrivateLinks: [],
+					appliedResolutions: { ...this.pendingResolutions },
+				});
+			}
+
+			if (
+				remoteSync.kind === 'conflict'
+				&& (
+					remoteSync.conflictReason === 'OPEN_PR_PATH_CHANGE_BLOCKED'
+					|| remoteSync.conflictReason === 'REMOTE_CASE_VARIANT_PATH_COLLISION'
+				)
+			) {
+				allDiagnostics.push({
+					source: 'sync',
+					code: remoteSync.conflictReason,
+					severity: 'blocking',
+					message: formatConflictExplanation(remoteSync.conflictReason),
 				});
 				return this.emit({
 					kind: 'preflight-blocked',
@@ -1628,8 +2722,59 @@ export class PublishWorkflowCoordinator {
 				});
 			}
 
+			const isStillMigrating = effectiveRecord !== null
+				&& effectiveRecord.remotePath !== processedContent.targetNotePath;
+			let preparedMigration: PreparedPathMigration | null = null;
+			if (isStillMigrating && effectiveRecord !== null) {
+				const oldRemotePath = effectiveRecord.remotePath;
+				const newRemotePath = processedContent.targetNotePath;
+				const oldLower = oldRemotePath.normalize('NFC').toLowerCase();
+				const allRecords = preloadedIndexRecords
+					?? Object.values((await this.deps.indexService.loadWithStatus()).index.records);
+				let claimedByOtherPending = false;
+				for (const other of allRecords) {
+					if (
+						other.profileId !== profile.profileId
+						|| other.targetRepo !== profile.targetRepo
+						|| other.targetBranch !== profile.targetBranch
+						|| other.localPath === sourcePath
+					) {
+						continue;
+					}
+					const otherPendingTargetLower = other.pendingMigration?.targetRemotePath.normalize('NFC').toLowerCase();
+					const otherPendingPublishLower = other.pendingPublish?.remotePath.normalize('NFC').toLowerCase();
+					if (otherPendingTargetLower === oldLower || otherPendingPublishLower === oldLower) {
+						claimedByOtherPending = true;
+						break;
+					}
+				}
+
+				const oldFileStatus: RemoteMigrationOldFileStatus = (
+					'migration' in remoteSync && remoteSync.migration !== undefined
+				)
+					? remoteSync.migration
+					: {
+						oldRemotePath,
+						status: isSafeDeletableMarkdownPath(oldRemotePath, profile.contentDir)
+							? 'missing'
+							: 'outside-content-dir',
+						remoteBlobSha: null,
+						expectedBaselineBlobSha: effectiveRecord.lastMergedBlobSha,
+						mode: null,
+					};
+				const exceedsFileCap = 1 + processedAssets.length + 1 > MAX_BATCH_TOTAL_FILES;
+				preparedMigration = buildPreparedPathMigration({
+					oldRemotePath,
+					newRemotePath,
+					oldFileStatus,
+					contentDir: profile.contentDir,
+					claimedByOtherPending,
+					exceedsFileCap,
+				});
+			}
+
 			const hasConflict = remoteSync.kind === 'conflict';
-			const isNoOp = !hasConflict && treeMatch.isNoOp;
+			const isNoOp = !hasConflict && preparedMigration === null && treeMatch.isNoOp;
 			const conflictReason = remoteSync.kind === 'conflict'
 				? formatConflictExplanation(remoteSync.conflictReason)
 				: null;
@@ -1662,7 +2807,20 @@ export class PublishWorkflowCoordinator {
 				requiresExplicitOverwriteAck: hasConflict,
 				explicitOverwriteAcked: false,
 				appliedResolutions: { ...this.pendingResolutions },
+				migration: preparedMigration,
 			};
+
+			const liveProfileAfterPrepare = await this.deps.siteProfileService.getActiveProfile();
+			if (liveProfileAfterPrepare === null || !profilesMatchForPublish(liveProfileAfterPrepare, profile)) {
+				return this.emit({
+					kind: 'error',
+					context,
+					sourcePath,
+					summary: 'Active site profile changed while preparing this note. Refresh preparation to continue.',
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
 
 			return this.emit({
 				kind: 'review-ready',
@@ -1757,7 +2915,42 @@ export class PublishWorkflowCoordinator {
 		});
 	}
 
-	public requestConfirmation(): PublishConfirmationSummary {
+	public setMigrationDeleteOldFile(deleteOld: boolean): WorkflowViewState {
+		if (this.state.kind !== 'review-ready') {
+			return this.state;
+		}
+		const migration = this.state.review.migration;
+		if (migration === null) {
+			return this.state;
+		}
+		if (deleteOld && (!migration.deleteOldEligible || migration.oldFileStatus.remoteBlobSha === null)) {
+			return this.state;
+		}
+		const nextDisposition: OldPathDisposition = deleteOld ? 'delete-old' : 'keep-old';
+		const nextExpectedSha = deleteOld ? migration.oldFileStatus.remoteBlobSha : null;
+		return this.emit({
+			kind: 'review-ready',
+			context: this.state.context,
+			sourcePath: this.state.sourcePath,
+			review: {
+				...this.state.review,
+				migration: {
+					...migration,
+					oldPathDisposition: nextDisposition,
+					expectedOldRemoteBlobSha: nextExpectedSha,
+				},
+			},
+		});
+	}
+
+	public requestConfirmation(): Promise<PublishConfirmationSummary> {
+		return this.enqueue(() => this.requestConfirmationInternal());
+	}
+
+	private async requestConfirmationInternal(): Promise<PublishConfirmationSummary> {
+		if (isBatchActiveLockState(this.batchState.kind) || this.batchState.kind === 'reconciliation-required') {
+			throw new Error('Finish or cancel the active batch publish workflow before confirming a single note.');
+		}
 		if (this.state.kind !== 'review-ready') {
 			throw new Error('Publication confirmation requires a completed review-ready state.');
 		}
@@ -1776,6 +2969,14 @@ export class PublishWorkflowCoordinator {
 			throw new Error('Explicit remote conflict overwrite acknowledgement is required before confirming.');
 		}
 
+		const liveProfile = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfile === null || !profilesMatchForPublish(liveProfile, profile)) {
+			throw new Error('Active site profile changed since preparation. Refresh pre-flight before confirming publication.');
+		}
+		if (this.state.kind !== 'review-ready' || this.state.sourcePath !== sourcePath || this.state.context.profile?.profileId !== profile.profileId) {
+			throw new Error('Workflow state changed while checking the active profile. Refresh pre-flight before confirming.');
+		}
+
 		const nowMs = this.deps.clock.nowMs();
 		const issuedAt = asIsoUtcTimestamp(new Date(nowMs).toISOString());
 		const expiresAt = asIsoUtcTimestamp(new Date(nowMs + CONFIRMATION_TTL_MS).toISOString());
@@ -1786,15 +2987,36 @@ export class PublishWorkflowCoordinator {
 			review.processedContent.noteGitBlobSha1,
 			review.processedAssets,
 		);
+		const migration = review.migration;
+		const deleteOldRemotePath = migration !== null
+			&& migration.oldPathDisposition === 'delete-old'
+			&& migration.expectedOldRemoteBlobSha !== null
+			? migration.oldRemotePath
+			: null;
+		const deletePins: PublishConfirmationDeletePin[] = deleteOldRemotePath !== null
+			&& migration?.expectedOldRemoteBlobSha !== null
+			&& migration?.expectedOldRemoteBlobSha !== undefined
+			? [{ repoPath: deleteOldRemotePath, expectedBlobSha1: migration.expectedOldRemoteBlobSha }]
+			: [];
+		const snapshotHash = computeSingleMigrationSnapshotHash(review.snapshot.sourceSha256, migration);
 
 		const session = this.deps.confirmationRegistry.issue({
 			profileId: profile.profileId,
 			destination,
-			snapshotHash: review.snapshot.sourceSha256,
+			snapshotHash,
 			artifactPins,
+			...(deletePins.length > 0 ? { deletePins } : {}),
 			issuedAt,
 			expiresAt,
 		});
+		this.activeConfirmationHandle = {
+			sessionId: session.sessionId,
+			profileId: profile.profileId,
+			destination,
+			snapshotHash,
+			artifactPins,
+			deletePins,
+		};
 
 		const existingOpenPr = review.remoteSync.kind === 'ready-pr' ? review.remoteSync.existingOpenPr : null;
 		const actionLabel: PublishConfirmationSummary['actionLabel'] = profile.publishMode === 'direct'
@@ -1807,6 +3029,7 @@ export class PublishWorkflowCoordinator {
 			review.processedContent.targetNotePath,
 			...review.processedAssets.map((asset) => asset.targetRepoPath),
 		];
+		const filesToDelete: PosixRelativePath[] = deleteOldRemotePath !== null ? [deleteOldRemotePath] : [];
 		const advisories: PreflightDiagnosticItem[] = review.diagnostics.filter((diag) => diag.severity === 'advisory');
 		if (review.remoteSync.kind === 'ready-direct' && review.remoteSync.openPrAdvisory !== undefined) {
 			advisories.push({
@@ -1818,13 +3041,19 @@ export class PublishWorkflowCoordinator {
 		}
 		const summary: PublishConfirmationSummary = {
 			session,
+			profileId: profile.profileId,
+			targetRepo: profile.targetRepo,
+			publishMode: profile.publishMode,
 			actionLabel,
 			destinationSummary: `${profile.targetRepo}@${profile.targetBranch}`,
 			targetBranch: profile.targetBranch,
 			existingPrNumber: existingOpenPr?.prNumber ?? null,
 			remoteNotePath: review.processedContent.targetNotePath,
 			filesToWrite,
-			snapshotHash: review.snapshot.sourceSha256,
+			filesToDelete,
+			deleteOldRemotePath,
+			migration,
+			snapshotHash,
 			noteBlobSha1: review.processedContent.noteGitBlobSha1,
 			advisories,
 			hasConflict: review.hasConflict,
@@ -1846,19 +3075,25 @@ export class PublishWorkflowCoordinator {
 	}
 
 	public cancelConfirmation(): WorkflowViewState {
+		this.revokeActiveConfirmationQuietly();
 		if (this.state.kind !== 'confirming') {
 			return this.state;
 		}
-		this.consumeSessionQuietly(
-			this.state.confirmation.session.sessionId,
-			this.state.context.profile,
-			this.state.review,
-		);
+		const review: PreparedReviewData = this.state.review.migration !== null
+			? {
+				...this.state.review,
+				migration: {
+					...this.state.review.migration,
+					oldPathDisposition: 'keep-old',
+					expectedOldRemoteBlobSha: null,
+				},
+			}
+			: this.state.review;
 		return this.emit({
 			kind: 'review-ready',
 			context: this.state.context,
 			sourcePath: this.state.sourcePath,
-			review: this.state.review,
+			review,
 		});
 	}
 
@@ -1866,15 +3101,28 @@ export class PublishWorkflowCoordinator {
 		sessionId: string,
 		commitMessage?: string,
 		prTitle?: string,
+		deleteOldRemotePathAcked = false,
 	): Promise<WorkflowViewState> {
-		return this.enqueue(() => this.executeConfirmedPublishInternal(sessionId, commitMessage, prTitle));
+		return this.enqueue(() => this.executeConfirmedPublishInternal(sessionId, commitMessage, prTitle, deleteOldRemotePathAcked));
 	}
 
 	private async executeConfirmedPublishInternal(
 		sessionId: string,
 		commitMessage?: string,
 		prTitle?: string,
+		deleteOldRemotePathAcked = false,
 	): Promise<WorkflowViewState> {
+		if (isBatchActiveLockState(this.batchState.kind) || this.batchState.kind === 'reconciliation-required') {
+			this.revokeActiveConfirmationQuietly();
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath: this.state.context.activeSourcePath,
+				summary: 'Finish or cancel the active batch publish workflow before publishing a single note.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
 		if (this.state.kind !== 'confirming' || this.state.confirmation.session.sessionId !== sessionId) {
 			return this.emit({
 				kind: 'error',
@@ -1887,8 +3135,20 @@ export class PublishWorkflowCoordinator {
 		}
 
 		const { context, sourcePath, review, confirmation } = this.state;
+		if (confirmation.deleteOldRemotePath !== null && !deleteOldRemotePathAcked) {
+			this.revokeActiveConfirmationQuietly();
+			return this.emit({
+				kind: 'error',
+				context,
+				sourcePath,
+				summary: `Explicit deletion acknowledgement is required before deleting "${stripBidiAndControlChars(confirmation.deleteOldRemotePath)}".`,
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
 		const profile = context.profile;
 		if (profile === null) {
+			this.revokeActiveConfirmationQuietly();
 			return this.emit({
 				kind: 'error',
 				context,
@@ -1899,7 +3159,21 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
-		// C-03: verify source and asset freshness synchronously before any WAL or remote write.
+		if (
+			confirmation.session.profileId !== profile.profileId
+			|| (context.existingRecord !== null && context.existingRecord.profileId !== profile.profileId)
+		) {
+			this.revokeActiveConfirmationQuietly();
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: [],
+				review,
+			});
+		}
+
+		// C-03: verify source, asset, and local index baseline freshness synchronously before any WAL or remote write.
 		const freshness = await this.deps.contentPipeline.verifySnapshotFreshness(review.snapshot);
 		if (!freshness.fresh) {
 			this.consumeSessionQuietly(sessionId, profile, review);
@@ -1908,6 +3182,18 @@ export class PublishWorkflowCoordinator {
 				context,
 				sourcePath,
 				driftedPaths: freshness.driftedPaths,
+				review,
+			});
+		}
+
+		const liveRecord = await this.deps.indexService.getRecord(sourcePath, profile.profileId);
+		if (!recordBaselineMatches(context.existingRecord, liveRecord)) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: [sourcePath],
 				review,
 			});
 		}
@@ -1935,7 +3221,19 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
-		const token = await this.deps.secretStore.getGitHubPat();
+		const liveProfileBeforePat = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfileBeforePat === null || !profilesMatchForPublish(liveProfileBeforePat, profile)) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: [],
+				review,
+			});
+		}
+
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
 		if (token === null) {
 			this.consumeSessionQuietly(sessionId, profile, review);
 			return this.emit({
@@ -1945,6 +3243,18 @@ export class PublishWorkflowCoordinator {
 				summary: 'GitHub token is missing; save a token in plugin settings and retry.',
 				unchangedMessage: 'No repository files or publication records were modified.',
 				retryable: true,
+			});
+		}
+
+		const liveProfileAfterPat = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfileAfterPat === null || !profilesMatchForPublish(liveProfileAfterPat, profile)) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: [],
+				review,
 			});
 		}
 
@@ -1980,6 +3290,7 @@ export class PublishWorkflowCoordinator {
 			? (existingOpenPr?.prBranch ?? deriveDefaultPrBranch(review.processedContent.targetNotePath))
 			: null;
 
+		const migration = confirmation.migration;
 		const pendingIntent: PendingPublishIntentV1 = {
 			intentId,
 			publishMode: profile.publishMode,
@@ -1991,6 +3302,15 @@ export class PublishWorkflowCoordinator {
 			prBranch: initialPrBranch,
 			startedAt: this.deps.clock.nowIso(),
 			baseCommitSha,
+			...(migration !== null
+				? {
+					migratedFromRemotePath: migration.oldRemotePath,
+					oldPathDisposition: migration.oldPathDisposition,
+					expectedOldRemoteBlobSha: migration.oldPathDisposition === 'delete-old'
+						? migration.expectedOldRemoteBlobSha
+						: null,
+				}
+				: {}),
 		};
 
 		const baselineRecord: PublicationIndexRecordV2 = context.existingRecord ?? {
@@ -2051,6 +3371,18 @@ export class PublishWorkflowCoordinator {
 			? deriveReusableRemoteAssetBlobs(remoteSync, review.processedAssets)
 			: undefined;
 
+		const deletePaths: RemotePathDeletionEntry[] = (
+			confirmation.deleteOldRemotePath !== null
+			&& migration?.expectedOldRemoteBlobSha !== null
+			&& migration?.expectedOldRemoteBlobSha !== undefined
+		)
+			? [{
+				newRemotePath: review.processedContent.targetNotePath,
+				oldRemotePath: confirmation.deleteOldRemotePath,
+				expectedOldRemoteBlobSha: migration.expectedOldRemoteBlobSha,
+			}]
+			: [];
+
 		const payload: GitHubPublishPayload = {
 			profile,
 			localVaultPath: sourcePath,
@@ -2074,8 +3406,21 @@ export class PublishWorkflowCoordinator {
 			existingPrBranch: existingOpenPr?.prBranch ?? null,
 			existingPrNumber: existingOpenPr?.prNumber ?? null,
 			intentId,
-			snapshotHash: review.snapshot.sourceSha256,
+			snapshotHash: confirmation.snapshotHash,
 			confirmationSessionId: sessionId,
+			...(migration !== null
+				? {
+					migration: {
+						oldRemotePath: migration.oldRemotePath,
+						newRemotePath: migration.newRemotePath,
+						oldPathDisposition: migration.oldPathDisposition,
+						expectedOldRemoteBlobSha: migration.oldPathDisposition === 'delete-old'
+							? migration.expectedOldRemoteBlobSha
+							: null,
+					},
+				}
+				: {}),
+			...(deletePaths.length > 0 ? { deletePaths } : {}),
 		};
 
 		let active = true;
@@ -2098,6 +3443,9 @@ export class PublishWorkflowCoordinator {
 			});
 		} finally {
 			active = false;
+		}
+		if (this.activeConfirmationHandle?.sessionId === sessionId) {
+			this.activeConfirmationHandle = null;
 		}
 		return this.handlePublishExecutionResult(
 			sourcePath,
@@ -2157,7 +3505,7 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
-		const token = await this.deps.secretStore.getGitHubPat();
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
 		if (token === null) {
 			return this.emit({
 				kind: 'reconciliation-required',
@@ -2201,6 +3549,92 @@ export class PublishWorkflowCoordinator {
 			...baseRecord,
 			pendingPublish,
 		};
+
+		let siblingRecords: readonly PublicationIndexRecordV2[];
+		try {
+			siblingRecords = await this.deps.indexService.getRecordsByPendingIntentId(
+				pendingPublish.intentId,
+				profile.profileId,
+			);
+		} catch (error: unknown) {
+			return this.emitReconcilePersistenceFailure(
+				error,
+				context,
+				sourcePath,
+				pendingPublish,
+				'Failed to inspect pending sibling records before reconciling.',
+			);
+		}
+		if (siblingRecords.length > 1) {
+			if (this.deps.gitProvider.reconcilePendingBatch === undefined) {
+				return this.emit({
+					kind: 'reconciliation-required',
+					context,
+					sourcePath,
+					pendingPublish,
+					reason: 'This note belongs to a batch publish, but the Git provider does not support batch reconciliation.',
+					historyUrl: buildHistoryUrl(pendingPublish),
+					pagesFetched: 0,
+					commitsScanned: 0,
+					actionError: 'Batch reconciliation is unavailable.',
+				});
+			}
+			const batchOutcome = await this.executeBatchReconcileCore(
+				profile,
+				token,
+				pendingPublish,
+				siblingRecords,
+			);
+			if (batchOutcome.kind === 'resolved-success') {
+				const updatedCurrent = batchOutcome.nextRecords.find((r) => r.localPath === sourcePath) ?? null;
+				return this.emit({
+					kind: 'completed',
+					context: withUpdatedRecord(context, updatedCurrent),
+					sourcePath,
+					result: {
+						outcome: 'reconciled-success',
+						summary: batchOutcome.summary,
+						remotePath: pendingPublish.remotePath,
+						updatedRecord: updatedCurrent,
+						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+					},
+				});
+			}
+			if (batchOutcome.kind === 'resolved-cleared') {
+				const updatedCurrent = batchOutcome.nextRecords?.find((r) => r.localPath === sourcePath) ?? null;
+				return this.emit({
+					kind: 'error',
+					context: withUpdatedRecord(
+						batchOutcome.advisory ? { ...context, syncAdvisory: batchOutcome.advisory } : context,
+						updatedCurrent,
+					),
+					sourcePath,
+					summary: batchOutcome.summary,
+					unchangedMessage: batchOutcome.advisory ?? 'Batch pending publish locks were cleared safely.',
+					retryable: true,
+				});
+			}
+			if (batchOutcome.kind === 'index-corrupted') {
+				return this.emit({
+					kind: 'index-corrupted',
+					context,
+					primaryError: batchOutcome.primaryError,
+					backupError: batchOutcome.backupError,
+					actionError: batchOutcome.actionError,
+				});
+			}
+			return this.emit({
+				kind: 'reconciliation-required',
+				context,
+				sourcePath,
+				pendingPublish,
+				reason: batchOutcome.reason,
+				historyUrl: batchOutcome.historyUrl,
+				pagesFetched: batchOutcome.pagesFetched,
+				commitsScanned: batchOutcome.commitsScanned,
+				actionError: batchOutcome.actionError,
+			});
+		}
 
 		let outcome: Awaited<ReturnType<typeof this.deps.gitProvider.reconcilePending>>;
 		try {
@@ -2253,6 +3687,11 @@ export class PublishWorkflowCoordinator {
 
 		switch (outcome.status) {
 			case 'committed-and-merged': {
+				const isMigrating = pendingPublish.migratedFromRemotePath !== undefined
+					&& pendingPublish.oldPathDisposition !== undefined;
+				const oldPathDeleted = isMigrating
+					&& pendingPublish.oldPathDisposition === 'delete-old'
+					&& outcome.verifiedOldPathDeleted === true;
 				const historyEntry: PublicationHistoryEntryV2 = {
 					entryId: this.nextHistoryEntryId(recordWithPending.history),
 					kind: 'committed-direct',
@@ -2267,6 +3706,13 @@ export class PublishWorkflowCoordinator {
 					prNumber: null,
 					prBranch: null,
 					intentId: safePendingIntentId,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+							oldPathDisposition: pendingPublish.oldPathDisposition,
+							oldPathDeleted,
+						}
+						: {}),
 				};
 				const nextRecord = buildRecordWithoutPending(recordWithPending, {
 					remotePath: pendingPublish.remotePath,
@@ -2289,20 +3735,45 @@ export class PublishWorkflowCoordinator {
 				if (!persisted.ok) {
 					return persisted.state;
 				}
+				const migrationSummary: CompletedMigrationSummary | undefined = isMigrating && pendingPublish.migratedFromRemotePath !== undefined && pendingPublish.oldPathDisposition !== undefined
+					? {
+						oldRemotePath: pendingPublish.migratedFromRemotePath,
+						newRemotePath: pendingPublish.remotePath,
+						oldPathDisposition: pendingPublish.oldPathDisposition,
+						oldPathDeleted,
+					}
+					: undefined;
 				return this.emit({
 					kind: 'completed',
 					context: withUpdatedRecord(context, nextRecord),
 					sourcePath,
 					result: {
 						outcome: 'reconciled-success',
-						summary: `Reconciled remote direct commit ${outcome.commitSha.slice(0, 8)} and cleared pending state.`,
+						summary: isMigrating && pendingPublish.oldPathDisposition === 'delete-old' && !oldPathDeleted
+							? `Reconciled remote direct commit ${outcome.commitSha.slice(0, 8)}; note that old remote file "${stripBidiAndControlChars(pendingPublish.migratedFromRemotePath ?? '')}" is still present on GitHub.`
+							: `Reconciled remote direct commit ${outcome.commitSha.slice(0, 8)} and cleared pending state.`,
 						remotePath: pendingPublish.remotePath,
 						updatedRecord: nextRecord,
 						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+						...(migrationSummary !== undefined ? { migration: migrationSummary } : {}),
 					},
 				});
 			}
 			case 'pr-open': {
+				const isMigrating = pendingPublish.migratedFromRemotePath !== undefined
+					&& pendingPublish.oldPathDisposition !== undefined;
+				const nextRecordRemotePath = isMigrating && pendingPublish.migratedFromRemotePath !== undefined
+					? pendingPublish.migratedFromRemotePath
+					: pendingPublish.remotePath;
+				const nextPendingMigration: PendingMigrationV2 | undefined = isMigrating && pendingPublish.oldPathDisposition !== undefined
+					? {
+						targetRemotePath: pendingPublish.remotePath,
+						oldPathDisposition: pendingPublish.oldPathDisposition,
+						expectedOldRemoteBlobSha: pendingPublish.oldPathDisposition === 'delete-old'
+							? (pendingPublish.expectedOldRemoteBlobSha ?? null)
+							: null,
+					}
+					: undefined;
 				const historyEntry: PublicationHistoryEntryV2 = {
 					entryId: this.nextHistoryEntryId(recordWithPending.history),
 					kind: recordWithPending.lastPrNumber === outcome.prNumber ? 'pr-updated' : 'pr-opened',
@@ -2317,9 +3788,16 @@ export class PublishWorkflowCoordinator {
 					prNumber: outcome.prNumber,
 					prBranch: outcome.prBranch,
 					intentId: safePendingIntentId,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+							oldPathDisposition: pendingPublish.oldPathDisposition,
+							oldPathDeleted: false,
+						}
+						: {}),
 				};
 				const nextRecord = buildRecordWithoutPending(recordWithPending, {
-					remotePath: pendingPublish.remotePath,
+					remotePath: nextRecordRemotePath,
 					lastSubmittedBlobSha: outcome.blobSha,
 					lastCommitSha: outcome.prHeadSha,
 					lastPrNumber: outcome.prNumber,
@@ -2327,6 +3805,7 @@ export class PublishWorkflowCoordinator {
 					prHeadSha: outcome.prHeadSha,
 					updatedAt: outcome.updatedAt,
 					history: appendHistoryEntry(recordWithPending.history, historyEntry),
+					...(nextPendingMigration !== undefined ? { pendingMigration: nextPendingMigration } : {}),
 				});
 				const persisted = await this.persistReconciledRecord(
 					nextRecord,
@@ -2338,6 +3817,14 @@ export class PublishWorkflowCoordinator {
 				if (!persisted.ok) {
 					return persisted.state;
 				}
+				const migrationSummary: CompletedMigrationSummary | undefined = isMigrating && pendingPublish.migratedFromRemotePath !== undefined && pendingPublish.oldPathDisposition !== undefined
+					? {
+						oldRemotePath: pendingPublish.migratedFromRemotePath,
+						newRemotePath: pendingPublish.remotePath,
+						oldPathDisposition: pendingPublish.oldPathDisposition,
+						oldPathDeleted: false,
+					}
+					: undefined;
 				return this.emit({
 					kind: 'completed',
 					context: withUpdatedRecord(context, nextRecord),
@@ -2348,10 +3835,16 @@ export class PublishWorkflowCoordinator {
 						remotePath: pendingPublish.remotePath,
 						updatedRecord: nextRecord,
 						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+						...(migrationSummary !== undefined ? { migration: migrationSummary } : {}),
 					},
 				});
 			}
 			case 'pr-merged': {
+				const isMigrating = pendingPublish.migratedFromRemotePath !== undefined
+					&& pendingPublish.oldPathDisposition !== undefined;
+				const oldPathDeleted = isMigrating
+					&& pendingPublish.oldPathDisposition === 'delete-old'
+					&& outcome.verifiedOldPathDeleted === true;
 				const historyEntry: PublicationHistoryEntryV2 = {
 					entryId: this.nextHistoryEntryId(recordWithPending.history),
 					kind: 'pr-merged',
@@ -2367,6 +3860,13 @@ export class PublishWorkflowCoordinator {
 					prBranch: outcome.prBranch ?? pendingPublish.prBranch,
 					intentId: safePendingIntentId,
 					submittedMismatch: outcome.blobSha !== pendingPublish.expectedBlobSha,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+							oldPathDisposition: pendingPublish.oldPathDisposition,
+							oldPathDeleted,
+						}
+						: {}),
 				};
 				const nextRecord = buildRecordWithoutPending(recordWithPending, {
 					remotePath: pendingPublish.remotePath,
@@ -2389,20 +3889,34 @@ export class PublishWorkflowCoordinator {
 				if (!persisted.ok) {
 					return persisted.state;
 				}
+				const migrationSummary: CompletedMigrationSummary | undefined = isMigrating && pendingPublish.migratedFromRemotePath !== undefined && pendingPublish.oldPathDisposition !== undefined
+					? {
+						oldRemotePath: pendingPublish.migratedFromRemotePath,
+						newRemotePath: pendingPublish.remotePath,
+						oldPathDisposition: pendingPublish.oldPathDisposition,
+						oldPathDeleted,
+					}
+					: undefined;
 				return this.emit({
 					kind: 'completed',
 					context: withUpdatedRecord(context, nextRecord),
 					sourcePath,
 					result: {
 						outcome: 'reconciled-success',
-						summary: `Reconciled merged pull request #${outcome.prNumber} and updated baseline SHA.`,
+						summary: isMigrating && pendingPublish.oldPathDisposition === 'delete-old' && !oldPathDeleted
+							? `Reconciled merged pull request #${outcome.prNumber}; note that old remote file "${stripBidiAndControlChars(pendingPublish.migratedFromRemotePath ?? '')}" is still present on GitHub.`
+							: `Reconciled merged pull request #${outcome.prNumber} and updated baseline SHA.`,
 						remotePath: pendingPublish.remotePath,
 						updatedRecord: nextRecord,
 						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+						...(migrationSummary !== undefined ? { migration: migrationSummary } : {}),
 					},
 				});
 			}
 			case 'pr-closed-unmerged': {
+				const isMigrating = pendingPublish.migratedFromRemotePath !== undefined
+					&& pendingPublish.oldPathDisposition !== undefined;
+				const retainedRemotePath = pendingPublish.migratedFromRemotePath ?? recordWithPending.remotePath;
 				const shouldClearLastCommitSha = recordWithPending.lastMergedBlobSha === null
 					|| recordWithPending.lastCommitSha === recordWithPending.prHeadSha
 					|| (outcome.prHeadSha !== null && recordWithPending.lastCommitSha === outcome.prHeadSha)
@@ -2421,9 +3935,16 @@ export class PublishWorkflowCoordinator {
 					prNumber: outcome.prNumber,
 					prBranch: outcome.prBranch ?? pendingPublish.prBranch,
 					intentId: safePendingIntentId,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+							oldPathDisposition: pendingPublish.oldPathDisposition,
+							oldPathDeleted: false,
+						}
+						: {}),
 				};
 				const nextRecord = buildRecordWithoutPending(recordWithPending, {
-					remotePath: pendingPublish.remotePath,
+					remotePath: retainedRemotePath,
 					lastSubmittedBlobSha: recordWithPending.lastMergedBlobSha,
 					lastCommitSha: shouldClearLastCommitSha ? null : recordWithPending.lastCommitSha,
 					lastPrNumber: null,
@@ -2453,6 +3974,9 @@ export class PublishWorkflowCoordinator {
 				});
 			}
 			case 'not-found-cleared': {
+				const isMigrating = pendingPublish.migratedFromRemotePath !== undefined
+					&& pendingPublish.oldPathDisposition !== undefined;
+				const retainedRemotePath = pendingPublish.migratedFromRemotePath ?? recordWithPending.remotePath;
 				if (safePendingIntentId !== null) {
 					const historyEntry: PublicationHistoryEntryV2 = {
 						entryId: this.nextHistoryEntryId(recordWithPending.history),
@@ -2468,9 +3992,16 @@ export class PublishWorkflowCoordinator {
 						prNumber: recordWithPending.lastPrNumber,
 						prBranch: pendingPublish.prBranch,
 						intentId: safePendingIntentId,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+								oldPathDisposition: pendingPublish.oldPathDisposition,
+								oldPathDeleted: false,
+							}
+							: {}),
 					};
 					const nextRecord = buildRecordWithoutPending(recordWithPending, {
-						remotePath: recordWithPending.remotePath,
+						remotePath: retainedRemotePath,
 						updatedAt: outcome.updatedAt,
 						history: appendHistoryEntry(recordWithPending.history, historyEntry),
 					});
@@ -2592,11 +4123,46 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
-		const token = await this.deps.secretStore.getGitHubPat();
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
 		if (token === null) {
 			return this.emit({
 				...this.state,
 				actionError: 'GitHub token is missing; save a token in plugin settings first.',
+			});
+		}
+
+		let siblingRecords: readonly PublicationIndexRecordV2[];
+		try {
+			siblingRecords = await this.deps.indexService.getRecordsByPendingIntentId(
+				pendingPublish.intentId,
+				profile.profileId,
+			);
+		} catch (error: unknown) {
+			return this.emit({
+				...this.state,
+				actionError: sanitizeErrorSummary(error),
+			});
+		}
+		if (siblingRecords.length > 1) {
+			const batchRes = await this.manualBindBatchCommitShaCore(profile, token, pendingPublish, siblingRecords, normalizedSha);
+			if (!batchRes.ok) {
+				return this.emit({
+					...this.state,
+					actionError: batchRes.error,
+				});
+			}
+			const updatedCurrent = batchRes.nextRecords.find((r) => r.localPath === sourcePath) ?? null;
+			return this.emit({
+				kind: 'completed',
+				context: withUpdatedRecord(context, updatedCurrent),
+				sourcePath,
+				result: {
+					outcome: 'reconciled-success',
+					summary: batchRes.summary,
+					remotePath: pendingPublish.remotePath,
+					updatedRecord: updatedCurrent,
+					deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+				},
 			});
 		}
 
@@ -2610,6 +4176,9 @@ export class PublishWorkflowCoordinator {
 				? (context.existingRecord?.lastPrNumber ?? null)
 				: null,
 			baseCommitSha: pendingPublish.baseCommitSha ?? null,
+			...(pendingPublish.migratedFromRemotePath !== undefined
+				? { migratedFromRemotePath: pendingPublish.migratedFromRemotePath }
+				: {}),
 		};
 
 		let verification: Awaited<ReturnType<typeof this.deps.gitProvider.verifyCommitBySha>>;
@@ -2661,8 +4230,20 @@ export class PublishWorkflowCoordinator {
 			history: [],
 		};
 
+		const isMigrating = pendingPublish.migratedFromRemotePath !== undefined
+			&& pendingPublish.oldPathDisposition !== undefined;
 		let nextRecord: PublicationIndexRecordV2;
+		let migrationSummary: CompletedMigrationSummary | undefined;
 		if (pendingPublish.publishMode === 'direct') {
+			if (isMigrating && pendingPublish.oldPathDisposition === 'delete-old' && verification.oldPathCheckAmbiguous === true) {
+				return this.emit({
+					...this.state,
+					actionError: `Could not verify unambiguously whether old remote file "${stripBidiAndControlChars(pendingPublish.migratedFromRemotePath ?? '')}" was deleted in commit ${verification.commitSha.slice(0, 8)}; check GitHub manually before binding.`,
+				});
+			}
+			const oldPathDeleted = isMigrating
+				&& pendingPublish.oldPathDisposition === 'delete-old'
+				&& verification.verifiedOldPathDeleted === true;
 			const nowIso = this.deps.clock.nowIso();
 			const historyEntry: PublicationHistoryEntryV2 = {
 				entryId: this.nextHistoryEntryId(existingBase.history),
@@ -2678,7 +4259,22 @@ export class PublishWorkflowCoordinator {
 				prNumber: null,
 				prBranch: null,
 				intentId: safePendingIntentId,
+				...(isMigrating
+					? {
+						migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+						oldPathDisposition: pendingPublish.oldPathDisposition,
+						oldPathDeleted,
+					}
+					: {}),
 			};
+			if (isMigrating && pendingPublish.migratedFromRemotePath !== undefined && pendingPublish.oldPathDisposition !== undefined) {
+				migrationSummary = {
+					oldRemotePath: pendingPublish.migratedFromRemotePath,
+					newRemotePath: pendingPublish.remotePath,
+					oldPathDisposition: pendingPublish.oldPathDisposition,
+					oldPathDeleted,
+				};
+			}
 			nextRecord = {
 				...buildRecordWithoutPending(existingBase, {
 					remotePath: pendingPublish.remotePath,
@@ -2709,6 +4305,15 @@ export class PublishWorkflowCoordinator {
 						actionError: `Merged pull request #${associatedPr.prNumber} did not provide a verifiable merge commit and blob SHA.`,
 					});
 				}
+				if (isMigrating && pendingPublish.oldPathDisposition === 'delete-old' && verification.oldPathCheckAmbiguous === true) {
+					return this.emit({
+						...this.state,
+						actionError: `Could not verify unambiguously whether old remote file "${stripBidiAndControlChars(pendingPublish.migratedFromRemotePath ?? '')}" was deleted in merged PR #${associatedPr.prNumber}; check GitHub manually before binding.`,
+					});
+				}
+				const oldPathDeleted = isMigrating
+					&& pendingPublish.oldPathDisposition === 'delete-old'
+					&& verification.verifiedOldPathDeleted === true;
 				const nowIso = this.deps.clock.nowIso();
 				const historyEntry: PublicationHistoryEntryV2 = {
 					entryId: this.nextHistoryEntryId(existingBase.history),
@@ -2725,7 +4330,22 @@ export class PublishWorkflowCoordinator {
 					prBranch: associatedPr.headRef,
 					intentId: safePendingIntentId,
 					submittedMismatch: associatedPr.mergedBlobSha !== pendingPublish.expectedBlobSha,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+							oldPathDisposition: pendingPublish.oldPathDisposition,
+							oldPathDeleted,
+						}
+						: {}),
 				};
+				if (isMigrating && pendingPublish.migratedFromRemotePath !== undefined && pendingPublish.oldPathDisposition !== undefined) {
+					migrationSummary = {
+						oldRemotePath: pendingPublish.migratedFromRemotePath,
+						newRemotePath: pendingPublish.remotePath,
+						oldPathDisposition: pendingPublish.oldPathDisposition,
+						oldPathDeleted,
+					};
+				}
 				nextRecord = {
 					...buildRecordWithoutPending(existingBase, {
 						remotePath: pendingPublish.remotePath,
@@ -2742,6 +4362,18 @@ export class PublishWorkflowCoordinator {
 					targetBranch: pendingPublish.targetBranch,
 				};
 			} else if (associatedPr.state === 'open') {
+				const nextRecordRemotePath = isMigrating && pendingPublish.migratedFromRemotePath !== undefined
+					? pendingPublish.migratedFromRemotePath
+					: pendingPublish.remotePath;
+				const nextPendingMigration: PendingMigrationV2 | undefined = isMigrating && pendingPublish.oldPathDisposition !== undefined
+					? {
+						targetRemotePath: pendingPublish.remotePath,
+						oldPathDisposition: pendingPublish.oldPathDisposition,
+						expectedOldRemoteBlobSha: pendingPublish.oldPathDisposition === 'delete-old'
+							? (pendingPublish.expectedOldRemoteBlobSha ?? null)
+							: null,
+					}
+					: undefined;
 				const nowIso = this.deps.clock.nowIso();
 				const historyEntry: PublicationHistoryEntryV2 = {
 					entryId: this.nextHistoryEntryId(existingBase.history),
@@ -2757,10 +4389,25 @@ export class PublishWorkflowCoordinator {
 					prNumber: associatedPr.prNumber,
 					prBranch: associatedPr.headRef,
 					intentId: safePendingIntentId,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+							oldPathDisposition: pendingPublish.oldPathDisposition,
+							oldPathDeleted: false,
+						}
+						: {}),
 				};
+				if (isMigrating && pendingPublish.migratedFromRemotePath !== undefined && pendingPublish.oldPathDisposition !== undefined) {
+					migrationSummary = {
+						oldRemotePath: pendingPublish.migratedFromRemotePath,
+						newRemotePath: pendingPublish.remotePath,
+						oldPathDisposition: pendingPublish.oldPathDisposition,
+						oldPathDeleted: false,
+					};
+				}
 				nextRecord = {
 					...buildRecordWithoutPending(existingBase, {
-						remotePath: pendingPublish.remotePath,
+						remotePath: nextRecordRemotePath,
 						lastSubmittedBlobSha: verifiedBlobSha,
 						lastCommitSha: verification.commitSha,
 						lastPrNumber: associatedPr.prNumber,
@@ -2768,6 +4415,7 @@ export class PublishWorkflowCoordinator {
 						prHeadSha: verification.commitSha,
 						updatedAt: nowIso,
 						history: appendHistoryEntry(existingBase.history, historyEntry),
+						...(nextPendingMigration !== undefined ? { pendingMigration: nextPendingMigration } : {}),
 					}),
 					targetRepo: pendingPublish.targetRepo,
 					targetBranch: pendingPublish.targetBranch,
@@ -2813,6 +4461,7 @@ export class PublishWorkflowCoordinator {
 				remotePath: pendingPublish.remotePath,
 				updatedRecord: nextRecord,
 				deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+				...(migrationSummary !== undefined ? { migration: migrationSummary } : {}),
 			},
 		});
 	}
@@ -2848,11 +4497,33 @@ export class PublishWorkflowCoordinator {
 		}
 
 		try {
+			const siblings = await this.deps.indexService.getRecordsByPendingIntentId(
+				pendingPublish.intentId,
+				profile.profileId,
+			);
+			if (siblings.length > 1) {
+				const res = await this.manualConfirmBatchNotLandedCore(profile, pendingPublish, siblings);
+				if (!res.ok) {
+					return this.emit({
+						...this.state,
+						actionError: res.error,
+					});
+				}
+				const updatedCurrent = res.nextRecords?.find((r) => r.localPath === sourcePath) ?? null;
+				return this.emit({
+					kind: 'idle',
+					context: withUpdatedRecord(context, updatedCurrent),
+					activeSourcePath: sourcePath,
+				});
+			}
 			const safePendingIntentId = isSafeHistoryIntentId(pendingPublish.intentId)
 				? pendingPublish.intentId
 				: null;
 			let updated: PublicationIndexRecordV2 | null;
 			if (context.existingRecord !== null && safePendingIntentId !== null) {
+				const isMigrating = pendingPublish.migratedFromRemotePath !== undefined
+					&& pendingPublish.oldPathDisposition !== undefined;
+				const retainedRemotePath = pendingPublish.migratedFromRemotePath ?? context.existingRecord.remotePath;
 				const nowIso = this.deps.clock.nowIso();
 				const historyEntry: PublicationHistoryEntryV2 = {
 					entryId: this.nextHistoryEntryId(context.existingRecord.history),
@@ -2861,16 +4532,23 @@ export class PublishWorkflowCoordinator {
 					recordedAt: nowIso,
 					targetRepo: context.existingRecord.targetRepo,
 					targetBranch: context.existingRecord.targetBranch,
-					remotePath: context.existingRecord.remotePath,
+					remotePath: pendingPublish.remotePath,
 					commitSha: null,
 					blobSha: null,
 					snapshotHash: pendingPublish.snapshotHash,
 					prNumber: context.existingRecord.lastPrNumber,
 					prBranch: context.existingRecord.prBranch,
 					intentId: safePendingIntentId,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingPublish.migratedFromRemotePath,
+							oldPathDisposition: pendingPublish.oldPathDisposition,
+							oldPathDeleted: false,
+						}
+						: {}),
 				};
 				updated = buildRecordWithoutPending(context.existingRecord, {
-					remotePath: context.existingRecord.remotePath,
+					remotePath: retainedRemotePath,
 					updatedAt: nowIso,
 					history: appendHistoryEntry(context.existingRecord.history, historyEntry),
 				});
@@ -2921,6 +4599,32 @@ export class PublishWorkflowCoordinator {
 		const profile = this.state.context.profile;
 		if (sourcePath === null || profile === null) {
 			return this.state;
+		}
+		if (this.state.context.existingRecord?.pendingPublish !== undefined) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: 'Cannot manually relink while a pending publish operation is unresolved. Reconcile it first.',
+				unchangedMessage: 'Publication index was not modified.',
+				retryable: false,
+			});
+		}
+		const liveProfile = await this.deps.siteProfileService.getActiveProfile();
+		if (
+			liveProfile === null
+			|| liveProfile.profileId !== profile.profileId
+			|| liveProfile.targetRepo !== profile.targetRepo
+			|| liveProfile.targetBranch !== profile.targetBranch
+		) {
+			return this.emit({
+				kind: 'error',
+				context: this.state.context,
+				sourcePath,
+				summary: 'Active site profile changed before manual relink could run. Refresh the workspace and try again.',
+				unchangedMessage: 'Publication index was not modified.',
+				retryable: true,
+			});
 		}
 		if (!safeRepoTargetPath(remotePath)) {
 			return this.emit({
@@ -2994,6 +4698,9 @@ export class PublishWorkflowCoordinator {
 			: null;
 		switch (publishResult.status) {
 			case 'succeeded-direct': {
+				const isMigrating = pendingIntent.migratedFromRemotePath !== undefined
+					&& pendingIntent.oldPathDisposition !== undefined;
+				const oldPathDeleted = isMigrating && pendingIntent.oldPathDisposition === 'delete-old';
 				const historyEntry: PublicationHistoryEntryV2 = {
 					entryId: this.nextHistoryEntryId(recordWithWal.history),
 					kind: 'committed-direct',
@@ -3008,6 +4715,13 @@ export class PublishWorkflowCoordinator {
 					prNumber: null,
 					prBranch: null,
 					intentId: safePendingIntentId,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingIntent.migratedFromRemotePath,
+							oldPathDisposition: pendingIntent.oldPathDisposition,
+							oldPathDeleted,
+						}
+						: {}),
 				};
 				const nextRecord = buildRecordWithoutPending(recordWithWal, {
 					remotePath: pendingIntent.remotePath,
@@ -3032,6 +4746,14 @@ export class PublishWorkflowCoordinator {
 						`GitHub direct commit ${publishResult.commitSha.slice(0, 8)} succeeded, but saving the updated publication index failed.`,
 					);
 				}
+				const migrationSummary: CompletedMigrationSummary | undefined = isMigrating && pendingIntent.migratedFromRemotePath !== undefined && pendingIntent.oldPathDisposition !== undefined
+					? {
+						oldRemotePath: pendingIntent.migratedFromRemotePath,
+						newRemotePath: pendingIntent.remotePath,
+						oldPathDisposition: pendingIntent.oldPathDisposition,
+						oldPathDeleted,
+					}
+					: undefined;
 				return this.emit({
 					kind: 'completed',
 					context: withUpdatedRecord(context, nextRecord),
@@ -3045,11 +4767,26 @@ export class PublishWorkflowCoordinator {
 						updatedRecord: nextRecord,
 						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
 						...(publishResult.assetTransfer !== undefined ? { assetTransfer: publishResult.assetTransfer } : {}),
+						...(migrationSummary !== undefined ? { migration: migrationSummary } : {}),
 					},
 				});
 			}
 			case 'succeeded-pr': {
-				// PR submission must NEVER advance lastMergedBlobSha before merge is verified.
+				// PR submission must NEVER advance lastMergedBlobSha or remotePath before merge is verified.
+				const isMigrating = pendingIntent.migratedFromRemotePath !== undefined
+					&& pendingIntent.oldPathDisposition !== undefined;
+				const nextRecordRemotePath = isMigrating && pendingIntent.migratedFromRemotePath !== undefined
+					? pendingIntent.migratedFromRemotePath
+					: pendingIntent.remotePath;
+				const nextPendingMigration: PendingMigrationV2 | undefined = isMigrating && pendingIntent.oldPathDisposition !== undefined
+					? {
+						targetRemotePath: pendingIntent.remotePath,
+						oldPathDisposition: pendingIntent.oldPathDisposition,
+						expectedOldRemoteBlobSha: pendingIntent.oldPathDisposition === 'delete-old'
+							? (pendingIntent.expectedOldRemoteBlobSha ?? null)
+							: null,
+					}
+					: undefined;
 				const historyEntry: PublicationHistoryEntryV2 = {
 					entryId: this.nextHistoryEntryId(recordWithWal.history),
 					kind: isUpdatingExistingPr ? 'pr-updated' : 'pr-opened',
@@ -3064,9 +4801,16 @@ export class PublishWorkflowCoordinator {
 					prNumber: publishResult.prNumber,
 					prBranch: publishResult.prBranch,
 					intentId: safePendingIntentId,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pendingIntent.migratedFromRemotePath,
+							oldPathDisposition: pendingIntent.oldPathDisposition,
+							oldPathDeleted: false,
+						}
+						: {}),
 				};
 				const nextRecord = buildRecordWithoutPending(recordWithWal, {
-					remotePath: pendingIntent.remotePath,
+					remotePath: nextRecordRemotePath,
 					lastSubmittedBlobSha: publishResult.publishedBlobSha,
 					lastCommitSha: publishResult.commitSha,
 					lastPrNumber: publishResult.prNumber,
@@ -3074,6 +4818,7 @@ export class PublishWorkflowCoordinator {
 					prHeadSha: publishResult.prHeadSha,
 					updatedAt: publishResult.updatedAt,
 					history: appendHistoryEntry(recordWithWal.history, historyEntry),
+					...(nextPendingMigration !== undefined ? { pendingMigration: nextPendingMigration } : {}),
 				});
 				try {
 					await this.deps.indexService.upsertRecord(nextRecord);
@@ -3087,6 +4832,14 @@ export class PublishWorkflowCoordinator {
 						`GitHub pull request #${publishResult.prNumber} succeeded, but saving the updated publication index failed.`,
 					);
 				}
+				const migrationSummary: CompletedMigrationSummary | undefined = isMigrating && pendingIntent.migratedFromRemotePath !== undefined && pendingIntent.oldPathDisposition !== undefined
+					? {
+						oldRemotePath: pendingIntent.migratedFromRemotePath,
+						newRemotePath: pendingIntent.remotePath,
+						oldPathDisposition: pendingIntent.oldPathDisposition,
+						oldPathDeleted: false,
+					}
+					: undefined;
 				return this.emit({
 					kind: 'completed',
 					context: withUpdatedRecord(context, nextRecord),
@@ -3103,6 +4856,7 @@ export class PublishWorkflowCoordinator {
 						updatedRecord: nextRecord,
 						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
 						...(publishResult.assetTransfer !== undefined ? { assetTransfer: publishResult.assetTransfer } : {}),
+						...(migrationSummary !== undefined ? { migration: migrationSummary } : {}),
 					},
 				});
 			}
@@ -3333,14 +5087,25 @@ export class PublishWorkflowCoordinator {
 		readonly context: WorkflowContextSummary;
 		readonly corrupted: IndexCorruptedError | null;
 	}> {
-		const [dataState, hasPat] = await Promise.all([
-			this.deps.siteProfileService.loadState(),
-			this.deps.siteProfileService.getPatPresence(),
-		]);
+		const dataState = await this.deps.siteProfileService.loadState();
 
 		let profile: AstroSiteProfileV1 | null = null;
+		let availableProfiles: readonly SiteProfileSummary[] = [];
+		let settingsCorruptedReason: string | null = null;
+		let isLegacyV3Settings = false;
 		let legacyQueueWarning: string | null = null;
-		if (dataState.kind === 'v3' || dataState.kind === 'fresh-empty') {
+
+		if (dataState.kind === 'v4' || dataState.kind === 'fresh-empty') {
+			availableProfiles = toProfileSummaries(dataState.envelope.profiles);
+			profile = dataState.envelope.activeProfileId !== null
+				? dataState.envelope.profiles.find((entry) => entry.profileId === dataState.envelope.activeProfileId) ?? null
+				: null;
+			if (dataState.envelope.legacyQueueArchive !== undefined) {
+				legacyQueueWarning = computeLegacyQueueWarning(dataState.envelope.legacyQueueArchive);
+			}
+		} else if (dataState.kind === 'v3') {
+			isLegacyV3Settings = true;
+			availableProfiles = toProfileSummaries(dataState.suggestedEnvelope.profiles);
 			profile = dataState.envelope.activeProfile;
 			if (dataState.envelope.legacyQueueArchive !== undefined) {
 				legacyQueueWarning = computeLegacyQueueWarning(dataState.envelope.legacyQueueArchive);
@@ -3348,13 +5113,21 @@ export class PublishWorkflowCoordinator {
 		} else if (dataState.kind === 'legacy-v1' || dataState.kind === 'legacy-v2') {
 			legacyQueueWarning = computeLegacyQueueWarning(dataState.rawLegacyData);
 		} else if (dataState.kind === 'corrupted') {
-			legacyQueueWarning = `Plugin settings data is corrupted (${dataState.error}); save will remain blocked until repaired.`;
+			settingsCorruptedReason = dataState.error;
+			legacyQueueWarning = dataState.unsupportedFutureVersion
+				? dataState.error
+				: `Plugin settings data is corrupted (${dataState.error}); save will remain blocked until repaired.`;
 		} else {
 			const rechecked = parsePluginDataEnvelope(null);
 			if (rechecked.kind === 'fresh-empty') {
-				profile = rechecked.envelope.activeProfile;
+				availableProfiles = toProfileSummaries(rechecked.envelope.profiles);
+				profile = null;
 			}
 		}
+
+		const hasPat = profile !== null
+			? await this.deps.siteProfileService.getPatPresence(profile.profileId)
+			: false;
 
 		try {
 			const indexStatus = await this.deps.indexService.loadWithStatus();
@@ -3380,6 +5153,9 @@ export class PublishWorkflowCoordinator {
 					activeSourcePath: sourcePath,
 					protectedNoteReason,
 					profile,
+					availableProfiles,
+					settingsCorruptedReason,
+					isLegacyV3Settings,
 					hasPat,
 					existingRecord,
 					legacyQueueWarning,
@@ -3397,6 +5173,9 @@ export class PublishWorkflowCoordinator {
 						activeSourcePath: sourcePath,
 						protectedNoteReason,
 						profile,
+						availableProfiles,
+						settingsCorruptedReason,
+						isLegacyV3Settings,
 						hasPat,
 						existingRecord: null,
 						legacyQueueWarning,
@@ -3448,25 +5227,70 @@ export class PublishWorkflowCoordinator {
 		}
 	}
 
+	private revokeActiveConfirmationQuietly(): void {
+		const handle = this.activeConfirmationHandle;
+		this.activeConfirmationHandle = null;
+		if (!handle) {
+			return;
+		}
+		try {
+			this.deps.confirmationRegistry.consume(handle.sessionId, {
+				profileId: handle.profileId,
+				destination: handle.destination,
+				snapshotHash: handle.snapshotHash,
+				artifactPins: handle.artifactPins,
+				...(handle.deletePins.length > 0 ? { deletePins: handle.deletePins } : {}),
+			});
+		} catch {
+			// Ignore expiration or replay if already consumed/expired.
+		}
+	}
+
 	private consumeSessionQuietly(
 		sessionId: string,
 		profile: AstroSiteProfileV1 | null,
 		review: PreparedReviewData,
 	): void {
+		const handle = this.activeConfirmationHandle?.sessionId === sessionId
+			? this.activeConfirmationHandle
+			: null;
+		if (handle !== null) {
+			this.activeConfirmationHandle = null;
+			try {
+				this.deps.confirmationRegistry.consume(sessionId, {
+					profileId: handle.profileId,
+					destination: handle.destination,
+					snapshotHash: handle.snapshotHash,
+					artifactPins: handle.artifactPins,
+					...(handle.deletePins.length > 0 ? { deletePins: handle.deletePins } : {}),
+				});
+			} catch {
+				// Ignore expiration or replay if already consumed/expired.
+			}
+			return;
+		}
 		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo)) {
 			return;
 		}
+		const deletePins: PublishConfirmationDeletePin[] = (
+			review.migration !== null
+			&& review.migration.oldPathDisposition === 'delete-old'
+			&& review.migration.expectedOldRemoteBlobSha !== null
+		)
+			? [{ repoPath: review.migration.oldRemotePath, expectedBlobSha1: review.migration.expectedOldRemoteBlobSha }]
+			: [];
 		try {
 			this.deps.confirmationRegistry.consume(sessionId, {
 				profileId: profile.profileId,
 				destination: buildConfirmationDestination(profile),
-				snapshotHash: review.snapshot.sourceSha256,
+				snapshotHash: computeSingleMigrationSnapshotHash(review.snapshot.sourceSha256, review.migration),
 				artifactPins: buildArtifactPins(
 					review.processedContent.targetNotePath,
 					review.processedContent.noteSha256,
 					review.processedContent.noteGitBlobSha1,
 					review.processedAssets,
 				),
+				...(deletePins.length > 0 ? { deletePins } : {}),
 			});
 		} catch {
 			// Ignore expiration or replay if already consumed/expired.
@@ -3484,10 +5308,11 @@ export class PublishWorkflowCoordinator {
 		return null;
 	}
 
-	private getOrCreateObservationEntry(recordKey: string): DeploymentObservationEntry {
+	private getOrCreateObservationEntry(recordKey: string, profileId: string): DeploymentObservationEntry {
 		let entry = this.observationMap.get(recordKey);
 		if (!entry) {
 			entry = {
+				profileId,
 				ciBySha: new Map(),
 				liveBySha: new Map(),
 				persistenceStatus: 'idle',
@@ -3560,6 +5385,7 @@ export class PublishWorkflowCoordinator {
 		return {
 			targetVersion: this.targetVersion,
 			recordKey: indexRecordKey(record.localPath, record.profileId),
+			profileId: profile.profileId,
 			targetKind: target.kind,
 			commitSha: target.commitSha,
 			targetRepo: profile.targetRepo,
@@ -3574,12 +5400,16 @@ export class PublishWorkflowCoordinator {
 	}
 
 	private isObservationPinValid(pin: ObservationPin): boolean {
-		if (this.targetVersion !== pin.targetVersion || isObservationLockedState(this.state.kind)) {
+		if (
+			this.targetVersion !== pin.targetVersion
+			|| isObservationLockedState(this.state.kind)
+			|| isBatchObservationLockedState(this.batchState.kind)
+		) {
 			return false;
 		}
 		const rec = this.state.context.existingRecord;
 		const profile = this.state.context.profile;
-		if (rec === null || profile === null) {
+		if (rec === null || profile === null || profile.profileId !== pin.profileId) {
 			return false;
 		}
 		if (indexRecordKey(rec.localPath, rec.profileId) !== pin.recordKey) {
@@ -3608,6 +5438,3881 @@ export class PublishWorkflowCoordinator {
 			listener(snapshot);
 		}
 		return snapshot;
+	}
+
+	private emitBatch(nextState: BatchWorkflowState): BatchWorkflowState {
+		const prevKind = this.batchState.kind;
+		this.batchState = nextState;
+		const enteredLockedState = !isBatchObservationLockedState(prevKind) && isBatchObservationLockedState(nextState.kind);
+		if (enteredLockedState) {
+			this.targetVersion += 1;
+		}
+		for (const listener of this.batchListeners) {
+			listener(nextState);
+		}
+		if (enteredLockedState || prevKind !== nextState.kind) {
+			this.emitObservation();
+		}
+		return nextState;
+	}
+
+	private revokeActiveBatchConfirmationQuietly(): void {
+		const handle = this.activeBatchConfirmationHandle;
+		this.activeBatchConfirmationHandle = null;
+		if (!handle) {
+			return;
+		}
+		try {
+			this.deps.confirmationRegistry.consume(handle.sessionId, {
+				profileId: handle.profileId,
+				destination: handle.destination,
+				snapshotHash: handle.snapshotHash,
+				artifactPins: handle.artifactPins,
+				...(handle.deletePins.length > 0 ? { deletePins: handle.deletePins } : {}),
+			});
+		} catch {
+			// Ignore expiration or replay if already consumed/expired.
+		}
+	}
+
+	public prepareBatch(selectedPaths: readonly PosixRelativePath[]): Promise<BatchWorkflowState> {
+		return this.enqueue(() => this.prepareBatchInternal(selectedPaths));
+	}
+
+	private async prepareBatchInternal(selectedPaths: readonly PosixRelativePath[]): Promise<BatchWorkflowState> {
+		if (
+			this.state.kind === 'preparing'
+			|| this.state.kind === 'confirming'
+			|| this.state.kind === 'publishing'
+			|| this.state.kind === 'reconciling'
+			|| this.state.kind === 'reconciliation-required'
+			|| this.state.kind === 'index-corrupted'
+		) {
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'Finish or resolve the active single-note workflow before starting a batch publish.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+		if (
+			this.batchState.kind === 'preparing'
+			|| this.batchState.kind === 'confirming'
+			|| this.batchState.kind === 'publishing'
+			|| this.batchState.kind === 'reconciling'
+		) {
+			return this.batchState;
+		}
+		const rawSelectedPaths: unknown = selectedPaths;
+		if (!Array.isArray(rawSelectedPaths) || selectedPaths.length === 0 || selectedPaths.length > MAX_BATCH_NOTES) {
+			return this.emitBatch({
+				kind: 'error',
+				summary: `Select between 1 and ${MAX_BATCH_NOTES} Markdown notes for a batch publish.`,
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		const configDir = this.deps.vault.getConfigDir();
+		const uniqueLower = new Set<string>();
+		const uniquePaths: PosixRelativePath[] = [];
+		for (const rawPath of selectedPaths) {
+			if (
+				typeof rawPath !== 'string'
+				|| !safeVaultContentPath(rawPath, configDir)
+				|| !rawPath.toLowerCase().endsWith('.md')
+				|| rawPath.split('/').some((seg) => seg.startsWith('.'))
+			) {
+				return this.emitBatch({
+					kind: 'error',
+					summary: `Selected path "${typeof rawPath === 'string' ? rawPath : 'invalid'}" is not a publishable vault Markdown note.`,
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
+			const lower = rawPath.normalize('NFC').toLowerCase();
+			if (uniqueLower.has(lower)) {
+				continue;
+			}
+			uniqueLower.add(lower);
+			uniquePaths.push(rawPath);
+		}
+		uniquePaths.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+
+		if (uniquePaths.length === 0 || uniquePaths.length > MAX_BATCH_NOTES) {
+			return this.emitBatch({
+				kind: 'error',
+				summary: `Select between 1 and ${MAX_BATCH_NOTES} unique Markdown notes for a batch publish.`,
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		const profile = await this.deps.siteProfileService.getActiveProfile();
+		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo)) {
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'Configure a valid Astro site profile and target repository in plugin settings before batch publishing.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
+		if (token === null) {
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'Save a valid GitHub personal access token in plugin settings before batch publishing.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		let batchIndexRecords: Readonly<Record<string, PublicationIndexRecordV2>>;
+		try {
+			const loaded = await this.deps.indexService.loadWithStatus();
+			batchIndexRecords = loaded.index.records;
+		} catch (error: unknown) {
+			if (error instanceof IndexCorruptedError) {
+				return this.emitBatch({
+					kind: 'index-corrupted',
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: null,
+				});
+			}
+			return this.emitBatch({
+				kind: 'error',
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		if (this.deps.gitProvider.checkRemoteSyncStatusBatch === undefined) {
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'The active Git provider does not support batch remote sync checks.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: false,
+			});
+		}
+
+		this.revokeActiveBatchConfirmationQuietly();
+		this.batchPreflightCancelled = false;
+		this.emitBatch({
+			kind: 'preparing',
+			profile,
+			currentIndex: 0,
+			totalCount: uniquePaths.length,
+			currentPath: uniquePaths[0] ?? null,
+		});
+
+		try {
+			const computeBaseEligibleEntries = (
+				records: Readonly<Record<string, PublicationIndexRecordV2>>,
+			): readonly PublishedSlugEntry[] => Object.values(records)
+				.filter((record) => isEligiblePublishedSlugRecord(record, profile))
+				.map((record) => ({
+					localPath: record.localPath,
+					remotePath: record.remotePath,
+				}));
+
+			let baseEligibleEntries = computeBaseEligibleEntries(batchIndexRecords);
+			let basePublishedSlugMap: ReadonlyMap<string, string> = buildPublishedSlugMapFromEntries(
+				profile,
+				baseEligibleEntries,
+			);
+			const contentPrefix = `${profile.contentDir}/`;
+			const isValidBatchNoteTarget = (candidate: string): candidate is PosixRelativePath => (
+				isSafeBatchRepoTargetPath(candidate)
+				&& !hasBidiOrInvisibleChar(candidate)
+				&& hasNonDotfileMdExt(candidate)
+				&& candidate.startsWith(contentPrefix)
+				&& candidate.length > contentPrefix.length
+			);
+
+			interface PassOneEntry {
+				readonly localPath: PosixRelativePath;
+				existingRecord: PublicationIndexRecordV2 | null;
+				manifest: Awaited<ReturnType<ContentPipeline['captureNoteSnapshotManifest']>> | null;
+				targetNotePath: PosixRelativePath | null;
+				slug: string | null;
+				rawBytes: number;
+				diagnostics: PreflightDiagnosticItem[];
+			}
+
+			const passOne: PassOneEntry[] = [];
+			for (let index = 0; index < uniquePaths.length; index += 1) {
+				if (this.batchPreflightCancelled) {
+					return this.emitBatch({ kind: 'idle' });
+				}
+				const localPath = uniquePaths[index];
+				if (!localPath) {
+					continue;
+				}
+				this.emitBatch({
+					kind: 'preparing',
+					profile,
+					currentIndex: index + 1,
+					totalCount: uniquePaths.length,
+					currentPath: localPath,
+				});
+
+				const diagnostics: PreflightDiagnosticItem[] = [];
+				const existingRecord = await this.deps.indexService.getRecord(localPath, profile.profileId);
+
+				if (existingRecord?.pendingPublish !== undefined) {
+					diagnostics.push({
+						source: 'sync',
+						code: 'PENDING_PUBLISH_UNRESOLVED',
+						severity: 'blocking',
+						message: 'A previous publish attempt is pending reconciliation; reconcile it before including this note in a batch.',
+					});
+				}
+				if (
+					existingRecord !== null
+					&& (existingRecord.targetRepo !== profile.targetRepo || existingRecord.targetBranch !== profile.targetBranch)
+				) {
+					diagnostics.push({
+						source: 'config',
+						code: 'DESTINATION_MISMATCH',
+						severity: 'blocking',
+						message: `Local record targets ${existingRecord.targetRepo}@${existingRecord.targetBranch}, but active profile targets ${profile.targetRepo}@${profile.targetBranch}.`,
+					});
+				}
+				const unsavedViews = await this.deps.vault.findUnsavedViews(localPath);
+				if (unsavedViews.length > 0) {
+					diagnostics.push({
+						source: 'content',
+						code: 'UNSAVED_EDITOR_BUFFER',
+						severity: 'blocking',
+						message: `Save open editor view(s) before including this note in a batch (${unsavedViews.join(', ')}).`,
+					});
+				}
+
+				let manifest: PassOneEntry['manifest'] = null;
+				let targetNotePath: PosixRelativePath | null = null;
+				let slug: string | null = null;
+				let rawBytes = 0;
+				if (diagnostics.length === 0) {
+					manifest = await this.deps.contentPipeline.captureNoteSnapshotManifest(localPath, profile);
+					rawBytes = batchTextEncoder.encode(manifest.rawMarkdown).byteLength;
+					if (rawBytes > MAX_BATCH_NOTE_BYTES) {
+						diagnostics.push({
+							source: 'content',
+							code: 'NOTE_TOO_LARGE',
+							severity: 'blocking',
+							message: `Note exceeds the ${MAX_BATCH_NOTE_BYTES} byte batch note size limit (${rawBytes} bytes).`,
+						});
+					}
+					const targetPathRes = this.deps.contentPipeline.resolveTargetNotePath(manifest, profile, existingRecord);
+					if (targetPathRes.ok) {
+						slug = targetPathRes.slug;
+						const rawTargetPath: string = targetPathRes.targetPath;
+						if (!isValidBatchNoteTarget(rawTargetPath)) {
+							diagnostics.push({
+								source: 'config',
+								code: 'UNSAFE_TARGET_PATH',
+								severity: 'blocking',
+								message: `Derived target note path "${stripBidiAndControlChars(rawTargetPath)}" is outside allowed batch repository paths.`,
+							});
+						} else {
+							targetNotePath = targetPathRes.targetPath;
+						}
+					}
+				}
+
+				passOne.push({
+					localPath,
+					existingRecord,
+					manifest,
+					targetNotePath,
+					slug,
+					rawBytes,
+					diagnostics,
+				});
+			}
+
+			// Detect intra-batch note target path collisions (exact & case-insensitive NFC).
+			const noteTargetGroups = new Map<string, PassOneEntry[]>();
+			for (const entry of passOne) {
+				if (entry.targetNotePath === null) {
+					continue;
+				}
+				const lower = entry.targetNotePath.normalize('NFC').toLowerCase();
+				const group = noteTargetGroups.get(lower);
+				if (group) {
+					group.push(entry);
+				} else {
+					noteTargetGroups.set(lower, [entry]);
+				}
+			}
+			for (const group of noteTargetGroups.values()) {
+				if (group.length > 1) {
+					const pathsLabel = group.map((entry) => entry.localPath).join(', ');
+					for (const entry of group) {
+						entry.diagnostics.push({
+							source: 'content',
+							code: 'BATCH_NOTE_PATH_COLLISION',
+							severity: 'blocking',
+							message: `Multiple selected notes resolve to the same target path "${entry.targetNotePath ?? ''}" (${pathsLabel}).`,
+						});
+					}
+				}
+			}
+
+			interface BatchWorkEntry {
+				readonly localPath: PosixRelativePath;
+				readonly targetNotePath: PosixRelativePath | null;
+				readonly slug: string | null;
+				readonly inS0: boolean;
+				existingRecord: PublicationIndexRecordV2 | null;
+				snapshot: PublishSnapshot | null;
+				processedContent: ProcessedContentResult | null;
+				processedAssets: GitPublishAssetEntry[];
+				assetPathsBySource: Readonly<Record<string, PosixRelativePath>>;
+				deduplicatedAssetPaths: PosixRelativePath[];
+				reusableAssetPaths: PosixRelativePath[];
+				baseDiagnostics: PreflightDiagnosticItem[];
+				contentDiagnostics: PreflightDiagnosticItem[];
+				batchLocalDiagnostics: PreflightDiagnosticItem[];
+				phase2BatchDiagnostics: PreflightDiagnosticItem[];
+				syncDiagnostics: PreflightDiagnosticItem[];
+				rawBytes: number;
+				derivedBytes: number;
+				localBlocked: boolean;
+				remoteBlocked: boolean;
+				demotedFromConflict: boolean;
+				remoteSync: RemoteSyncStatus | null;
+				initialClassification: BatchNoteClassification;
+				finalClassification: BatchNoteClassification | null;
+				conflictReason: string | null;
+				openPrAdvisory: string | null;
+				syncAdvisory: string | null;
+				preparedMigration: PreparedPathMigration | null;
+				intraBatchLinkCount: number;
+				resolvedLegacyBaseLocalPaths: PosixRelativePath[];
+			}
+
+			const entries: BatchWorkEntry[] = [];
+			let totalAssetReads = 0;
+			let rotatedImageCount = 0;
+			interface CachedAssetEntry {
+				readonly assetSha256: ContentSha256;
+				readonly outputBytes: Uint8Array;
+				readonly outputSha256: ContentSha256;
+				readonly gitBlobSha1: GitBlobSha1;
+				readonly transformKind: GitPublishAssetEntry['transformKind'];
+				readonly iccRetained: boolean;
+				readonly fileName: string;
+				readonly mediaDiagnostics: readonly MediaDiagnostic[];
+			}
+			const assetCacheBySourceAndSha = new Map<string, CachedAssetEntry>();
+
+			// Pass 2 (Media): run MediaPipeline.processAssets() at most ONCE per unique (vaultPath, assetSha256).
+			for (const p1 of passOne) {
+				if (this.batchPreflightCancelled) {
+					return this.emitBatch({ kind: 'idle' });
+				}
+
+				const baseDiagnostics = [...p1.diagnostics];
+				const p1Blocked = baseDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required');
+				if (p1Blocked || p1.manifest === null || p1.targetNotePath === null || p1.slug === null) {
+					entries.push({
+						localPath: p1.localPath,
+						targetNotePath: p1.targetNotePath,
+						slug: p1.slug,
+						inS0: false,
+						existingRecord: p1.existingRecord,
+						snapshot: null,
+						processedContent: null,
+						processedAssets: [],
+						assetPathsBySource: {},
+						deduplicatedAssetPaths: [],
+						reusableAssetPaths: [],
+						baseDiagnostics,
+						contentDiagnostics: [],
+						batchLocalDiagnostics: [],
+						phase2BatchDiagnostics: [],
+						syncDiagnostics: [],
+						rawBytes: p1.rawBytes,
+						derivedBytes: 0,
+						localBlocked: true,
+						remoteBlocked: false,
+						demotedFromConflict: false,
+						remoteSync: null,
+						initialClassification: 'blocked',
+						finalClassification: 'blocked',
+						conflictReason: null,
+						openPrAdvisory: null,
+						syncAdvisory: null,
+						preparedMigration: null,
+						intraBatchLinkCount: 0,
+						resolvedLegacyBaseLocalPaths: [],
+					});
+					continue;
+				}
+
+				const processedAssets: GitPublishAssetEntry[] = [];
+				const assetPathsBySource: Record<string, PosixRelativePath> = {};
+				const assetPins: SnapshotAssetPin[] = [];
+
+				const targetAssetDir = posixJoin(profile.assetsDir, p1.slug);
+				const rawTargetAssetDir: string = targetAssetDir;
+				if (!isSafeBatchRepoTargetPath(rawTargetAssetDir)) {
+					baseDiagnostics.push({
+						source: 'config',
+						code: 'UNSAFE_TARGET_PATH',
+						severity: 'blocking',
+						message: `Derived asset target directory "${stripBidiAndControlChars(rawTargetAssetDir)}" is outside allowed batch repository paths.`,
+					});
+				} else {
+					for (const assetPath of p1.manifest.assetPaths) {
+						if (this.batchPreflightCancelled) {
+							return this.emitBatch({ kind: 'idle' });
+						}
+						totalAssetReads += 1;
+						if (totalAssetReads > MAX_BATCH_ASSET_READS) {
+							baseDiagnostics.push({
+								source: 'media',
+								code: 'BATCH_ASSET_READ_LIMIT_EXCEEDED',
+								severity: 'blocking',
+								vaultPath: assetPath,
+								message: `Batch exceeded the ${MAX_BATCH_ASSET_READS} asset read ceiling.`,
+							});
+							break;
+						}
+						const rawAssetBytes = await this.deps.vault.readAssetBytes(assetPath);
+						if (rawAssetBytes === null) {
+							continue;
+						}
+						const assetSha256 = await sha256Bytes(rawAssetBytes);
+						assetPins.push(Object.freeze({ vaultPath: assetPath, assetSha256 }));
+						const cacheKey = `${assetPath}::${assetSha256}`;
+						const cached = assetCacheBySourceAndSha.get(cacheKey);
+						if (cached) {
+							const targetRepoPath = posixJoin(targetAssetDir, cached.fileName);
+							const rawTargetRepoPath: string = targetRepoPath;
+							if (!isSafeBatchRepoTargetPath(rawTargetRepoPath)) {
+								baseDiagnostics.push({
+									source: 'media',
+									code: 'UNSAFE_TARGET_PATH',
+									severity: 'blocking',
+									vaultPath: assetPath,
+									message: `Derived asset path "${stripBidiAndControlChars(rawTargetRepoPath)}" is invalid or hidden.`,
+								});
+							} else {
+								processedAssets.push({
+									sourceVaultPath: assetPath,
+									targetRepoPath,
+									outputBytes: cached.outputBytes,
+									outputSha256: cached.outputSha256,
+									gitBlobSha1: cached.gitBlobSha1,
+									transformKind: cached.transformKind,
+									iccRetained: cached.iccRetained,
+								});
+								assetPathsBySource[assetPath] = targetRepoPath;
+								baseDiagnostics.push(...mapMediaDiagnostics(cached.mediaDiagnostics));
+							}
+							continue;
+						}
+
+						const mediaResult = await this.deps.mediaPipeline.processAssets(
+							[{ vaultPath: assetPath, bytes: rawAssetBytes, assetSha256 }],
+							targetAssetDir,
+						);
+						baseDiagnostics.push(...mapMediaDiagnostics(mediaResult.diagnostics));
+						const produced = mediaResult.assets[0];
+						if (produced) {
+							if (produced.transformKind === 'oriented-srgb-reencode') {
+								rotatedImageCount += 1;
+								if (rotatedImageCount > MAX_BATCH_ROTATED_IMAGES) {
+									baseDiagnostics.push({
+										source: 'media',
+										code: 'BATCH_ROTATION_LIMIT_EXCEEDED',
+										severity: 'blocking',
+										vaultPath: assetPath,
+										message: `Batch exceeded the limit of ${MAX_BATCH_ROTATED_IMAGES} upright-rotated images.`,
+									});
+									continue;
+								}
+							}
+							const rawProducedPath: string = produced.targetRepoPath;
+							if (!isSafeBatchRepoTargetPath(rawProducedPath)) {
+								baseDiagnostics.push({
+									source: 'media',
+									code: 'UNSAFE_TARGET_PATH',
+									severity: 'blocking',
+									vaultPath: assetPath,
+									message: `Derived asset path "${stripBidiAndControlChars(rawProducedPath)}" is invalid or hidden.`,
+								});
+								continue;
+							}
+							const segments = produced.targetRepoPath.split('/');
+							const fileName = segments[segments.length - 1] ?? '';
+							if (mediaResult.ok && fileName.length > 0) {
+								assetCacheBySourceAndSha.set(cacheKey, {
+									assetSha256,
+									outputBytes: produced.outputBytes,
+									outputSha256: produced.outputSha256,
+									gitBlobSha1: produced.gitBlobSha1,
+									transformKind: produced.transformKind,
+									iccRetained: produced.iccRetained,
+									fileName,
+									mediaDiagnostics: mediaResult.diagnostics,
+								});
+							}
+							processedAssets.push(produced);
+							assetPathsBySource[assetPath] = produced.targetRepoPath;
+						}
+					}
+				}
+
+				const snapshot = this.deps.contentPipeline.finalizeSnapshotWithAssetPins(p1.manifest, assetPins);
+				const baseBlocked = baseDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required');
+
+				entries.push({
+					localPath: p1.localPath,
+					targetNotePath: p1.targetNotePath,
+					slug: p1.slug,
+					inS0: !baseBlocked,
+					existingRecord: p1.existingRecord,
+					snapshot,
+					processedContent: null,
+					processedAssets,
+					assetPathsBySource,
+					deduplicatedAssetPaths: [],
+					reusableAssetPaths: [],
+					baseDiagnostics,
+					contentDiagnostics: [],
+					batchLocalDiagnostics: [],
+					phase2BatchDiagnostics: [],
+					syncDiagnostics: [],
+					rawBytes: p1.rawBytes,
+					derivedBytes: 0,
+					localBlocked: baseBlocked,
+					remoteBlocked: false,
+					demotedFromConflict: false,
+					remoteSync: null,
+					initialClassification: 'blocked',
+					finalClassification: null,
+					conflictReason: null,
+					openPrAdvisory: null,
+					syncAdvisory: null,
+					preparedMigration: null,
+					intraBatchLinkCount: 0,
+					resolvedLegacyBaseLocalPaths: [],
+				});
+			}
+
+			const initialCandidates = entries.filter((entry) => entry.inS0);
+			const initialCandidateTargetIndex = buildTargetToLocalPathsIndex(initialCandidates);
+
+			const buildTelemetryContext = (
+				activeEntries: readonly BatchWorkEntry[],
+				baseEntries: readonly PublishedSlugEntry[],
+			) => {
+				const activeSet = new Set<PosixRelativePath>();
+				const activeUrlByLocalPath = new Map<PosixRelativePath, string>();
+				const baseEligibleUrlByLocalPath = new Map<PosixRelativePath, string>();
+				const indexInputs: Array<{ readonly localPath: PosixRelativePath }> = [];
+
+				for (const baseEntry of baseEntries) {
+					try {
+						const url = computePublishedNoteUrl(baseEntry.remotePath, profile.contentDir, profile.siteBase);
+						baseEligibleUrlByLocalPath.set(baseEntry.localPath, url);
+						activeUrlByLocalPath.set(baseEntry.localPath, url);
+						indexInputs.push({ localPath: baseEntry.localPath });
+					} catch {
+						// Invalid base entries are excluded by buildPublishedSlugMapFromEntries.
+					}
+				}
+				for (const active of activeEntries) {
+					if (active.targetNotePath === null) {
+						continue;
+					}
+					try {
+						const url = computePublishedNoteUrl(active.targetNotePath, profile.contentDir, profile.siteBase);
+						activeSet.add(active.localPath);
+						activeUrlByLocalPath.set(active.localPath, url);
+						indexInputs.push({ localPath: active.localPath });
+					} catch {
+						// Invalid planned entries are excluded.
+					}
+				}
+				return {
+					activeSet,
+					activeUrlByLocalPath,
+					baseEligibleUrlByLocalPath,
+					targetIndex: buildTargetToLocalPathsIndex(indexInputs),
+				};
+			};
+
+			const processEntryWithSlugMap = async (
+				entry: BatchWorkEntry,
+				effectiveSlugMap: ReadonlyMap<string, string>,
+				telemetry: ReturnType<typeof buildTelemetryContext>,
+			): Promise<void> => {
+				if (entry.snapshot === null) {
+					return;
+				}
+				let intraBatchLinkCount = 0;
+				const resolvedLegacyBaseSet = new Set<PosixRelativePath>();
+				const processedContent = await this.deps.contentPipeline.process(entry.snapshot, profile, {
+					publishedSlugMap: effectiveSlugMap,
+					existingRecord: entry.existingRecord,
+					processedAssetPathsBySource: entry.assetPathsBySource,
+					resolveVaultAssetPath: (linkTarget, fromPath) => this.deps.vault.resolveLinkTarget(linkTarget, fromPath),
+					onResolvedPublishedLink: (noteTarget, resolvedUrl) => {
+						const candidates = telemetry.targetIndex.get(normSlugLookupKey(noteTarget));
+						if (!candidates || candidates.length === 0) {
+							return;
+						}
+						const matches = candidates.filter(
+							(lp) => telemetry.activeUrlByLocalPath.get(lp) === resolvedUrl,
+						);
+						if (matches.length !== 1) {
+							return;
+						}
+						const matchedLocalPath = matches[0];
+						if (matchedLocalPath === undefined) {
+							return;
+						}
+						if (telemetry.activeSet.has(matchedLocalPath)) {
+							intraBatchLinkCount += 1;
+						} else if (telemetry.baseEligibleUrlByLocalPath.get(matchedLocalPath) === resolvedUrl) {
+							resolvedLegacyBaseSet.add(matchedLocalPath);
+						}
+					},
+				});
+
+				entry.processedContent = processedContent;
+				entry.contentDiagnostics = mapContentDiagnostics(processedContent.diagnostics);
+				entry.derivedBytes = batchTextEncoder.encode(processedContent.derivedMarkdown).byteLength;
+				entry.intraBatchLinkCount = intraBatchLinkCount;
+				entry.resolvedLegacyBaseLocalPaths = Array.from(resolvedLegacyBaseSet).sort((left, right) => (
+					left < right ? -1 : left > right ? 1 : 0
+				));
+
+				if (entry.derivedBytes > MAX_BATCH_NOTE_BYTES) {
+					entry.contentDiagnostics.push({
+						source: 'content',
+						code: 'NOTE_TOO_LARGE',
+						severity: 'blocking',
+						message: `Derived Markdown exceeds the ${MAX_BATCH_NOTE_BYTES} byte batch note size limit (${entry.derivedBytes} bytes).`,
+					});
+				}
+				const derivedTarget: string = processedContent.targetNotePath;
+				if (!isValidBatchNoteTarget(derivedTarget) || derivedTarget !== entry.targetNotePath) {
+					entry.contentDiagnostics.push({
+						source: 'config',
+						code: 'UNSAFE_TARGET_PATH',
+						severity: 'blocking',
+						message: `Derived target note path "${stripBidiAndControlChars(derivedTarget)}" failed batch path validation.`,
+					});
+				}
+			};
+
+			// Phase 1: Local monotone fixed-point loop over S_0 (<= MAX_BATCH_NOTES + 1 iterations).
+			let phase1Converged = false;
+			let includedAssetPaths = new Set<PosixRelativePath>();
+			let claimedOldByOtherPendingSet = new Set<string>();
+			let finalEffectiveSlugMap: ReadonlyMap<string, string> = basePublishedSlugMap;
+
+			for (let iter = 0; iter <= MAX_BATCH_NOTES; iter += 1) {
+				if (this.batchPreflightCancelled) {
+					return this.emitBatch({ kind: 'idle' });
+				}
+
+				const activeLocal = entries.filter(
+					(entry): entry is BatchWorkEntry & {
+						readonly targetNotePath: PosixRelativePath;
+						readonly slug: string;
+						readonly snapshot: PublishSnapshot;
+					} => (
+						!entry.localBlocked
+						&& entry.targetNotePath !== null
+						&& entry.slug !== null
+						&& entry.snapshot !== null
+					),
+				);
+				const plannedLocal = activeLocal.map((entry) => ({
+					localPath: entry.localPath,
+					targetPath: entry.targetNotePath,
+					slug: entry.slug,
+				}));
+				const effectiveSlugMap = this.resolveBatchSlugMap(
+					profile,
+					basePublishedSlugMap,
+					plannedLocal,
+					baseEligibleEntries,
+				);
+				finalEffectiveSlugMap = effectiveSlugMap;
+				const telemetry = buildTelemetryContext(activeLocal, baseEligibleEntries);
+
+				let droppedThisPass = 0;
+				for (const entry of activeLocal) {
+					if (this.batchPreflightCancelled) {
+						return this.emitBatch({ kind: 'idle' });
+					}
+					entry.batchLocalDiagnostics = [];
+					entry.deduplicatedAssetPaths = [];
+					await processEntryWithSlugMap(entry, effectiveSlugMap, telemetry);
+
+					if (entry.contentDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required')) {
+						entry.localBlocked = true;
+						droppedThisPass += 1;
+					}
+				}
+
+				// Batch-wide local markdown byte ceiling over surviving notes
+				let totalMarkdownBytes = 0;
+				for (const entry of activeLocal) {
+					if (entry.localBlocked) {
+						continue;
+					}
+					if (totalMarkdownBytes + entry.derivedBytes > MAX_BATCH_TOTAL_MARKDOWN_BYTES) {
+						entry.batchLocalDiagnostics.push({
+							source: 'content',
+							code: 'BATCH_MARKDOWN_LIMIT_EXCEEDED',
+							severity: 'blocking',
+							message: `Including this note exceeds the ${MAX_BATCH_TOTAL_MARKDOWN_BYTES} byte batch Markdown limit.`,
+						});
+						entry.localBlocked = true;
+						droppedThisPass += 1;
+					} else {
+						totalMarkdownBytes += entry.derivedBytes;
+					}
+				}
+
+				// Intra-batch path collisions (note-vs-asset, asset-vs-asset, directory prefixes) across surviving notes.
+				const survivors = activeLocal.filter((entry) => !entry.localBlocked);
+				const notePathOwners = new Map<string, BatchWorkEntry[]>();
+				const assetPathOwners = new Map<string, Array<{ readonly owner: BatchWorkEntry; readonly asset: GitPublishAssetEntry }>>();
+				const dirPrefixSet = new Set<string>();
+				const allPathEntries: Array<{ readonly lower: string; readonly raw: string; readonly owner: BatchWorkEntry }> = [];
+
+				for (const entry of survivors) {
+					const noteLower = entry.targetNotePath.normalize('NFC').toLowerCase();
+					const existingNotes = notePathOwners.get(noteLower);
+					if (existingNotes) {
+						existingNotes.push(entry);
+					} else {
+						notePathOwners.set(noteLower, [entry]);
+					}
+					allPathEntries.push({ lower: noteLower, raw: entry.targetNotePath, owner: entry });
+					const noteSegments = noteLower.split('/');
+					for (let index = 1; index < noteSegments.length; index += 1) {
+						dirPrefixSet.add(noteSegments.slice(0, index).join('/'));
+					}
+
+					for (const asset of entry.processedAssets) {
+						const assetLower = asset.targetRepoPath.normalize('NFC').toLowerCase();
+						const existingAssets = assetPathOwners.get(assetLower);
+						if (existingAssets) {
+							existingAssets.push({ owner: entry, asset });
+						} else {
+							assetPathOwners.set(assetLower, [{ owner: entry, asset }]);
+						}
+						allPathEntries.push({ lower: assetLower, raw: asset.targetRepoPath, owner: entry });
+						const assetSegments = assetLower.split('/');
+						for (let index = 1; index < assetSegments.length; index += 1) {
+							dirPrefixSet.add(assetSegments.slice(0, index).join('/'));
+						}
+					}
+				}
+
+				const markBatchLocalBlocked = (target: BatchWorkEntry): void => {
+					if (!target.localBlocked) {
+						target.localBlocked = true;
+						droppedThisPass += 1;
+					}
+				};
+
+				// Note vs asset collisions
+				for (const [assetLower, owners] of assetPathOwners.entries()) {
+					const collidingNotes = notePathOwners.get(assetLower);
+					if (collidingNotes) {
+						for (const noteOwner of collidingNotes) {
+							noteOwner.batchLocalDiagnostics.push({
+								source: 'content',
+								code: 'BATCH_NOTE_ASSET_COLLISION',
+								severity: 'blocking',
+								message: `Note target path "${noteOwner.targetNotePath ?? ''}" collides with a processed asset path in this batch.`,
+							});
+							markBatchLocalBlocked(noteOwner);
+						}
+						for (const item of owners) {
+							item.owner.batchLocalDiagnostics.push({
+								source: 'media',
+								code: 'BATCH_NOTE_ASSET_COLLISION',
+								severity: 'blocking',
+								vaultPath: item.asset.sourceVaultPath,
+								message: `Asset target path "${item.asset.targetRepoPath}" collides with a note target path in this batch.`,
+							});
+							markBatchLocalBlocked(item.owner);
+						}
+					}
+				}
+
+				// Asset vs asset dedup (exact path + identical digests) or collision block
+				for (const owners of assetPathOwners.values()) {
+					if (owners.length <= 1) {
+						continue;
+					}
+					const first = owners[0];
+					if (!first) {
+						continue;
+					}
+					const allIdentical = owners.every(
+						(item) => item.asset.targetRepoPath === first.asset.targetRepoPath
+							&& item.asset.outputSha256 === first.asset.outputSha256
+							&& item.asset.gitBlobSha1 === first.asset.gitBlobSha1,
+					);
+					if (allIdentical) {
+						for (let index = 1; index < owners.length; index += 1) {
+							const dup = owners[index];
+							if (dup && !dup.owner.deduplicatedAssetPaths.includes(dup.asset.targetRepoPath)) {
+								dup.owner.deduplicatedAssetPaths.push(dup.asset.targetRepoPath);
+							}
+						}
+					} else {
+						for (const item of owners) {
+							item.owner.batchLocalDiagnostics.push({
+								source: 'media',
+								code: 'BATCH_ASSET_COLLISION',
+								severity: 'blocking',
+								vaultPath: item.asset.sourceVaultPath,
+								message: `Asset target path "${item.asset.targetRepoPath}" collides with a different asset digest or casing in this batch.`,
+							});
+							markBatchLocalBlocked(item.owner);
+						}
+					}
+				}
+
+				// File vs directory prefix collisions
+				for (const pathEntry of allPathEntries) {
+					if (dirPrefixSet.has(pathEntry.lower)) {
+						pathEntry.owner.batchLocalDiagnostics.push({
+							source: 'content',
+							code: 'BATCH_DIRECTORY_PREFIX_COLLISION',
+							severity: 'blocking',
+							message: `Target path "${pathEntry.raw}" collides with a directory prefix of another file in this batch.`,
+						});
+						markBatchLocalBlocked(pathEntry.owner);
+					}
+				}
+
+				// File count & total media bytes ceilings across remaining survivors
+				const passIncludedAssets = new Set<PosixRelativePath>();
+				let survivingNoteCount = 0;
+				let runningMediaBytes = 0;
+				for (const entry of activeLocal) {
+					if (entry.localBlocked) {
+						continue;
+					}
+					const newAssets = entry.processedAssets.filter((asset) => !passIncludedAssets.has(asset.targetRepoPath));
+					const addedMediaBytes = newAssets.reduce((sum, asset) => sum + asset.outputBytes.byteLength, 0);
+					if (survivingNoteCount + 1 + passIncludedAssets.size + newAssets.length > MAX_BATCH_TOTAL_FILES) {
+						entry.batchLocalDiagnostics.push({
+							source: 'media',
+							code: 'BATCH_FILE_LIMIT_EXCEEDED',
+							severity: 'blocking',
+							message: `Including this note exceeds the ${MAX_BATCH_TOTAL_FILES} total files per batch limit.`,
+						});
+						markBatchLocalBlocked(entry);
+						continue;
+					}
+					if (runningMediaBytes + addedMediaBytes > MAX_BATCH_TOTAL_MEDIA_BYTES) {
+						entry.batchLocalDiagnostics.push({
+							source: 'media',
+							code: 'BATCH_MEDIA_LIMIT_EXCEEDED',
+							severity: 'blocking',
+							message: `Including this note exceeds the ${MAX_BATCH_TOTAL_MEDIA_BYTES} byte batch media limit.`,
+						});
+						markBatchLocalBlocked(entry);
+						continue;
+					}
+					survivingNoteCount += 1;
+					runningMediaBytes += addedMediaBytes;
+					for (const asset of newAssets) {
+						passIncludedAssets.add(asset.targetRepoPath);
+					}
+				}
+
+				// Cross-note migration path collision check (swap / chain / duplicate / asset / dir-prefix)
+				const migratingSurvivors = activeLocal.filter(
+					(entry): entry is BatchWorkEntry & {
+						readonly targetNotePath: PosixRelativePath;
+						readonly slug: string;
+						readonly snapshot: PublishSnapshot;
+						readonly processedContent: ProcessedContentResult;
+						readonly existingRecord: PublicationIndexRecordV2;
+					} => (
+						!entry.localBlocked
+						&& entry.processedContent !== null
+						&& entry.existingRecord !== null
+						&& entry.processedContent.migration !== null
+					),
+				);
+				const passClaimedOldByOtherPendingSet = new Set<string>();
+				if (migratingSurvivors.length > 0) {
+					const survivingOwners = activeLocal.filter((entry) => !entry.localBlocked);
+					const targetAndAssetLowerOwners = new Map<string, BatchWorkEntry[]>();
+					const targetAndAssetDirPrefixes = new Map<string, BatchWorkEntry[]>();
+					const addOwner = (map: Map<string, BatchWorkEntry[]>, key: string, owner: BatchWorkEntry): void => {
+						const list = map.get(key);
+						if (list) {
+							if (!list.includes(owner)) {
+								list.push(owner);
+							}
+						} else {
+							map.set(key, [owner]);
+						}
+					};
+
+					for (const owner of survivingOwners) {
+						const tLower = owner.targetNotePath.normalize('NFC').toLowerCase();
+						addOwner(targetAndAssetLowerOwners, tLower, owner);
+						const segs = tLower.split('/');
+						for (let i = 1; i < segs.length; i += 1) {
+							addOwner(targetAndAssetDirPrefixes, segs.slice(0, i).join('/'), owner);
+						}
+						for (const asset of owner.processedAssets) {
+							const aLower = asset.targetRepoPath.normalize('NFC').toLowerCase();
+							addOwner(targetAndAssetLowerOwners, aLower, owner);
+							const aSegs = aLower.split('/');
+							for (let i = 1; i < aSegs.length; i += 1) {
+								addOwner(targetAndAssetDirPrefixes, aSegs.slice(0, i).join('/'), owner);
+							}
+						}
+					}
+
+					const oldPathLowerOwners = new Map<string, BatchWorkEntry[]>();
+					for (const migEntry of migratingSurvivors) {
+						const oldPath = migEntry.existingRecord.remotePath;
+						const oldLower = oldPath.normalize('NFC').toLowerCase();
+						addOwner(oldPathLowerOwners, oldLower, migEntry);
+
+						const writeOwners = targetAndAssetLowerOwners.get(oldLower) ?? [];
+						const prefixOwners = targetAndAssetDirPrefixes.get(oldLower) ?? [];
+						const oldSegs = oldLower.split('/');
+						const oldAncestors: BatchWorkEntry[] = [];
+						for (let i = 1; i < oldSegs.length; i += 1) {
+							const anc = oldSegs.slice(0, i).join('/');
+							for (const o of targetAndAssetLowerOwners.get(anc) ?? []) {
+								if (!oldAncestors.includes(o)) {
+									oldAncestors.push(o);
+								}
+							}
+						}
+						const collidingWithOld = [...writeOwners, ...prefixOwners, ...oldAncestors];
+						if (collidingWithOld.length > 0) {
+							const msg = `Migration source path "${stripBidiAndControlChars(oldPath)}" collides with another target note, asset, or directory prefix in this batch.`;
+							migEntry.batchLocalDiagnostics.push({
+								source: 'content',
+								code: 'BATCH_MIGRATION_PATH_COLLISION',
+								severity: 'blocking',
+								message: msg,
+							});
+							markBatchLocalBlocked(migEntry);
+							for (const other of collidingWithOld) {
+								if (other !== migEntry) {
+									other.batchLocalDiagnostics.push({
+										source: 'content',
+										code: 'BATCH_MIGRATION_PATH_COLLISION',
+										severity: 'blocking',
+										message: msg,
+									});
+									markBatchLocalBlocked(other);
+								}
+							}
+						}
+					}
+
+					for (const [oldLower, owners] of oldPathLowerOwners.entries()) {
+						if (owners.length > 1) {
+							const msg = `Multiple notes in this batch migrate from the same remote path "${stripBidiAndControlChars(oldLower)}".`;
+							for (const owner of owners) {
+								owner.batchLocalDiagnostics.push({
+									source: 'content',
+									code: 'BATCH_MIGRATION_PATH_COLLISION',
+									severity: 'blocking',
+									message: msg,
+								});
+								markBatchLocalBlocked(owner);
+							}
+						}
+					}
+
+					// Cross-record claim check across the full local index
+					const allRecords = Object.values(batchIndexRecords);
+					for (const migEntry of migratingSurvivors) {
+						if (migEntry.localBlocked) {
+							continue;
+						}
+						const newLower = migEntry.targetNotePath.normalize('NFC').toLowerCase();
+						const oldLower = migEntry.existingRecord.remotePath.normalize('NFC').toLowerCase();
+						for (const other of allRecords) {
+							if (
+								other.profileId !== profile.profileId
+								|| other.targetRepo !== profile.targetRepo
+								|| other.targetBranch !== profile.targetBranch
+								|| other.localPath === migEntry.localPath
+							) {
+								continue;
+							}
+							const otherIsActive = other.lastMergedBlobSha !== null
+								|| other.lastPrNumber !== null
+								|| other.pendingPublish !== undefined;
+							const otherRemoteLower = other.remotePath.normalize('NFC').toLowerCase();
+							const otherPendingTargetLower = other.pendingMigration?.targetRemotePath.normalize('NFC').toLowerCase();
+							const otherPendingPublishLower = other.pendingPublish?.remotePath.normalize('NFC').toLowerCase();
+							if (
+								(otherIsActive && otherRemoteLower === newLower)
+								|| otherPendingTargetLower === newLower
+								|| otherPendingPublishLower === newLower
+							) {
+								migEntry.batchLocalDiagnostics.push({
+									source: 'sync',
+									code: 'MIGRATION_TARGET_CLAIMED_BY_OTHER_NOTE',
+									severity: 'blocking',
+									message: `Target path "${stripBidiAndControlChars(migEntry.targetNotePath)}" is already tracked or pending for another note ("${stripBidiAndControlChars(other.localPath)}").`,
+								});
+								markBatchLocalBlocked(migEntry);
+								break;
+							}
+							if (otherPendingTargetLower === oldLower || otherPendingPublishLower === oldLower) {
+								passClaimedOldByOtherPendingSet.add(migEntry.localPath);
+							}
+						}
+					}
+				}
+
+				includedAssetPaths = passIncludedAssets;
+				claimedOldByOtherPendingSet = passClaimedOldByOtherPendingSet;
+
+				if (droppedThisPass === 0) {
+					phase1Converged = true;
+					break;
+				}
+			}
+
+			if (!phase1Converged) {
+				return this.emitBatch({
+					kind: 'error',
+					summary: 'Batch cross-note link resolution did not converge within the allowed passes.',
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: false,
+				});
+			}
+
+			// Single remote sync pass over surviving S_local notes.
+			const syncCandidates = entries.filter(
+				(entry): entry is BatchWorkEntry & { readonly targetNotePath: PosixRelativePath; readonly processedContent: ProcessedContentResult } => (
+					!entry.localBlocked && entry.targetNotePath !== null && entry.processedContent !== null
+				),
+			);
+
+			let baseCommitSha: GitCommitSha1 | null = null;
+			let baseTreeSha: GitCommitSha1 | null = null;
+			let isEmptyRepository = false;
+			const remoteSyncByLocal = new Map<string, {
+				readonly remoteSync: RemoteSyncStatus;
+				readonly openPrAdvisory: boolean;
+				readonly blockedByOpenPr: boolean;
+				readonly migration?: RemoteMigrationOldFileStatus;
+			}>();
+			const remoteLowerToCanonical = new Map<string, string>();
+
+			if (syncCandidates.length > 0) {
+				const syncInputs: BatchNoteSyncInput[] = syncCandidates.map((entry) => ({
+					localPath: entry.localPath,
+					targetNotePath: entry.targetNotePath,
+					existingRecord: entry.existingRecord,
+					expectedNoteBlobSha: entry.processedContent.noteGitBlobSha1,
+					...(entry.processedContent.migration !== null
+						? { oldRemotePath: entry.processedContent.migration.oldRemotePath }
+						: {}),
+				}));
+				const uniqueCandidateAssetPaths = Array.from(includedAssetPaths).sort((left, right) => (
+					left < right ? -1 : left > right ? 1 : 0
+				));
+
+				if (this.deps.gitProvider.checkRemoteSyncStatusBatch === undefined) {
+					return this.emitBatch({
+						kind: 'error',
+						summary: 'The active Git provider does not support batch remote sync checks.',
+						unchangedMessage: 'No repository files or publication records were modified.',
+						retryable: false,
+					});
+				}
+				const batchSync = await this.deps.gitProvider.checkRemoteSyncStatusBatch(
+					profile,
+					token,
+					syncInputs,
+					uniqueCandidateAssetPaths,
+				);
+				baseCommitSha = batchSync.baseCommitSha;
+				baseTreeSha = batchSync.baseTreeSha;
+				isEmptyRepository = batchSync.isEmptyRepository;
+				for (const repoPath of batchSync.remoteTreeBlobs.keys()) {
+					const lower = repoPath.normalize('NFC').toLowerCase();
+					if (!remoteLowerToCanonical.has(lower)) {
+						remoteLowerToCanonical.set(lower, repoPath);
+					}
+				}
+				for (const noteRes of batchSync.notes) {
+					remoteSyncByLocal.set(noteRes.localPath, {
+						remoteSync: noteRes.remoteSync,
+						openPrAdvisory: noteRes.openPrAdvisory,
+						blockedByOpenPr: noteRes.blockedByOpenPr,
+						...(noteRes.migration !== undefined ? { migration: noteRes.migration } : {}),
+					});
+				}
+			}
+
+			let baselineRefreshed = false;
+			const updatedIndexRecords: Record<string, PublicationIndexRecordV2> = { ...batchIndexRecords };
+
+			for (const entry of entries) {
+				const syncData = remoteSyncByLocal.get(entry.localPath);
+				const remoteSync: RemoteSyncStatus | null = syncData?.remoteSync ?? null;
+				entry.remoteSync = remoteSync;
+				let syncAdvisory: string | null = null;
+				let openPrAdvisory: string | null = null;
+				let conflictReason: string | null = null;
+				let classification: BatchNoteClassification = 'blocked';
+				let remoteBlocked = false;
+				let effectiveRecord = entry.existingRecord;
+
+				if (remoteSync && 'recoveredBaseline' in remoteSync && remoteSync.recoveredBaseline !== undefined) {
+					const rb = remoteSync.recoveredBaseline;
+					const priorPendingMigration = effectiveRecord?.pendingMigration;
+					const priorRemotePath = effectiveRecord?.remotePath;
+					let migrationAdvisorySuffix = '';
+					let migrationHistoryFields: {
+						readonly remotePath: PosixRelativePath;
+						readonly migratedFromRemotePath?: PosixRelativePath;
+						readonly oldPathDisposition?: OldPathDisposition;
+						readonly oldPathDeleted?: boolean;
+					} = { remotePath: rb.updatedRecord.remotePath };
+					if (rb.kind === 'pr-merged' && priorPendingMigration !== undefined && priorRemotePath !== undefined) {
+						const oldPathDeleted = priorPendingMigration.oldPathDisposition === 'delete-old'
+							&& rb.oldPathCheckAmbiguous !== true
+							&& rb.verifiedOldPathDeleted === true;
+						migrationHistoryFields = {
+							remotePath: priorPendingMigration.targetRemotePath,
+							migratedFromRemotePath: priorRemotePath,
+							oldPathDisposition: priorPendingMigration.oldPathDisposition,
+							oldPathDeleted,
+						};
+						if (priorPendingMigration.oldPathDisposition === 'delete-old' && !oldPathDeleted) {
+							migrationAdvisorySuffix = rb.oldPathCheckAmbiguous === true
+								? ` Deletion status for "${stripBidiAndControlChars(priorRemotePath)}" could not be verified automatically; check GitHub manually.`
+								: ` Old remote file "${stripBidiAndControlChars(priorRemotePath)}" is still present on GitHub; review or remove it manually.`;
+						}
+					}
+					const historyEntry: PublicationHistoryEntryV2 = rb.kind === 'pr-merged'
+						? {
+							entryId: this.nextHistoryEntryId(rb.updatedRecord.history),
+							kind: 'pr-merged',
+							source: 'sync-check',
+							recordedAt: rb.updatedRecord.updatedAt,
+							targetRepo: rb.updatedRecord.targetRepo,
+							targetBranch: rb.updatedRecord.targetBranch,
+							remotePath: migrationHistoryFields.remotePath,
+							commitSha: rb.mergedCommitSha,
+							blobSha: rb.promotedMergedBlobSha,
+							snapshotHash: null,
+							prNumber: rb.prNumber,
+							prBranch: rb.prBranch,
+							intentId: null,
+							postMergeDrift: rb.postMergeDrift,
+							submittedMismatch: rb.submittedMismatch,
+							...(migrationHistoryFields.migratedFromRemotePath !== undefined
+								? {
+									migratedFromRemotePath: migrationHistoryFields.migratedFromRemotePath,
+									oldPathDisposition: migrationHistoryFields.oldPathDisposition,
+									oldPathDeleted: migrationHistoryFields.oldPathDeleted,
+								}
+								: {}),
+						}
+						: {
+							entryId: this.nextHistoryEntryId(rb.updatedRecord.history),
+							kind: 'pr-closed',
+							source: 'sync-check',
+							recordedAt: rb.updatedRecord.updatedAt,
+							targetRepo: rb.updatedRecord.targetRepo,
+							targetBranch: rb.updatedRecord.targetBranch,
+							remotePath: priorPendingMigration?.targetRemotePath ?? rb.updatedRecord.remotePath,
+							commitSha: rb.prHeadSha,
+							blobSha: null,
+							snapshotHash: null,
+							prNumber: rb.prNumber,
+							prBranch: rb.prBranch,
+							intentId: null,
+							...(priorPendingMigration !== undefined && priorRemotePath !== undefined
+								? {
+									migratedFromRemotePath: priorRemotePath,
+									oldPathDisposition: priorPendingMigration.oldPathDisposition,
+									oldPathDeleted: false,
+								}
+								: {}),
+						};
+					const recordWithHistory: PublicationIndexRecordV2 = {
+						...rb.updatedRecord,
+						history: appendHistoryEntry(rb.updatedRecord.history, historyEntry),
+					};
+					await this.deps.indexService.upsertRecord(recordWithHistory);
+					effectiveRecord = recordWithHistory;
+					entry.existingRecord = recordWithHistory;
+					updatedIndexRecords[indexRecordKey(recordWithHistory.localPath, recordWithHistory.profileId)] = recordWithHistory;
+					baselineRefreshed = true;
+					syncAdvisory = `${rb.advisoryMessage}${migrationAdvisorySuffix}`;
+					entry.syncDiagnostics.push({
+						source: 'sync',
+						code: rb.kind === 'pr-merged' ? 'PR_MERGED_BASELINE_UPDATED' : 'PR_CLOSED_TRACKING_CLEARED',
+						severity: 'advisory',
+						message: syncAdvisory,
+					});
+				}
+
+				const isStillMigrating = effectiveRecord !== null
+					&& entry.targetNotePath !== null
+					&& effectiveRecord.remotePath !== entry.targetNotePath;
+				let preparedMigration: PreparedPathMigration | null = null;
+				if (isStillMigrating && effectiveRecord !== null && entry.targetNotePath !== null) {
+					const oldRemotePath = effectiveRecord.remotePath;
+					const newRemotePath = entry.targetNotePath;
+					const syncMigration = syncData?.migration
+						?? (remoteSync && 'migration' in remoteSync ? remoteSync.migration : undefined);
+					const oldFileStatus: RemoteMigrationOldFileStatus = syncMigration ?? {
+						oldRemotePath,
+						status: isSafeDeletableMarkdownPath(oldRemotePath, profile.contentDir)
+							? 'missing'
+							: 'outside-content-dir',
+						remoteBlobSha: null,
+						expectedBaselineBlobSha: effectiveRecord.lastMergedBlobSha,
+						mode: null,
+					};
+					preparedMigration = buildPreparedPathMigration({
+						oldRemotePath,
+						newRemotePath,
+						oldFileStatus,
+						contentDir: profile.contentDir,
+						claimedByOtherPending: claimedOldByOtherPendingSet.has(entry.localPath),
+						exceedsFileCap: false,
+					});
+				}
+				entry.preparedMigration = preparedMigration;
+
+				if (!entry.localBlocked && entry.processedContent !== null && remoteSync !== null) {
+					if (remoteSync.kind === 'reconciliation-required') {
+						entry.syncDiagnostics.push({
+							source: 'sync',
+							code: 'PENDING_PUBLISH_UNRESOLVED',
+							severity: 'blocking',
+							message: remoteSync.reason,
+						});
+						classification = 'blocked';
+						remoteBlocked = true;
+					} else if (remoteSync.kind === 'empty-repository' && profile.publishMode === 'pr') {
+						entry.syncDiagnostics.push({
+							source: 'sync',
+							code: 'EMPTY_REPOSITORY_PR_UNSUPPORTED',
+							severity: 'blocking',
+							message: 'Target branch does not exist on GitHub yet. Create an initial commit on GitHub or switch to direct commit mode.',
+						});
+						classification = 'blocked';
+						remoteBlocked = true;
+					} else if (syncData?.blockedByOpenPr === true) {
+						entry.syncDiagnostics.push({
+							source: 'sync',
+							code: 'EXISTING_OPEN_PR_IN_BATCH',
+							severity: 'blocking',
+							message: 'This note already has an open pull request; merge, close, or update it individually before batch PR publishing.',
+						});
+						classification = 'blocked';
+						remoteBlocked = true;
+					} else {
+						if (syncData?.openPrAdvisory === true && remoteSync.kind === 'ready-direct' && remoteSync.openPrAdvisory) {
+							openPrAdvisory = remoteSync.openPrAdvisory;
+							entry.syncDiagnostics.push({
+								source: 'sync',
+								code: 'OPEN_PR_ADVISORY',
+								severity: 'advisory',
+								message: remoteSync.openPrAdvisory,
+							});
+						}
+
+						const treeMatch = evaluateRemoteTreeMatch(
+							remoteSync,
+							entry.processedContent.noteGitBlobSha1,
+							entry.processedAssets,
+						);
+						if (treeMatch.assetCollisions.length > 0) {
+							for (const collision of treeMatch.assetCollisions) {
+								entry.syncDiagnostics.push({
+									source: 'sync',
+									code: 'ASSET_COLLISION',
+									severity: 'blocking',
+									vaultPath: collision.sourceVaultPath,
+									message: `Asset target path "${collision.targetRepoPath}" already exists on GitHub with different blob content (${collision.remoteBlobSha.slice(0, 8)}).`,
+								});
+							}
+							classification = 'blocked';
+							remoteBlocked = true;
+						} else {
+							let assetCaseBlocked = false;
+							for (const asset of entry.processedAssets) {
+								const canonical = remoteLowerToCanonical.get(asset.targetRepoPath.normalize('NFC').toLowerCase());
+								if (canonical !== undefined && canonical !== asset.targetRepoPath) {
+									entry.syncDiagnostics.push({
+										source: 'sync',
+										code: 'ASSET_COLLISION',
+										severity: 'blocking',
+										vaultPath: asset.sourceVaultPath,
+										message: `Asset target path "${asset.targetRepoPath}" collides case-insensitively with remote path "${canonical}".`,
+									});
+									assetCaseBlocked = true;
+								}
+							}
+							if (assetCaseBlocked) {
+								classification = 'blocked';
+								remoteBlocked = true;
+							} else if (remoteSync.kind === 'conflict') {
+								conflictReason = formatConflictExplanation(remoteSync.conflictReason);
+								if (
+									remoteSync.conflictReason !== undefined
+									&& AMBIGUOUS_BATCH_CONFLICT_REASONS.has(remoteSync.conflictReason)
+								) {
+									entry.syncDiagnostics.push({
+										source: 'sync',
+										code: remoteSync.conflictReason,
+										severity: 'blocking',
+										message: conflictReason,
+									});
+									classification = 'blocked';
+									remoteBlocked = true;
+								} else {
+									classification = 'conflict';
+								}
+							} else if (treeMatch.isNoOp && preparedMigration === null) {
+								classification = 'unchanged';
+							} else {
+								classification = 'ready';
+								entry.reusableAssetPaths = [...treeMatch.matchedAssetPaths];
+							}
+						}
+					}
+				}
+
+				entry.remoteBlocked = remoteBlocked;
+				entry.initialClassification = classification;
+				entry.conflictReason = conflictReason;
+				entry.openPrAdvisory = openPrAdvisory;
+				entry.syncAdvisory = syncAdvisory;
+			}
+
+			// Refresh baseEligibleEntries and basePublishedSlugMap after any recoveredBaseline upsert.
+			if (baselineRefreshed) {
+				batchIndexRecords = updatedIndexRecords;
+				baseEligibleEntries = computeBaseEligibleEntries(batchIndexRecords);
+				basePublishedSlugMap = buildPublishedSlugMapFromEntries(profile, baseEligibleEntries);
+			}
+
+			// Phase 2: Post-sync monotone fixed-point loop (pure in-memory, zero extra HTTP or media calls).
+			const sPostSet = new Set<PosixRelativePath>();
+			for (const entry of syncCandidates) {
+				if (entry.remoteBlocked || entry.initialClassification === 'conflict') {
+					continue;
+				}
+				if (
+					entry.initialClassification === 'unchanged'
+					&& (entry.existingRecord?.lastMergedBlobSha ?? null) === null
+				) {
+					continue;
+				}
+				sPostSet.add(entry.localPath);
+			}
+			const phase2DroppedLocalPaths = new Set<PosixRelativePath>();
+			const needsPhase2 = sPostSet.size !== syncCandidates.length || baselineRefreshed;
+
+			if (!needsPhase2) {
+				for (const entry of syncCandidates) {
+					if (sPostSet.has(entry.localPath)) {
+						entry.finalClassification = entry.initialClassification;
+					}
+				}
+			} else {
+				let phase2Converged = false;
+				for (let iter = 0; iter <= MAX_BATCH_NOTES; iter += 1) {
+					if (this.batchPreflightCancelled) {
+						return this.emitBatch({ kind: 'idle' });
+					}
+					const activePost = entries.filter(
+						(entry): entry is BatchWorkEntry & {
+							readonly targetNotePath: PosixRelativePath;
+							readonly slug: string;
+							readonly snapshot: PublishSnapshot;
+							readonly remoteSync: RemoteSyncStatus;
+						} => (
+							sPostSet.has(entry.localPath)
+							&& entry.targetNotePath !== null
+							&& entry.slug !== null
+							&& entry.snapshot !== null
+							&& entry.remoteSync !== null
+						),
+					);
+					const plannedPost = activePost.map((entry) => ({
+						localPath: entry.localPath,
+						targetPath: entry.targetNotePath,
+						slug: entry.slug,
+					}));
+					const effectiveSlugMap = this.resolveBatchSlugMap(
+						profile,
+						basePublishedSlugMap,
+						plannedPost,
+						baseEligibleEntries,
+					);
+					finalEffectiveSlugMap = effectiveSlugMap;
+					const telemetry = buildTelemetryContext(activePost, baseEligibleEntries);
+
+					let droppedThisPass = 0;
+					for (const entry of activePost) {
+						if (this.batchPreflightCancelled) {
+							return this.emitBatch({ kind: 'idle' });
+						}
+						entry.phase2BatchDiagnostics = [];
+						await processEntryWithSlugMap(entry, effectiveSlugMap, telemetry);
+						if (entry.contentDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required')) {
+							sPostSet.delete(entry.localPath);
+							phase2DroppedLocalPaths.add(entry.localPath);
+							droppedThisPass += 1;
+						}
+					}
+
+					// Re-check total Markdown byte ceiling fresh on Phase 2 survivors.
+					let runningMarkdownBytes = 0;
+					for (const entry of activePost) {
+						if (!sPostSet.has(entry.localPath)) {
+							continue;
+						}
+						if (runningMarkdownBytes + entry.derivedBytes > MAX_BATCH_TOTAL_MARKDOWN_BYTES) {
+							entry.phase2BatchDiagnostics.push({
+								source: 'content',
+								code: 'BATCH_MARKDOWN_LIMIT_EXCEEDED',
+								severity: 'blocking',
+								message: `Including this note exceeds the ${MAX_BATCH_TOTAL_MARKDOWN_BYTES} byte batch Markdown limit.`,
+							});
+							sPostSet.delete(entry.localPath);
+							phase2DroppedLocalPaths.add(entry.localPath);
+							droppedThisPass += 1;
+						} else {
+							runningMarkdownBytes += entry.derivedBytes;
+						}
+					}
+
+					// Re-evaluate remote tree match (ready <-> unchanged) in memory.
+					for (const entry of activePost) {
+						if (!sPostSet.has(entry.localPath) || entry.processedContent === null) {
+							continue;
+						}
+						const treeMatch = evaluateRemoteTreeMatch(
+							entry.remoteSync,
+							entry.processedContent.noteGitBlobSha1,
+							entry.processedAssets,
+						);
+						if (treeMatch.assetCollisions.length > 0) {
+							for (const collision of treeMatch.assetCollisions) {
+								entry.phase2BatchDiagnostics.push({
+									source: 'sync',
+									code: 'ASSET_COLLISION',
+									severity: 'blocking',
+									vaultPath: collision.sourceVaultPath,
+									message: `Asset target path "${collision.targetRepoPath}" already exists on GitHub with different blob content (${collision.remoteBlobSha.slice(0, 8)}).`,
+								});
+							}
+							sPostSet.delete(entry.localPath);
+							phase2DroppedLocalPaths.add(entry.localPath);
+							droppedThisPass += 1;
+						} else if (treeMatch.isNoOp && entry.preparedMigration === null) {
+							entry.finalClassification = 'unchanged';
+							entry.reusableAssetPaths = [];
+						} else {
+							entry.finalClassification = 'ready';
+							entry.reusableAssetPaths = [...treeMatch.matchedAssetPaths];
+						}
+					}
+
+					if (droppedThisPass === 0) {
+						phase2Converged = true;
+						break;
+					}
+				}
+
+				if (!phase2Converged) {
+					return this.emitBatch({
+						kind: 'error',
+						summary: 'Post-sync batch cross-note link resolution did not converge within the allowed passes.',
+						unchangedMessage: 'No repository files or publication records were modified.',
+						retryable: false,
+					});
+				}
+			}
+
+			// Terminal Conflict Re-Process Pass: compile conflict notes against final effectiveSlugMap(S_post).
+			const finalPostEntries = entries.filter((entry) => sPostSet.has(entry.localPath));
+			const finalTelemetry = buildTelemetryContext(finalPostEntries, baseEligibleEntries);
+			for (const entry of entries) {
+				if (
+					entry.initialClassification !== 'conflict'
+					|| entry.localBlocked
+					|| entry.remoteBlocked
+					|| entry.snapshot === null
+				) {
+					continue;
+				}
+				await processEntryWithSlugMap(entry, finalEffectiveSlugMap, finalTelemetry);
+				if (entry.contentDiagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required')) {
+					entry.demotedFromConflict = true;
+					entry.conflictReason = null;
+				}
+			}
+
+			const preparedNotes: BatchPreparedNote[] = [];
+			const batchAdvisories: PreflightDiagnosticItem[] = [];
+
+			for (const entry of entries) {
+				const classification: BatchNoteClassification = (
+					entry.localBlocked
+					|| entry.remoteBlocked
+					|| phase2DroppedLocalPaths.has(entry.localPath)
+					|| entry.demotedFromConflict
+				)
+					? 'blocked'
+					: entry.initialClassification === 'conflict'
+						? 'conflict'
+						: (entry.finalClassification ?? entry.initialClassification);
+
+				const blockedByExcludedBatchLink = classification === 'blocked'
+					&& entry.contentDiagnostics.some((diag) => {
+						if (diag.code !== 'PRIVATE_WIKILINK' || !diag.refId) {
+							return false;
+						}
+						const noteTarget = extractWikilinkNoteTarget(diag.refId);
+						if (noteTarget.length === 0 || hasBidiOrInvisibleChar(noteTarget)) {
+							return false;
+						}
+						const matches = initialCandidateTargetIndex.get(normSlugLookupKey(noteTarget));
+						return matches !== undefined && matches.some((lp) => !sPostSet.has(lp));
+					});
+
+				const diagnostics: PreflightDiagnosticItem[] = [
+					...entry.baseDiagnostics,
+					...entry.contentDiagnostics,
+					...entry.batchLocalDiagnostics,
+					...entry.phase2BatchDiagnostics,
+					...entry.syncDiagnostics,
+				];
+				if (
+					(classification === 'ready' || classification === 'conflict')
+					&& entry.openPrAdvisory !== null
+				) {
+					batchAdvisories.push({
+						source: 'sync',
+						code: 'OPEN_PR_ADVISORY',
+						severity: 'advisory',
+						message: entry.openPrAdvisory,
+					});
+				}
+
+				preparedNotes.push({
+					localPath: entry.localPath,
+					targetNotePath: entry.targetNotePath,
+					slug: entry.slug,
+					classification,
+					snapshot: entry.snapshot,
+					processedContent: entry.processedContent,
+					processedAssets: entry.processedAssets,
+					reusableAssetPaths: classification === 'ready' ? entry.reusableAssetPaths : [],
+					deduplicatedAssetPaths: entry.deduplicatedAssetPaths,
+					existingRecord: entry.existingRecord,
+					remoteSync: entry.remoteSync,
+					conflictReason: entry.conflictReason,
+					explicitOverwriteAcked: false,
+					openPrAdvisory: entry.openPrAdvisory,
+					syncAdvisory: entry.syncAdvisory,
+					diagnostics,
+					rawBytes: entry.rawBytes,
+					derivedBytes: entry.derivedBytes,
+					migration: entry.preparedMigration,
+					intraBatchLinkCount: classification === 'blocked' ? 0 : entry.intraBatchLinkCount,
+					blockedByExcludedBatchLink,
+					...(
+						(classification === 'ready' || classification === 'conflict')
+						&& entry.resolvedLegacyBaseLocalPaths.length > 0
+							? { resolvedLegacyBaseLocalPaths: entry.resolvedLegacyBaseLocalPaths }
+							: {}
+					),
+				});
+			}
+
+			const eligibleWriteNotes = preparedNotes.filter(
+				(note) => note.classification === 'ready' || note.classification === 'conflict',
+			);
+			const batchWriteFileCount = eligibleWriteNotes.length + collectUniqueBatchAssets(eligibleWriteNotes).length;
+			const batchExceedsFileCapForDelete = batchWriteFileCount + 1 > MAX_BATCH_TOTAL_FILES;
+			const finalizedPreparedNotes: BatchPreparedNote[] = batchExceedsFileCapForDelete
+				? preparedNotes.map((note) => {
+					if (note.migration === null) {
+						return note;
+					}
+					return {
+						...note,
+						migration: buildPreparedPathMigration({
+							oldRemotePath: note.migration.oldRemotePath,
+							newRemotePath: note.migration.newRemotePath,
+							oldFileStatus: note.migration.oldFileStatus,
+							contentDir: profile.contentDir,
+							claimedByOtherPending: claimedOldByOtherPendingSet.has(note.localPath),
+							exceedsFileCap: true,
+						}),
+					};
+				})
+				: preparedNotes;
+
+			const liveProfileAfterPrepare = await this.deps.siteProfileService.getActiveProfile();
+			if (liveProfileAfterPrepare === null || !profilesMatchForPublish(liveProfileAfterPrepare, profile)) {
+				return this.emitBatch({
+					kind: 'error',
+					summary: 'Active site profile changed while preparing the batch. Prepare the batch again.',
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
+
+			const readyNotes = finalizedPreparedNotes.filter((note) => note.classification === 'ready');
+			const stats = computeBatchAssetStats(readyNotes, true);
+			const summary: BatchPreparedSummary = {
+				totalSelected: finalizedPreparedNotes.length,
+				readyCount: readyNotes.length,
+				conflictCount: finalizedPreparedNotes.filter((note) => note.classification === 'conflict').length,
+				unchangedCount: finalizedPreparedNotes.filter((note) => note.classification === 'unchanged').length,
+				blockedCount: finalizedPreparedNotes.filter((note) => note.classification === 'blocked').length,
+				totalAssetPaths: stats.totalAssetPaths,
+				uploadAssetBlobs: stats.uploadAssetBlobs,
+				reusableRemoteBlobs: stats.reusableRemoteBlobs,
+				deduplicatedWithinBatch: stats.deduplicatedWithinBatch,
+				totalMarkdownBytes: stats.totalMarkdownBytes,
+				totalMediaBytes: stats.totalMediaBytes,
+				estimatedUploadBytes: stats.uploadBytes,
+				rotatedImageCount: Math.min(rotatedImageCount, MAX_BATCH_ROTATED_IMAGES),
+			};
+
+			const review: BatchPreparedReview = {
+				profile,
+				baseCommitSha,
+				baseTreeSha,
+				isEmptyRepository,
+				notes: finalizedPreparedNotes,
+				summary,
+				advisories: batchAdvisories,
+				baseSlugMapSnapshot: new Map(basePublishedSlugMap),
+			};
+
+			return this.emitBatch({
+				kind: 'review-ready',
+				review,
+			});
+		} catch (error: unknown) {
+			if (error instanceof IndexCorruptedError) {
+				return this.emitBatch({
+					kind: 'index-corrupted',
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: null,
+				});
+			}
+			return this.emitBatch({
+				kind: 'error',
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+	}
+
+	public requestBatchConfirmation(
+		includedConflictPaths: readonly PosixRelativePath[],
+		deleteOldLocalPaths: readonly PosixRelativePath[] = [],
+	): Promise<BatchConfirmationSummary> {
+		return this.enqueue(() => this.requestBatchConfirmationInternal(includedConflictPaths, deleteOldLocalPaths));
+	}
+
+	private async requestBatchConfirmationInternal(
+		includedConflictPaths: readonly PosixRelativePath[],
+		deleteOldLocalPaths: readonly PosixRelativePath[] = [],
+	): Promise<BatchConfirmationSummary> {
+		if (this.batchState.kind !== 'review-ready') {
+			throw new Error('Batch confirmation requires a completed review-ready state.');
+		}
+		const rawDeleteOldLocalPaths: unknown = deleteOldLocalPaths;
+		if (!Array.isArray(rawDeleteOldLocalPaths)) {
+			throw new TypeError('deleteOldLocalPaths must be an array.');
+		}
+		const { review } = this.batchState;
+		const includedConflictSet = new Set<string>(includedConflictPaths);
+		const notesToPublish: BatchPreparedNote[] = [];
+		const verifiedIncludedConflicts: PosixRelativePath[] = [];
+		const skippedNotes: BatchPreparedNote[] = [];
+
+		for (const note of review.notes) {
+			if (note.classification === 'ready') {
+				notesToPublish.push(note);
+			} else if (note.classification === 'conflict' && includedConflictSet.has(note.localPath)) {
+				notesToPublish.push(note);
+				verifiedIncludedConflicts.push(note.localPath);
+			} else {
+				skippedNotes.push(note);
+			}
+		}
+
+		if (notesToPublish.length === 0) {
+			throw new Error('Select at least one ready or conflict note to confirm batch publication.');
+		}
+		if (notesToPublish.length > MAX_BATCH_NOTES) {
+			throw new Error(`Batch cannot exceed ${MAX_BATCH_NOTES} notes.`);
+		}
+
+		let totalMarkdownBytes = 0;
+		for (const note of notesToPublish) {
+			if (note.diagnostics.some((d) => d.severity === 'blocking' || d.severity === 'decision-required')) {
+				throw new Error(`Cannot confirm batch note "${stripBidiAndControlChars(note.localPath)}" because blocking or decision-required diagnostics remain.`);
+			}
+			if (note.derivedBytes > MAX_BATCH_NOTE_BYTES) {
+				throw new Error(`Note "${stripBidiAndControlChars(note.localPath)}" exceeds the ${MAX_BATCH_NOTE_BYTES} byte batch note size limit.`);
+			}
+			totalMarkdownBytes += note.derivedBytes;
+		}
+		if (totalMarkdownBytes > MAX_BATCH_TOTAL_MARKDOWN_BYTES) {
+			throw new Error(
+				`Batch Markdown payload (${totalMarkdownBytes} bytes) exceeds the ${MAX_BATCH_TOTAL_MARKDOWN_BYTES} byte limit.`,
+			);
+		}
+
+		const notesToPublishByLocal = new Map<string, BatchPreparedNote>();
+		for (const note of notesToPublish) {
+			notesToPublishByLocal.set(note.localPath, note);
+		}
+		const deleteOldLocalSet = new Set<string>();
+		const deleteEntries: RemotePathDeletionEntry[] = [];
+		const deletePins: PublishConfirmationDeletePin[] = [];
+		const filesToDelete: PosixRelativePath[] = [];
+		for (const localPath of deleteOldLocalPaths) {
+			if (typeof localPath !== 'string' || deleteOldLocalSet.has(localPath)) {
+				throw new Error('Duplicate or invalid deleteOldLocalPaths entry.');
+			}
+			const note = notesToPublishByLocal.get(localPath);
+			if (!note) {
+				throw new Error(`Cannot delete old remote file for "${stripBidiAndControlChars(localPath)}" because that note is not included in this batch.`);
+			}
+			if (note.migration === null) {
+				throw new Error(`Note "${stripBidiAndControlChars(localPath)}" does not have a pending remote path migration.`);
+			}
+			if (!note.migration.deleteOldEligible || note.migration.oldFileStatus.remoteBlobSha === null) {
+				throw new Error(
+					note.migration.deleteOldIneligibleReason
+						?? `Old remote file for "${stripBidiAndControlChars(localPath)}" is not eligible for automatic deletion.`,
+				);
+			}
+			if (note.classification === 'conflict') {
+				const hasDependent = notesToPublish.some(
+					(other) => other.resolvedLegacyBaseLocalPaths?.includes(note.localPath) === true,
+				);
+				if (hasDependent) {
+					throw new Error(
+						`Cannot delete old remote file "${stripBidiAndControlChars(note.migration.oldRemotePath)}" because another note in this batch still links to that URL; keep the old file or resolve the conflict and re-prepare the batch.`,
+					);
+				}
+			}
+			deleteOldLocalSet.add(localPath);
+			deleteEntries.push({
+				newRemotePath: note.migration.newRemotePath,
+				oldRemotePath: note.migration.oldRemotePath,
+				expectedOldRemoteBlobSha: note.migration.oldFileStatus.remoteBlobSha,
+			});
+			deletePins.push({
+				repoPath: note.migration.oldRemotePath,
+				expectedBlobSha1: note.migration.oldFileStatus.remoteBlobSha,
+			});
+			filesToDelete.push(note.migration.oldRemotePath);
+		}
+		filesToDelete.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+		const sortedDeletePins = sortDeletePins(deletePins);
+
+		const hasConflictOverwrite = verifiedIncludedConflicts.length > 0;
+		const uniqueAssets = collectUniqueBatchAssets(notesToPublish);
+		if (notesToPublish.length + uniqueAssets.length + deleteEntries.length > MAX_BATCH_TOTAL_FILES) {
+			throw new Error(`Batch cannot exceed ${MAX_BATCH_TOTAL_FILES} total files including deletions.`);
+		}
+
+		const stats = computeBatchAssetStats(notesToPublish, !hasConflictOverwrite);
+		if (stats.uploadBytes > MAX_BATCH_TOTAL_UPLOAD_BYTES) {
+			throw new Error(
+				`Batch upload payload (${stats.uploadBytes} bytes) exceeds the ${MAX_BATCH_TOTAL_UPLOAD_BYTES} byte limit.`,
+			);
+		}
+		if (stats.totalMediaBytes > MAX_BATCH_TOTAL_MEDIA_BYTES) {
+			throw new Error(
+				`Batch media payload (${stats.totalMediaBytes} bytes) exceeds the ${MAX_BATCH_TOTAL_MEDIA_BYTES} byte limit.`,
+			);
+		}
+
+		const liveProfile = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfile === null || !profilesMatchForPublish(liveProfile, review.profile)) {
+			throw new Error('Active site profile changed since batch preparation. Prepare the batch again.');
+		}
+
+		const hashInputs: BatchSnapshotHashNoteInput[] = [];
+		const artifactPins: PublishConfirmationArtifactPin[] = [];
+		const filesToWrite: PosixRelativePath[] = [];
+		const migratedNotes: Array<{
+			readonly localPath: PosixRelativePath;
+			readonly oldRemotePath: PosixRelativePath;
+			readonly newRemotePath: PosixRelativePath;
+			readonly oldPathDisposition: OldPathDisposition;
+			readonly expectedOldRemoteBlobSha: GitBlobSha1 | null;
+		}> = [];
+
+		for (const note of notesToPublish) {
+			if (!note.snapshot || !note.processedContent || !note.targetNotePath) {
+				throw new Error(`Prepared data missing for batch note "${note.localPath}".`);
+			}
+			const pinByVault = new Map<string, ContentSha256>();
+			for (const pin of note.snapshot.assets) {
+				pinByVault.set(pin.vaultPath, pin.assetSha256);
+			}
+			let noteMigrationInfo: RemoteMigrationPayloadInfo | undefined;
+			if (note.migration !== null) {
+				const shouldDeleteOld = deleteOldLocalSet.has(note.localPath);
+				const oldPathDisposition: OldPathDisposition = shouldDeleteOld ? 'delete-old' : 'keep-old';
+				const expectedOldRemoteBlobSha = shouldDeleteOld
+					? note.migration.oldFileStatus.remoteBlobSha
+					: null;
+				noteMigrationInfo = {
+					oldRemotePath: note.migration.oldRemotePath,
+					newRemotePath: note.migration.newRemotePath,
+					oldPathDisposition,
+					expectedOldRemoteBlobSha,
+				};
+				migratedNotes.push({
+					localPath: note.localPath,
+					oldRemotePath: note.migration.oldRemotePath,
+					newRemotePath: note.migration.newRemotePath,
+					oldPathDisposition,
+					expectedOldRemoteBlobSha,
+				});
+			}
+			hashInputs.push({
+				sourcePath: note.localPath,
+				sourceSha256: note.snapshot.sourceSha256,
+				remotePath: note.targetNotePath,
+				noteSha256: note.processedContent.noteSha256,
+				noteGitBlobSha1: note.processedContent.noteGitBlobSha1,
+				assets: note.processedAssets.map((asset) => ({
+					vaultPath: asset.sourceVaultPath,
+					assetSha256: pinByVault.get(asset.sourceVaultPath) ?? asset.outputSha256,
+					targetRepoPath: asset.targetRepoPath,
+					outputSha256: asset.outputSha256,
+					gitBlobSha1: asset.gitBlobSha1,
+				})),
+				...(noteMigrationInfo !== undefined ? { migration: noteMigrationInfo } : {}),
+			});
+			artifactPins.push({
+				repoPath: note.targetNotePath,
+				contentSha256: note.processedContent.noteSha256,
+				gitBlobSha1: note.processedContent.noteGitBlobSha1,
+			});
+			filesToWrite.push(note.targetNotePath);
+		}
+
+		for (const asset of uniqueAssets) {
+			artifactPins.push({
+				repoPath: asset.targetRepoPath,
+				contentSha256: asset.outputSha256,
+				gitBlobSha1: asset.gitBlobSha1,
+			});
+			filesToWrite.push(asset.targetRepoPath);
+		}
+		filesToWrite.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+
+		const batchSnapshotHash = await computeBatchSnapshotHash(review.profile, hashInputs);
+		const nowMs = this.deps.clock.nowMs();
+		const issuedAt = asIsoUtcTimestamp(new Date(nowMs).toISOString());
+		const expiresAt = asIsoUtcTimestamp(new Date(nowMs + CONFIRMATION_TTL_MS).toISOString());
+		const destination = buildConfirmationDestination(review.profile);
+		const session = this.deps.confirmationRegistry.issue({
+			profileId: review.profile.profileId,
+			destination,
+			snapshotHash: batchSnapshotHash,
+			artifactPins,
+			...(sortedDeletePins.length > 0 ? { deletePins: sortedDeletePins } : {}),
+			issuedAt,
+			expiresAt,
+		});
+		this.activeBatchConfirmationHandle = {
+			sessionId: session.sessionId,
+			profileId: review.profile.profileId,
+			destination,
+			snapshotHash: batchSnapshotHash,
+			artifactPins,
+			deletePins: sortedDeletePins,
+		};
+
+		const advisories: PreflightDiagnosticItem[] = [];
+		for (const note of notesToPublish) {
+			if (note.openPrAdvisory !== null) {
+				advisories.push({
+					source: 'sync',
+					code: 'OPEN_PR_ADVISORY',
+					severity: 'advisory',
+					message: note.openPrAdvisory,
+				});
+			}
+		}
+		if (hasConflictOverwrite && stats.reusableRemoteBlobs === 0 && review.summary.reusableRemoteBlobs > 0) {
+			advisories.push({
+				source: 'sync',
+				code: 'REMOTE_REUSE_DISABLED',
+				severity: 'advisory',
+				message: 'Remote asset blob reuse is disabled for this batch because at least one conflict note is being overwritten.',
+			});
+		}
+
+		const summary: BatchConfirmationSummary = {
+			session,
+			profileId: review.profile.profileId,
+			targetRepo: review.profile.targetRepo,
+			targetBranch: review.profile.targetBranch,
+			publishMode: review.profile.publishMode,
+			actionLabel: review.profile.publishMode === 'direct' ? 'Direct batch commit' : 'Create batch pull request',
+			destinationSummary: `${review.profile.targetRepo}@${review.profile.targetBranch}`,
+			batchSnapshotHash,
+			notesToPublish,
+			includedConflictPaths: verifiedIncludedConflicts,
+			skippedNotes,
+			filesToWrite,
+			filesToDelete,
+			deleteEntries,
+			migratedNotes,
+			assetCounts: {
+				totalAssetPaths: stats.totalAssetPaths,
+				uploadBlobs: stats.uploadAssetBlobs,
+				reusableRemoteBlobs: stats.reusableRemoteBlobs,
+				deduplicatedWithinBatch: stats.deduplicatedWithinBatch,
+			},
+			advisories,
+			defaultCommitMessage: `Publish ${notesToPublish.length} note${notesToPublish.length === 1 ? '' : 's'}`,
+			defaultPrTitle: `Batch publish ${notesToPublish.length} note${notesToPublish.length === 1 ? '' : 's'}`,
+			deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+			baseSlugMapSnapshot: new Map(review.baseSlugMapSnapshot),
+		};
+
+		this.emitBatch({
+			kind: 'confirming',
+			review,
+			confirmation: summary,
+		});
+		return summary;
+	}
+
+	public executeConfirmedBatchPublish(
+		sessionId: string,
+		options: {
+			readonly commitMessage: string;
+			readonly prTitle?: string;
+			readonly acknowledgedConflictPaths: readonly PosixRelativePath[];
+			readonly acknowledgedDeleteOldPaths?: readonly PosixRelativePath[];
+		},
+	): Promise<BatchWorkflowState> {
+		return this.enqueue(() => this.executeConfirmedBatchPublishInternal(sessionId, options));
+	}
+
+	private async executeConfirmedBatchPublishInternal(
+		sessionId: string,
+		options: {
+			readonly commitMessage: string;
+			readonly prTitle?: string;
+			readonly acknowledgedConflictPaths: readonly PosixRelativePath[];
+			readonly acknowledgedDeleteOldPaths?: readonly PosixRelativePath[];
+		},
+	): Promise<BatchWorkflowState> {
+		if (
+			this.batchState.kind !== 'confirming'
+			|| this.batchState.confirmation.session.sessionId !== sessionId
+		) {
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'Batch confirmation session is invalid or no longer active. Review and confirm again.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		const { review, confirmation } = this.batchState;
+		const profile = review.profile;
+		const ackSet = new Set<string>(options.acknowledgedConflictPaths);
+		for (const conflictPath of confirmation.includedConflictPaths) {
+			if (!ackSet.has(conflictPath)) {
+				this.revokeActiveBatchConfirmationQuietly();
+				return this.emitBatch({
+					kind: 'error',
+					summary: `Explicit overwrite acknowledgement is required for conflict note "${conflictPath}".`,
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
+		}
+
+		const providedDeleteAcks: unknown = options.acknowledgedDeleteOldPaths ?? [];
+		if (!Array.isArray(providedDeleteAcks)) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'acknowledgedDeleteOldPaths must be an array.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+		const requiredDeleteSet = new Set<string>(confirmation.filesToDelete);
+		const ackDeleteSet = new Set<string>();
+		for (const p of providedDeleteAcks as readonly unknown[]) {
+			if (typeof p !== 'string' || !requiredDeleteSet.has(p)) {
+				this.revokeActiveBatchConfirmationQuietly();
+				return this.emitBatch({
+					kind: 'error',
+					summary: 'Explicit deletion acknowledgements do not match the confirmed delete list.',
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
+			ackDeleteSet.add(p);
+		}
+		if (ackDeleteSet.size !== requiredDeleteSet.size) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'Explicit acknowledgement is required for every old remote file scheduled for deletion.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		const textCheck = validateBatchCommitText({
+			commitMessage: options.commitMessage,
+			...(profile.publishMode === 'pr'
+				? { prTitle: options.prTitle ?? confirmation.defaultPrTitle }
+				: {}),
+		});
+		if (!textCheck.ok) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'error',
+				summary: textCheck.error,
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		if (this.deps.gitProvider.publishBatch === undefined) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'The active Git provider does not support atomic batch publishing.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: false,
+			});
+		}
+
+		// Pre-PAT profile drift check
+		const liveProfileBeforePat = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfileBeforePat === null || !profilesMatchForPublish(liveProfileBeforePat, profile)) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'stale',
+				review: stripAssetBytesFromBatchReview(review),
+				driftedPaths: [],
+				reason: 'Active site profile changed before resolving GitHub credentials. Prepare the batch again.',
+			});
+		}
+
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
+		if (token === null) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'GitHub token is missing; save a token in plugin settings and retry.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		// Post-PAT profile drift check
+		const liveProfileAfterPat = await this.deps.siteProfileService.getActiveProfile();
+		if (liveProfileAfterPat === null || !profilesMatchForPublish(liveProfileAfterPat, profile)) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'stale',
+				review: stripAssetBytesFromBatchReview(review),
+				driftedPaths: [],
+				reason: 'Active site profile changed while resolving GitHub credentials. Prepare the batch again.',
+			});
+		}
+
+		// Whole-batch C-03 freshness check across every note, asset, unsaved view, and local index baseline.
+		const driftedPaths: PosixRelativePath[] = [];
+		const driftedSet = new Set<string>();
+		const recordDrift = (p: PosixRelativePath): void => {
+			if (!driftedSet.has(p)) {
+				driftedSet.add(p);
+				driftedPaths.push(p);
+			}
+		};
+
+		for (const note of confirmation.notesToPublish) {
+			if (!note.snapshot) {
+				recordDrift(note.localPath);
+				continue;
+			}
+			const freshness = await this.deps.contentPipeline.verifySnapshotFreshness(note.snapshot);
+			if (!freshness.fresh) {
+				for (const drifted of freshness.driftedPaths) {
+					recordDrift(drifted);
+				}
+			}
+			const liveRecord = await this.deps.indexService.getRecord(note.localPath, profile.profileId);
+			if (!recordBaselineMatches(note.existingRecord, liveRecord)) {
+				recordDrift(note.localPath);
+			}
+		}
+
+		if (driftedPaths.length > 0) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'stale',
+				review: stripAssetBytesFromBatchReview(review),
+				driftedPaths,
+				reason: 'One or more notes, referenced assets, or local baselines changed after batch preparation. Prepare the batch again.',
+			});
+		}
+
+		// Pre-WAL published slug-map drift guard (TOCTOU protection against concurrent base index changes).
+		try {
+			const currentBaseSlugMap = await this.deps.indexService.buildPublishedSlugMap(profile);
+			if (!slugMapsEqual(confirmation.baseSlugMapSnapshot, currentBaseSlugMap)) {
+				this.revokeActiveBatchConfirmationQuietly();
+				return this.emitBatch({
+					kind: 'stale',
+					review: stripAssetBytesFromBatchReview(review),
+					driftedPaths: [],
+					reason: 'The published slug map changed after batch preparation. Prepare the batch again so cross-note links match the current published site.',
+				});
+			}
+		} catch (error: unknown) {
+			this.revokeActiveBatchConfirmationQuietly();
+			if (error instanceof IndexCorruptedError) {
+				return this.emitBatch({
+					kind: 'index-corrupted',
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: null,
+				});
+			}
+			return this.emitBatch({
+				kind: 'error',
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		const batchIntentId = this.uuidFactory();
+		const startedAt = this.deps.clock.nowIso();
+		const initialPrBranch = profile.publishMode === 'pr'
+			? deriveDefaultBatchPrBranch(confirmation.batchSnapshotHash)
+			: null;
+		const includedConflictSet = new Set<string>(confirmation.includedConflictPaths);
+		const hasAnyConflictOverwrite = confirmation.includedConflictPaths.length > 0;
+
+		const migratedByLocal = new Map<string, (typeof confirmation.migratedNotes)[number]>();
+		for (const mig of confirmation.migratedNotes) {
+			migratedByLocal.set(mig.localPath, mig);
+		}
+		const walEntries: BatchPendingPublishEntry[] = [];
+		const baseRecordByLocal = new Map<string, PublicationIndexRecordV2>();
+		for (const note of confirmation.notesToPublish) {
+			if (!note.processedContent || !note.targetNotePath) {
+				this.revokeActiveBatchConfirmationQuietly();
+				return this.emitBatch({
+					kind: 'error',
+					summary: `Prepared data missing for batch note "${note.localPath}".`,
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
+			const baseRecord: PublicationIndexRecordV2 = note.existingRecord ?? {
+				localPath: note.localPath,
+				profileId: profile.profileId,
+				targetRepo: profile.targetRepo,
+				targetBranch: profile.targetBranch,
+				remotePath: note.targetNotePath,
+				lastMergedBlobSha: null,
+				lastSubmittedBlobSha: null,
+				lastCommitSha: null,
+				lastPrNumber: null,
+				prBranch: null,
+				prHeadSha: null,
+				updatedAt: startedAt,
+				lastVerifiedLive: null,
+				history: [],
+			};
+			const mig = migratedByLocal.get(note.localPath);
+			const pendingIntent: PendingPublishIntentV1 = {
+				intentId: batchIntentId,
+				publishMode: profile.publishMode,
+				targetRepo: profile.targetRepo,
+				targetBranch: profile.targetBranch,
+				remotePath: note.targetNotePath,
+				expectedBlobSha: note.processedContent.noteGitBlobSha1,
+				snapshotHash: note.snapshot?.sourceSha256 ?? confirmation.batchSnapshotHash,
+				prBranch: initialPrBranch,
+				startedAt,
+				baseCommitSha: review.baseCommitSha,
+				...(mig !== undefined
+					? {
+						migratedFromRemotePath: mig.oldRemotePath,
+						oldPathDisposition: mig.oldPathDisposition,
+						expectedOldRemoteBlobSha: mig.oldPathDisposition === 'delete-old'
+							? mig.expectedOldRemoteBlobSha
+							: null,
+					}
+					: {}),
+			};
+			walEntries.push({
+				localPath: note.localPath,
+				profileId: profile.profileId,
+				baseRecord,
+				pending: pendingIntent,
+			});
+			baseRecordByLocal.set(note.localPath, {
+				...baseRecord,
+				pendingPublish: pendingIntent,
+			});
+		}
+
+		try {
+			await this.deps.indexService.setBatchPendingPublish(walEntries);
+		} catch (error: unknown) {
+			this.revokeActiveBatchConfirmationQuietly();
+			if (error instanceof IndexCorruptedError) {
+				return this.emitBatch({
+					kind: 'index-corrupted',
+					primaryError: error.primaryError,
+					backupError: error.backupError,
+					actionError: null,
+				});
+			}
+			return this.emitBatch({
+				kind: 'error',
+				summary: sanitizeErrorSummary(error),
+				unchangedMessage: 'Could not write local batch publish intent before contacting GitHub; no remote changes ran.',
+				retryable: true,
+			});
+		}
+
+		const uniqueAssets = [...collectUniqueBatchAssets(confirmation.notesToPublish)];
+		let reusableRemoteAssetBlobs: Record<string, GitBlobSha1> | undefined;
+		if (!hasAnyConflictOverwrite) {
+			const map = Object.create(null) as Record<string, GitBlobSha1>;
+			const uniqueAssetMap = new Map<string, GitPublishAssetEntry>();
+			for (const asset of uniqueAssets) {
+				uniqueAssetMap.set(asset.targetRepoPath, asset);
+			}
+			for (const note of confirmation.notesToPublish) {
+				for (const reusablePath of note.reusableAssetPaths) {
+					const matching = uniqueAssetMap.get(reusablePath);
+					if (matching) {
+						map[reusablePath] = matching.gitBlobSha1;
+					}
+				}
+			}
+			if (Object.keys(map).length > 0) {
+				reusableRemoteAssetBlobs = map;
+			}
+		}
+
+		const payloadNotes: Array<{
+			readonly localVaultPath: PosixRelativePath;
+			readonly remotePath: PosixRelativePath;
+			readonly markdownContent: string;
+			readonly markdownSha256: ContentSha256;
+			readonly markdownBlobSha1: GitBlobSha1;
+			readonly snapshotHash: ContentSha256;
+			readonly expectedRemoteBlobSha: GitBlobSha1 | null;
+			readonly forceOverwriteConflict: boolean;
+			readonly migration?: RemoteMigrationPayloadInfo;
+		}> = [];
+		for (const note of confirmation.notesToPublish) {
+			if (!note.processedContent || !note.targetNotePath) {
+				this.revokeActiveBatchConfirmationQuietly();
+				return this.emitBatch({
+					kind: 'error',
+					summary: `Prepared data missing for batch note "${note.localPath}".`,
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
+			const mig = migratedByLocal.get(note.localPath);
+			payloadNotes.push({
+				localVaultPath: note.localPath,
+				remotePath: note.targetNotePath,
+				markdownContent: note.processedContent.derivedMarkdown,
+				markdownSha256: note.processedContent.noteSha256,
+				markdownBlobSha1: note.processedContent.noteGitBlobSha1,
+				snapshotHash: note.snapshot?.sourceSha256 ?? confirmation.batchSnapshotHash,
+				expectedRemoteBlobSha: note.remoteSync && note.remoteSync.kind !== 'empty-repository' && note.remoteSync.kind !== 'reconciliation-required'
+					? note.remoteSync.remoteBlobSha
+					: null,
+				forceOverwriteConflict: includedConflictSet.has(note.localPath),
+				...(mig !== undefined
+					? {
+						migration: {
+							oldRemotePath: mig.oldRemotePath,
+							newRemotePath: mig.newRemotePath,
+							oldPathDisposition: mig.oldPathDisposition,
+							expectedOldRemoteBlobSha: mig.oldPathDisposition === 'delete-old'
+								? mig.expectedOldRemoteBlobSha
+								: null,
+						},
+					}
+					: {}),
+			});
+		}
+
+		this.emitBatch({
+			kind: 'publishing',
+			review,
+			confirmation,
+			progress: null,
+		});
+
+		let progressActive = true;
+		let result: BatchPublishExecutionResult;
+		try {
+			if (this.deps.gitProvider.publishBatch === undefined) {
+				this.revokeActiveBatchConfirmationQuietly();
+				return this.emitBatch({
+					kind: 'error',
+					summary: 'The active Git provider does not support atomic batch publishing.',
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: false,
+				});
+			}
+			result = await this.deps.gitProvider.publishBatch(
+				{
+					profile,
+					notes: payloadNotes,
+					assets: uniqueAssets,
+					...(reusableRemoteAssetBlobs !== undefined ? { reusableRemoteAssetBlobs } : {}),
+					baseCommitSha: review.baseCommitSha,
+					...(review.baseTreeSha !== null ? { baseTreeSha: review.baseTreeSha } : {}),
+					commitMessage: options.commitMessage,
+					...(profile.publishMode === 'pr'
+						? { prTitle: options.prTitle ?? confirmation.defaultPrTitle }
+						: {}),
+					intentId: batchIntentId,
+					batchSnapshotHash: confirmation.batchSnapshotHash,
+					confirmationSessionId: sessionId,
+					...(confirmation.deleteEntries.length > 0 ? { deletePaths: confirmation.deleteEntries } : {}),
+				},
+				token,
+				{
+					onProgress: (event) => {
+						if (!progressActive || this.batchState.kind !== 'publishing') {
+							return;
+						}
+						this.emitBatch({
+							...this.batchState,
+							progress: event,
+						});
+					},
+				},
+			);
+		} finally {
+			progressActive = false;
+			uniqueAssets.length = 0;
+			if (this.activeBatchConfirmationHandle?.sessionId === sessionId) {
+				this.activeBatchConfirmationHandle = null;
+			}
+		}
+
+		const pendingRecords = walEntries.map((entry) => baseRecordByLocal.get(entry.localPath) ?? {
+			...entry.baseRecord,
+			pendingPublish: entry.pending,
+		});
+		const representativePending = walEntries[0]?.pending;
+		const safeIntentId = isSafeHistoryIntentId(batchIntentId) ? batchIntentId : null;
+		const nowIso = this.deps.clock.nowIso();
+
+		switch (result.kind) {
+			case 'succeeded-direct': {
+				const nextRecords: PublicationIndexRecordV2[] = [];
+				const completedMigrations: Array<CompletedMigrationSummary & { readonly localPath: PosixRelativePath }> = [];
+				for (const entry of walEntries) {
+					const withWal = baseRecordByLocal.get(entry.localPath) ?? entry.baseRecord;
+					const blobSha = result.publishedNoteBlobShas[entry.pending.remotePath] ?? entry.pending.expectedBlobSha;
+					const isMigrating = entry.pending.migratedFromRemotePath !== undefined
+						&& entry.pending.oldPathDisposition !== undefined;
+					const oldPathDeleted = isMigrating && entry.pending.oldPathDisposition === 'delete-old';
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(withWal.history),
+						kind: 'committed-direct',
+						source: 'publish',
+						recordedAt: nowIso,
+						targetRepo: entry.pending.targetRepo,
+						targetBranch: entry.pending.targetBranch,
+						remotePath: entry.pending.remotePath,
+						commitSha: result.commitSha,
+						blobSha,
+						snapshotHash: entry.pending.snapshotHash,
+						prNumber: null,
+						prBranch: null,
+						intentId: safeIntentId,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: entry.pending.migratedFromRemotePath,
+								oldPathDisposition: entry.pending.oldPathDisposition,
+								oldPathDeleted,
+							}
+							: {}),
+					};
+					if (isMigrating && entry.pending.migratedFromRemotePath !== undefined && entry.pending.oldPathDisposition !== undefined) {
+						completedMigrations.push({
+							localPath: entry.localPath,
+							oldRemotePath: entry.pending.migratedFromRemotePath,
+							newRemotePath: entry.pending.remotePath,
+							oldPathDisposition: entry.pending.oldPathDisposition,
+							oldPathDeleted,
+						});
+					}
+					nextRecords.push(buildRecordWithoutPending(withWal, {
+						remotePath: entry.pending.remotePath,
+						lastMergedBlobSha: blobSha,
+						lastSubmittedBlobSha: blobSha,
+						lastCommitSha: result.commitSha,
+						lastPrNumber: null,
+						prBranch: null,
+						prHeadSha: null,
+						updatedAt: nowIso,
+						history: appendHistoryEntry(withWal.history, historyEntry),
+					}));
+				}
+				try {
+					await this.deps.indexService.applyBatchPublishResult(batchIntentId, nextRecords);
+				} catch (error: unknown) {
+					if (representativePending) {
+						return this.emitBatch({
+							kind: 'reconciliation-required',
+							profile,
+							pendingPublish: representativePending,
+							pendingRecords,
+							reason: `GitHub direct batch commit ${result.commitSha.slice(0, 8)} succeeded, but saving the updated publication index failed.`,
+							historyUrl: buildHistoryUrl(representativePending),
+							pagesFetched: 0,
+							commitsScanned: 0,
+							actionError: sanitizeErrorSummary(error),
+						});
+					}
+					return this.emitBatch({
+						kind: 'error',
+						summary: sanitizeErrorSummary(error),
+						unchangedMessage: 'GitHub commit landed, but local index update failed.',
+						retryable: true,
+					});
+				}
+				await this.refreshActiveSingleNoteQuietly();
+				return this.emitBatch({
+					kind: 'completed',
+					outcome: {
+						mode: 'direct',
+						commitSha: result.commitSha,
+						commitUrl: result.commitUrl,
+						prNumber: null,
+						prBranch: null,
+						prUrl: null,
+						publishedPaths: walEntries.map((e) => e.localPath),
+						publishedRemotePaths: walEntries.map((e) => e.pending.remotePath),
+						skippedNotes: confirmation.skippedNotes.map((note) => ({
+							localPath: note.localPath,
+							classification: note.classification,
+							reason: note.conflictReason ?? note.diagnostics[0]?.message ?? note.classification,
+						})),
+						assetTransfer: result.assetTransfer,
+						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+						...(completedMigrations.length > 0 ? { migrations: completedMigrations } : {}),
+					},
+				});
+			}
+			case 'succeeded-pr': {
+				const nextRecords: PublicationIndexRecordV2[] = [];
+				const completedMigrations: Array<CompletedMigrationSummary & { readonly localPath: PosixRelativePath }> = [];
+				for (const entry of walEntries) {
+					const withWal = baseRecordByLocal.get(entry.localPath) ?? entry.baseRecord;
+					const blobSha = result.publishedNoteBlobShas[entry.pending.remotePath] ?? entry.pending.expectedBlobSha;
+					const isMigrating = entry.pending.migratedFromRemotePath !== undefined
+						&& entry.pending.oldPathDisposition !== undefined;
+					const nextRecordRemotePath = isMigrating && entry.pending.migratedFromRemotePath !== undefined
+						? entry.pending.migratedFromRemotePath
+						: entry.pending.remotePath;
+					const nextPendingMigration: PendingMigrationV2 | undefined = isMigrating && entry.pending.oldPathDisposition !== undefined
+						? {
+							targetRemotePath: entry.pending.remotePath,
+							oldPathDisposition: entry.pending.oldPathDisposition,
+							expectedOldRemoteBlobSha: entry.pending.oldPathDisposition === 'delete-old'
+								? (entry.pending.expectedOldRemoteBlobSha ?? null)
+								: null,
+						}
+						: undefined;
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(withWal.history),
+						kind: 'pr-opened',
+						source: 'publish',
+						recordedAt: nowIso,
+						targetRepo: entry.pending.targetRepo,
+						targetBranch: entry.pending.targetBranch,
+						remotePath: entry.pending.remotePath,
+						commitSha: result.commitSha,
+						blobSha,
+						snapshotHash: entry.pending.snapshotHash,
+						prNumber: result.prNumber,
+						prBranch: result.prBranch,
+						intentId: safeIntentId,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: entry.pending.migratedFromRemotePath,
+								oldPathDisposition: entry.pending.oldPathDisposition,
+								oldPathDeleted: false,
+							}
+							: {}),
+					};
+					if (isMigrating && entry.pending.migratedFromRemotePath !== undefined && entry.pending.oldPathDisposition !== undefined) {
+						completedMigrations.push({
+							localPath: entry.localPath,
+							oldRemotePath: entry.pending.migratedFromRemotePath,
+							newRemotePath: entry.pending.remotePath,
+							oldPathDisposition: entry.pending.oldPathDisposition,
+							oldPathDeleted: false,
+						});
+					}
+					// Never advance lastMergedBlobSha or remotePath on PR creation!
+					nextRecords.push(buildRecordWithoutPending(withWal, {
+						remotePath: nextRecordRemotePath,
+						lastSubmittedBlobSha: blobSha,
+						lastCommitSha: result.commitSha,
+						lastPrNumber: result.prNumber,
+						prBranch: result.prBranch,
+						prHeadSha: result.commitSha,
+						updatedAt: nowIso,
+						history: appendHistoryEntry(withWal.history, historyEntry),
+						...(nextPendingMigration !== undefined ? { pendingMigration: nextPendingMigration } : {}),
+					}));
+				}
+				try {
+					await this.deps.indexService.applyBatchPublishResult(batchIntentId, nextRecords);
+				} catch (error: unknown) {
+					if (representativePending) {
+						return this.emitBatch({
+							kind: 'reconciliation-required',
+							profile,
+							pendingPublish: representativePending,
+							pendingRecords,
+							reason: `GitHub batch pull request #${result.prNumber} succeeded, but saving the updated publication index failed.`,
+							historyUrl: buildHistoryUrl({ ...representativePending, prBranch: result.prBranch }),
+							pagesFetched: 0,
+							commitsScanned: 0,
+							actionError: sanitizeErrorSummary(error),
+						});
+					}
+					return this.emitBatch({
+						kind: 'error',
+						summary: sanitizeErrorSummary(error),
+						unchangedMessage: 'GitHub pull request was created, but local index update failed.',
+						retryable: true,
+					});
+				}
+				await this.refreshActiveSingleNoteQuietly();
+				return this.emitBatch({
+					kind: 'completed',
+					outcome: {
+						mode: 'pr',
+						commitSha: result.commitSha,
+						commitUrl: result.commitUrl,
+						prNumber: result.prNumber,
+						prBranch: result.prBranch,
+						prUrl: result.prUrl,
+						publishedPaths: walEntries.map((e) => e.localPath),
+						publishedRemotePaths: walEntries.map((e) => e.pending.remotePath),
+						skippedNotes: confirmation.skippedNotes.map((note) => ({
+							localPath: note.localPath,
+							classification: note.classification,
+							reason: note.conflictReason ?? note.diagnostics[0]?.message ?? note.classification,
+						})),
+						assetTransfer: result.assetTransfer,
+						deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+						...(completedMigrations.length > 0 ? { migrations: completedMigrations } : {}),
+					},
+				});
+			}
+			case 'reconciliation-required': {
+				let updatedPendingEntries = walEntries;
+				let updatedPendingRecords = pendingRecords;
+				let updatedRepPending = representativePending;
+				if (
+					result.prBranch !== undefined
+					&& updatedRepPending
+					&& result.prBranch !== updatedRepPending.prBranch
+				) {
+					const fallbackPrBranch = result.prBranch;
+					updatedPendingEntries = walEntries.map((entry) => ({
+						...entry,
+						pending: { ...entry.pending, prBranch: fallbackPrBranch },
+					}));
+					updatedPendingRecords = updatedPendingEntries.map((entry) => ({
+						...entry.baseRecord,
+						pendingPublish: entry.pending,
+					}));
+					updatedRepPending = updatedPendingEntries[0]?.pending;
+					try {
+						await this.deps.indexService.setBatchPendingPublish(updatedPendingEntries);
+					} catch (error: unknown) {
+						if (updatedRepPending) {
+							return this.emitBatch({
+								kind: 'reconciliation-required',
+								profile,
+								pendingPublish: updatedRepPending,
+								pendingRecords: updatedPendingRecords,
+								reason: 'GitHub batch publish entered reconciliation, and updating pending pull request metadata in the local index failed.',
+								historyUrl: isSafeHttpsUrl(result.historyUrl, 'github.com')
+									? result.historyUrl
+									: buildHistoryUrl(updatedRepPending),
+								pagesFetched: 0,
+								commitsScanned: 0,
+								actionError: sanitizeErrorSummary(error),
+							});
+						}
+					}
+				}
+				if (updatedRepPending) {
+					this.emitBatch({
+						kind: 'reconciliation-required',
+						profile,
+						pendingPublish: updatedRepPending,
+						pendingRecords: updatedPendingRecords,
+						reason: result.reason,
+						historyUrl: isSafeHttpsUrl(result.historyUrl, 'github.com')
+							? result.historyUrl
+							: buildHistoryUrl(updatedRepPending),
+						pagesFetched: 0,
+						commitsScanned: 0,
+						actionError: null,
+					});
+					return this.reconcilePendingBatchInternal();
+				}
+				return this.emitBatch({
+					kind: 'error',
+					summary: result.reason,
+					unchangedMessage: 'Verify GitHub status manually.',
+					retryable: true,
+				});
+			}
+			case 'conflict': {
+				try {
+					await this.deps.indexService.clearBatchPendingPublish(
+						batchIntentId,
+						walEntries.map((e) => ({ localPath: e.localPath, profileId: e.profileId })),
+					);
+					return this.emitBatch({
+						kind: 'error',
+						summary: `Remote ref conflict during batch publish: ${result.reason}`,
+						unchangedMessage: 'Batch pending locks were cleared; prepare the batch again to review updated remote changes.',
+						retryable: true,
+					});
+				} catch (error: unknown) {
+					if (representativePending) {
+						return this.emitBatch({
+							kind: 'reconciliation-required',
+							profile,
+							pendingPublish: representativePending,
+							pendingRecords,
+							reason: `Remote ref conflict occurred (${result.reason}) and clearing the local batch pending locks failed.`,
+							historyUrl: buildHistoryUrl(representativePending),
+							pagesFetched: 0,
+							commitsScanned: 0,
+							actionError: sanitizeErrorSummary(error),
+						});
+					}
+					return this.emitBatch({
+						kind: 'error',
+						summary: sanitizeErrorSummary(error),
+						unchangedMessage: 'Clearing batch pending locks failed.',
+						retryable: true,
+					});
+				}
+			}
+			case 'failed': {
+				try {
+					await this.deps.indexService.clearBatchPendingPublish(
+						batchIntentId,
+						walEntries.map((e) => ({ localPath: e.localPath, profileId: e.profileId })),
+					);
+					return this.emitBatch({
+						kind: 'error',
+						summary: result.reason,
+						unchangedMessage: 'Batch publish failed before updating the remote branch; pending locks cleared safely.',
+						retryable: result.category === 'network-error' || result.category === 'api-error',
+					});
+				} catch (error: unknown) {
+					if (representativePending) {
+						return this.emitBatch({
+							kind: 'reconciliation-required',
+							profile,
+							pendingPublish: representativePending,
+							pendingRecords,
+							reason: `Batch publish failed (${result.reason}) and clearing the local batch pending locks failed.`,
+							historyUrl: buildHistoryUrl(representativePending),
+							pagesFetched: 0,
+							commitsScanned: 0,
+							actionError: sanitizeErrorSummary(error),
+						});
+					}
+					return this.emitBatch({
+						kind: 'error',
+						summary: sanitizeErrorSummary(error),
+						unchangedMessage: 'Clearing batch pending locks failed.',
+						retryable: true,
+					});
+				}
+			}
+		}
+	}
+
+	public reconcilePendingBatch(): Promise<BatchWorkflowState> {
+		return this.enqueue(() => this.reconcilePendingBatchInternal());
+	}
+
+	private async reconcilePendingBatchInternal(): Promise<BatchWorkflowState> {
+		if (this.batchState.kind !== 'reconciliation-required' && this.batchState.kind !== 'reconciling') {
+			return this.batchState;
+		}
+		const { profile, pendingPublish, pendingRecords } = this.batchState;
+		const preMismatch = await this.verifyLiveProfileMatchesBatchPending(profile, pendingPublish, pendingRecords, 'reconciling');
+		if (preMismatch !== null) {
+			return this.emitBatch({
+				kind: 'reconciliation-required',
+				profile,
+				pendingPublish,
+				pendingRecords,
+				reason: preMismatch,
+				historyUrl: buildHistoryUrl(pendingPublish),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: preMismatch,
+			});
+		}
+
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
+		if (token === null) {
+			return this.emitBatch({
+				kind: 'reconciliation-required',
+				profile,
+				pendingPublish,
+				pendingRecords,
+				reason: 'GitHub token is missing.',
+				historyUrl: buildHistoryUrl(pendingPublish),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: 'Save a GitHub personal access token in plugin settings before reconciling.',
+			});
+		}
+
+		if (this.deps.gitProvider.reconcilePendingBatch === undefined) {
+			return this.emitBatch({
+				kind: 'reconciliation-required',
+				profile,
+				pendingPublish,
+				pendingRecords,
+				reason: 'The active Git provider does not support batch reconciliation.',
+				historyUrl: buildHistoryUrl(pendingPublish),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: 'Batch reconciliation is unavailable.',
+			});
+		}
+
+		this.emitBatch({
+			kind: 'reconciling',
+			profile,
+			pendingPublish,
+			pendingRecords,
+			reason: 'Checking GitHub commit history for pending batch publish...',
+		});
+
+		const outcome = await this.executeBatchReconcileCore(
+			profile,
+			token,
+			pendingPublish,
+			pendingRecords,
+		);
+		if (outcome.kind === 'resolved-success') {
+			await this.refreshActiveSingleNoteQuietly();
+			return this.emitBatch({
+				kind: 'completed',
+				outcome: {
+					mode: pendingPublish.publishMode,
+					commitSha: outcome.commitSha,
+					commitUrl: outcome.commitUrl,
+					prNumber: outcome.prNumber,
+					prBranch: outcome.prBranch,
+					prUrl: outcome.prUrl,
+					publishedPaths: pendingRecords.map((r) => r.localPath),
+					publishedRemotePaths: pendingRecords.map((r) => r.pendingPublish?.remotePath ?? r.remotePath),
+					skippedNotes: [],
+					assetTransfer: {
+						totalAssetPaths: 0,
+						uploadedBlobs: 0,
+						reusedRemoteBlobs: 0,
+						deduplicatedWithinBatch: 0,
+					},
+					deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+				},
+			});
+		}
+		if (outcome.kind === 'resolved-cleared') {
+			await this.refreshActiveSingleNoteQuietly();
+			return this.emitBatch({
+				kind: 'error',
+				summary: outcome.summary,
+				unchangedMessage: outcome.advisory ?? 'Batch pending publish locks were cleared safely.',
+				retryable: true,
+			});
+		}
+		if (outcome.kind === 'index-corrupted') {
+			return this.emitBatch({
+				kind: 'index-corrupted',
+				primaryError: outcome.primaryError,
+				backupError: outcome.backupError,
+				actionError: outcome.actionError,
+			});
+		}
+		return this.emitBatch({
+			kind: 'reconciliation-required',
+			profile,
+			pendingPublish,
+			pendingRecords,
+			reason: outcome.reason,
+			historyUrl: outcome.historyUrl,
+			pagesFetched: outcome.pagesFetched,
+			commitsScanned: outcome.commitsScanned,
+			actionError: outcome.actionError,
+		});
+	}
+
+	public manualBindBatchCommitSha(rawCommitSha: string): Promise<BatchWorkflowState> {
+		return this.enqueue(() => this.manualBindBatchCommitShaInternal(rawCommitSha));
+	}
+
+	private async manualBindBatchCommitShaInternal(rawCommitSha: string): Promise<BatchWorkflowState> {
+		if (this.batchState.kind !== 'reconciliation-required') {
+			return this.batchState;
+		}
+		const { profile, pendingPublish, pendingRecords } = this.batchState;
+		const preMismatch = await this.verifyLiveProfileMatchesBatchPending(profile, pendingPublish, pendingRecords, 'binding a commit SHA');
+		if (preMismatch !== null) {
+			return this.emitBatch({ ...this.batchState, actionError: preMismatch });
+		}
+		const normalizedSha = rawCommitSha.trim().toLowerCase();
+		if (!isGitCommitSha1(normalizedSha)) {
+			return this.emitBatch({ ...this.batchState, actionError: 'Enter a valid 40-character lowercase hexadecimal commit SHA.' });
+		}
+		if (pendingPublish.baseCommitSha !== undefined && pendingPublish.baseCommitSha !== null && normalizedSha === pendingPublish.baseCommitSha) {
+			return this.emitBatch({ ...this.batchState, actionError: 'Commit SHA matches the pre-publish base commit; enter the commit produced by this batch publish.' });
+		}
+		const token = await this.deps.siteProfileService.resolveRuntimeGitHubPat(profile.profileId);
+		if (token === null) {
+			return this.emitBatch({ ...this.batchState, actionError: 'GitHub token is missing; save a token in plugin settings first.' });
+		}
+		const res = await this.manualBindBatchCommitShaCore(profile, token, pendingPublish, pendingRecords, normalizedSha);
+		if (!res.ok) {
+			return this.emitBatch({ ...this.batchState, actionError: res.error });
+		}
+		await this.refreshActiveSingleNoteQuietly();
+		return this.emitBatch({
+			kind: 'completed',
+			outcome: {
+				mode: pendingPublish.publishMode,
+				commitSha: res.commitSha,
+				commitUrl: res.commitUrl,
+				prNumber: res.prNumber,
+				prBranch: res.prBranch,
+				prUrl: res.prUrl,
+				publishedPaths: pendingRecords.map((r) => r.localPath),
+				publishedRemotePaths: pendingRecords.map((r) => r.pendingPublish?.remotePath ?? r.remotePath),
+				skippedNotes: [],
+				assetTransfer: {
+					totalAssetPaths: 0,
+					uploadedBlobs: 0,
+					reusedRemoteBlobs: 0,
+					deduplicatedWithinBatch: 0,
+				},
+				deploymentTruthNotice: DEPLOYMENT_TRUTH_NOTICE,
+			},
+		});
+	}
+
+	public manualConfirmBatchNotLanded(): Promise<BatchWorkflowState> {
+		return this.enqueue(() => this.manualConfirmBatchNotLandedInternal());
+	}
+
+	private async manualConfirmBatchNotLandedInternal(): Promise<BatchWorkflowState> {
+		if (this.batchState.kind !== 'reconciliation-required') {
+			return this.batchState;
+		}
+		const { profile, pendingPublish, pendingRecords } = this.batchState;
+		const res = await this.manualConfirmBatchNotLandedCore(profile, pendingPublish, pendingRecords);
+		if (!res.ok) {
+			return this.emitBatch({ ...this.batchState, actionError: res.error });
+		}
+		await this.refreshActiveSingleNoteQuietly();
+		return this.emitBatch({ kind: 'idle' });
+	}
+
+	private async verifyLiveProfileMatchesBatchPending(
+		loadedProfile: AstroSiteProfileV1,
+		pendingPublish: PendingPublishIntentV1,
+		records: readonly PublicationIndexRecordV2[],
+		actionLabel: string,
+	): Promise<string | null> {
+		const singleCheck = await this.verifyLiveProfileMatchesPending(loadedProfile, pendingPublish, null, actionLabel);
+		if (singleCheck !== null) {
+			return singleCheck;
+		}
+		for (const rec of records) {
+			if (
+				rec.profileId !== loadedProfile.profileId
+				|| rec.targetRepo !== pendingPublish.targetRepo
+				|| rec.targetBranch !== pendingPublish.targetBranch
+				|| rec.pendingPublish?.intentId !== pendingPublish.intentId
+			) {
+				return 'Sibling publication index records do not share the active profile or pending batch intent.';
+			}
+		}
+		return null;
+	}
+
+	private async executeBatchReconcileCore(
+		profile: AstroSiteProfileV1,
+		token: string,
+		pendingPublish: PendingPublishIntentV1,
+		siblingRecords: readonly PublicationIndexRecordV2[],
+	): Promise<
+		| {
+			readonly kind: 'resolved-success';
+			readonly summary: string;
+			readonly nextRecords: readonly PublicationIndexRecordV2[];
+			readonly commitSha: GitCommitSha1;
+			readonly commitUrl: string | null;
+			readonly prNumber: number | null;
+			readonly prBranch: string | null;
+			readonly prUrl: string | null;
+		}
+		| {
+			readonly kind: 'resolved-cleared';
+			readonly summary: string;
+			readonly advisory: string | null;
+			readonly nextRecords: readonly PublicationIndexRecordV2[] | null;
+		}
+		| {
+			readonly kind: 'unresolved';
+			readonly reason: string;
+			readonly historyUrl: string;
+			readonly pagesFetched: number;
+			readonly commitsScanned: number;
+			readonly actionError: string | null;
+		}
+		| {
+			readonly kind: 'index-corrupted';
+			readonly primaryError: string;
+			readonly backupError: string | null;
+			readonly actionError: string;
+		}
+	> {
+		let outcome: BatchReconcileResult;
+		try {
+			if (this.deps.gitProvider.reconcilePendingBatch === undefined) {
+				return {
+					kind: 'unresolved',
+					reason: 'The active Git provider does not support batch reconciliation.',
+					historyUrl: buildHistoryUrl(pendingPublish),
+					pagesFetched: 0,
+					commitsScanned: 0,
+					actionError: 'Batch reconciliation is unavailable.',
+				};
+			}
+			outcome = await this.deps.gitProvider.reconcilePendingBatch(profile, token, siblingRecords);
+		} catch (error: unknown) {
+			return {
+				kind: 'unresolved',
+				reason: 'Automatic batch reconciliation failed.',
+				historyUrl: buildHistoryUrl(pendingPublish),
+				pagesFetched: 0,
+				commitsScanned: 0,
+				actionError: sanitizeErrorSummary(error),
+			};
+		}
+
+		if (
+			outcome.status === 'committed-and-merged'
+			|| outcome.status === 'pr-open'
+			|| outcome.status === 'pr-merged'
+			|| outcome.status === 'pr-closed-unmerged'
+			|| outcome.status === 'not-found-cleared'
+		) {
+			const postMismatch = await this.verifyLiveProfileMatchesBatchPending(
+				profile,
+				pendingPublish,
+				siblingRecords,
+				'saving batch reconciliation results',
+			);
+			if (postMismatch !== null) {
+				return {
+					kind: 'unresolved',
+					reason: postMismatch,
+					historyUrl: buildHistoryUrl(pendingPublish),
+					pagesFetched: 0,
+					commitsScanned: 0,
+					actionError: postMismatch,
+				};
+			}
+		}
+
+		const safePendingIntentId = isSafeHistoryIntentId(pendingPublish.intentId)
+			? pendingPublish.intentId
+			: null;
+		const [owner = '', repo = ''] = pendingPublish.targetRepo.split('/');
+		const encodedOwner = encodeURIComponent(owner);
+		const encodedRepo = encodeURIComponent(repo);
+
+		switch (outcome.status) {
+			case 'committed-and-merged': {
+				const nextRecords: PublicationIndexRecordV2[] = [];
+				for (const rec of siblingRecords) {
+					const pending = rec.pendingPublish ?? pendingPublish;
+					const remotePath = pending.remotePath;
+					const blobSha = outcome.verifiedNoteBlobShas[remotePath];
+					if (!blobSha) {
+						return {
+							kind: 'unresolved',
+							reason: `Reconciled commit ${outcome.commitSha.slice(0, 8)} is missing verified blob hash for "${remotePath}".`,
+							historyUrl: buildHistoryUrl(pendingPublish),
+							pagesFetched: 0,
+							commitsScanned: 0,
+							actionError: null,
+						};
+					}
+					const isMigrating = pending.migratedFromRemotePath !== undefined
+						&& pending.oldPathDisposition !== undefined;
+					const oldPathDeleted = isMigrating
+						&& pending.oldPathDisposition === 'delete-old'
+						&& outcome.verifiedOldPathDeletedByLocalPath?.[rec.localPath] === true;
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(rec.history),
+						kind: 'committed-direct',
+						source: 'auto-reconcile',
+						recordedAt: outcome.updatedAt,
+						targetRepo: pendingPublish.targetRepo,
+						targetBranch: pendingPublish.targetBranch,
+						remotePath,
+						commitSha: outcome.commitSha,
+						blobSha,
+						snapshotHash: pending.snapshotHash,
+						prNumber: null,
+						prBranch: null,
+						intentId: safePendingIntentId,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: pending.migratedFromRemotePath,
+								oldPathDisposition: pending.oldPathDisposition,
+								oldPathDeleted,
+							}
+							: {}),
+					};
+					nextRecords.push(buildRecordWithoutPending(rec, {
+						remotePath,
+						lastMergedBlobSha: blobSha,
+						lastSubmittedBlobSha: blobSha,
+						lastCommitSha: outcome.commitSha,
+						lastPrNumber: null,
+						prBranch: null,
+						prHeadSha: null,
+						updatedAt: outcome.updatedAt,
+						history: appendHistoryEntry(rec.history, historyEntry),
+					}));
+				}
+				try {
+					await this.deps.indexService.applyBatchPublishResult(pendingPublish.intentId, nextRecords);
+				} catch (error: unknown) {
+					if (error instanceof IndexCorruptedError) {
+						return {
+							kind: 'index-corrupted',
+							primaryError: error.primaryError,
+							backupError: error.backupError,
+							actionError: 'Reconciled batch direct commit, but saving the local index failed.',
+						};
+					}
+					return {
+						kind: 'unresolved',
+						reason: 'Reconciled batch direct commit, but saving the local index failed.',
+						historyUrl: buildHistoryUrl(pendingPublish),
+						pagesFetched: 0,
+						commitsScanned: 0,
+						actionError: sanitizeErrorSummary(error),
+					};
+				}
+				const commitUrl = `https://github.com/${encodedOwner}/${encodedRepo}/commit/${outcome.commitSha}`;
+				return {
+					kind: 'resolved-success',
+					summary: `Reconciled batch direct commit ${outcome.commitSha.slice(0, 8)} across ${nextRecords.length} notes.`,
+					nextRecords,
+					commitSha: outcome.commitSha,
+					commitUrl: isSafeHttpsUrl(commitUrl, 'github.com') ? commitUrl : null,
+					prNumber: null,
+					prBranch: null,
+					prUrl: null,
+				};
+			}
+			case 'pr-open': {
+				const nextRecords: PublicationIndexRecordV2[] = [];
+				for (const rec of siblingRecords) {
+					const pending = rec.pendingPublish ?? pendingPublish;
+					const remotePath = pending.remotePath;
+					const blobSha = outcome.verifiedNoteBlobShas[remotePath];
+					if (!blobSha) {
+						return {
+							kind: 'unresolved',
+							reason: `Reconciled PR #${outcome.prNumber} is missing verified blob hash for "${remotePath}".`,
+							historyUrl: buildHistoryUrl(pendingPublish),
+							pagesFetched: 0,
+							commitsScanned: 0,
+							actionError: null,
+						};
+					}
+					const isMigrating = pending.migratedFromRemotePath !== undefined
+						&& pending.oldPathDisposition !== undefined;
+					const nextRecordRemotePath = isMigrating && pending.migratedFromRemotePath !== undefined
+						? pending.migratedFromRemotePath
+						: remotePath;
+					const nextPendingMigration: PendingMigrationV2 | undefined = isMigrating && pending.oldPathDisposition !== undefined
+						? {
+							targetRemotePath: remotePath,
+							oldPathDisposition: pending.oldPathDisposition,
+							expectedOldRemoteBlobSha: pending.oldPathDisposition === 'delete-old'
+								? (pending.expectedOldRemoteBlobSha ?? null)
+								: null,
+						}
+						: undefined;
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(rec.history),
+						kind: rec.lastPrNumber === outcome.prNumber ? 'pr-updated' : 'pr-opened',
+						source: 'auto-reconcile',
+						recordedAt: outcome.updatedAt,
+						targetRepo: pendingPublish.targetRepo,
+						targetBranch: pendingPublish.targetBranch,
+						remotePath,
+						commitSha: outcome.prHeadSha,
+						blobSha,
+						snapshotHash: pending.snapshotHash,
+						prNumber: outcome.prNumber,
+						prBranch: outcome.prBranch,
+						intentId: safePendingIntentId,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: pending.migratedFromRemotePath,
+								oldPathDisposition: pending.oldPathDisposition,
+								oldPathDeleted: false,
+							}
+							: {}),
+					};
+					nextRecords.push(buildRecordWithoutPending(rec, {
+						remotePath: nextRecordRemotePath,
+						lastSubmittedBlobSha: blobSha,
+						lastCommitSha: outcome.prHeadSha,
+						lastPrNumber: outcome.prNumber,
+						prBranch: outcome.prBranch,
+						prHeadSha: outcome.prHeadSha,
+						updatedAt: outcome.updatedAt,
+						history: appendHistoryEntry(rec.history, historyEntry),
+						...(nextPendingMigration !== undefined ? { pendingMigration: nextPendingMigration } : {}),
+					}));
+				}
+				try {
+					await this.deps.indexService.applyBatchPublishResult(pendingPublish.intentId, nextRecords);
+				} catch (error: unknown) {
+					if (error instanceof IndexCorruptedError) {
+						return {
+							kind: 'index-corrupted',
+							primaryError: error.primaryError,
+							backupError: error.backupError,
+							actionError: `Reconciled batch PR #${outcome.prNumber}, but saving the local index failed.`,
+						};
+					}
+					return {
+						kind: 'unresolved',
+						reason: `Reconciled batch PR #${outcome.prNumber}, but saving the local index failed.`,
+						historyUrl: buildHistoryUrl(pendingPublish),
+						pagesFetched: 0,
+						commitsScanned: 0,
+						actionError: sanitizeErrorSummary(error),
+					};
+				}
+				const prUrl = `https://github.com/${encodedOwner}/${encodedRepo}/pull/${outcome.prNumber}`;
+				return {
+					kind: 'resolved-success',
+					summary: `Reconciled batch pull request #${outcome.prNumber} across ${nextRecords.length} notes.`,
+					nextRecords,
+					commitSha: outcome.prHeadSha,
+					commitUrl: null,
+					prNumber: outcome.prNumber,
+					prBranch: outcome.prBranch,
+					prUrl: isSafeHttpsUrl(prUrl, 'github.com') ? prUrl : null,
+				};
+			}
+			case 'pr-merged': {
+				const nextRecords: PublicationIndexRecordV2[] = [];
+				for (const rec of siblingRecords) {
+					const pending = rec.pendingPublish ?? pendingPublish;
+					const remotePath = pending.remotePath;
+					const blobSha = outcome.verifiedNoteBlobShas[remotePath];
+					if (!blobSha) {
+						return {
+							kind: 'unresolved',
+							reason: `Merged PR #${outcome.prNumber} is missing verified blob hash for "${remotePath}".`,
+							historyUrl: buildHistoryUrl(pendingPublish),
+							pagesFetched: 0,
+							commitsScanned: 0,
+							actionError: null,
+						};
+					}
+					const isMigrating = pending.migratedFromRemotePath !== undefined
+						&& pending.oldPathDisposition !== undefined;
+					const oldPathDeleted = isMigrating
+						&& pending.oldPathDisposition === 'delete-old'
+						&& outcome.verifiedOldPathDeletedByLocalPath?.[rec.localPath] === true;
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(rec.history),
+						kind: 'pr-merged',
+						source: 'auto-reconcile',
+						recordedAt: outcome.updatedAt,
+						targetRepo: pendingPublish.targetRepo,
+						targetBranch: pendingPublish.targetBranch,
+						remotePath,
+						commitSha: outcome.commitSha,
+						blobSha,
+						snapshotHash: pending.snapshotHash,
+						prNumber: outcome.prNumber,
+						prBranch: outcome.prBranch ?? pendingPublish.prBranch,
+						intentId: safePendingIntentId,
+						submittedMismatch: blobSha !== pending.expectedBlobSha,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: pending.migratedFromRemotePath,
+								oldPathDisposition: pending.oldPathDisposition,
+								oldPathDeleted,
+							}
+							: {}),
+					};
+					nextRecords.push(buildRecordWithoutPending(rec, {
+						remotePath,
+						lastMergedBlobSha: blobSha,
+						lastSubmittedBlobSha: blobSha,
+						lastCommitSha: outcome.commitSha,
+						lastPrNumber: null,
+						prBranch: null,
+						prHeadSha: null,
+						updatedAt: outcome.updatedAt,
+						history: appendHistoryEntry(rec.history, historyEntry),
+					}));
+				}
+				try {
+					await this.deps.indexService.applyBatchPublishResult(pendingPublish.intentId, nextRecords);
+				} catch (error: unknown) {
+					if (error instanceof IndexCorruptedError) {
+						return {
+							kind: 'index-corrupted',
+							primaryError: error.primaryError,
+							backupError: error.backupError,
+							actionError: `Reconciled merged batch PR #${outcome.prNumber}, but saving the local index failed.`,
+						};
+					}
+					return {
+						kind: 'unresolved',
+						reason: `Reconciled merged batch PR #${outcome.prNumber}, but saving the local index failed.`,
+						historyUrl: buildHistoryUrl(pendingPublish),
+						pagesFetched: 0,
+						commitsScanned: 0,
+						actionError: sanitizeErrorSummary(error),
+					};
+				}
+				const prUrl = `https://github.com/${encodedOwner}/${encodedRepo}/pull/${outcome.prNumber}`;
+				const commitUrl = `https://github.com/${encodedOwner}/${encodedRepo}/commit/${outcome.commitSha}`;
+				return {
+					kind: 'resolved-success',
+					summary: `Reconciled merged batch pull request #${outcome.prNumber} across ${nextRecords.length} notes.`,
+					nextRecords,
+					commitSha: outcome.commitSha,
+					commitUrl: isSafeHttpsUrl(commitUrl, 'github.com') ? commitUrl : null,
+					prNumber: outcome.prNumber,
+					prBranch: outcome.prBranch ?? pendingPublish.prBranch,
+					prUrl: isSafeHttpsUrl(prUrl, 'github.com') ? prUrl : null,
+				};
+			}
+			case 'pr-closed-unmerged': {
+				const nextRecords: PublicationIndexRecordV2[] = siblingRecords.map((rec) => {
+					const pending = rec.pendingPublish ?? pendingPublish;
+					const remotePath = pending.remotePath;
+					const isMigrating = pending.migratedFromRemotePath !== undefined
+						&& pending.oldPathDisposition !== undefined;
+					const retainedRemotePath = pending.migratedFromRemotePath ?? rec.remotePath;
+					const shouldClearLastCommitSha = rec.lastMergedBlobSha === null
+						|| rec.lastCommitSha === rec.prHeadSha
+						|| (outcome.prHeadSha !== null && rec.lastCommitSha === outcome.prHeadSha)
+						|| rec.prHeadSha === null;
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(rec.history),
+						kind: 'pr-closed',
+						source: 'auto-reconcile',
+						recordedAt: outcome.updatedAt,
+						targetRepo: pendingPublish.targetRepo,
+						targetBranch: pendingPublish.targetBranch,
+						remotePath,
+						commitSha: outcome.prHeadSha,
+						blobSha: null,
+						snapshotHash: pending.snapshotHash,
+						prNumber: outcome.prNumber,
+						prBranch: outcome.prBranch ?? pendingPublish.prBranch,
+						intentId: safePendingIntentId,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: pending.migratedFromRemotePath,
+								oldPathDisposition: pending.oldPathDisposition,
+								oldPathDeleted: false,
+							}
+							: {}),
+					};
+					return buildRecordWithoutPending(rec, {
+						remotePath: retainedRemotePath,
+						lastSubmittedBlobSha: rec.lastMergedBlobSha,
+						lastCommitSha: shouldClearLastCommitSha ? null : rec.lastCommitSha,
+						lastPrNumber: null,
+						prBranch: null,
+						prHeadSha: null,
+						updatedAt: outcome.updatedAt,
+						history: appendHistoryEntry(rec.history, historyEntry),
+					});
+				});
+				try {
+					await this.deps.indexService.applyBatchPublishResult(pendingPublish.intentId, nextRecords);
+				} catch (error: unknown) {
+					if (error instanceof IndexCorruptedError) {
+						return {
+							kind: 'index-corrupted',
+							primaryError: error.primaryError,
+							backupError: error.backupError,
+							actionError: 'Batch PR closed without merging, but clearing pending state failed.',
+						};
+					}
+					return {
+						kind: 'unresolved',
+						reason: 'Batch PR closed without merging, but clearing pending state failed.',
+						historyUrl: buildHistoryUrl(pendingPublish),
+						pagesFetched: 0,
+						commitsScanned: 0,
+						actionError: sanitizeErrorSummary(error),
+					};
+				}
+				return {
+					kind: 'resolved-cleared',
+					summary: outcome.reason,
+					advisory: `Batch pull request #${outcome.prNumber} was closed without merging. Pending publish locks were cleared across ${nextRecords.length} notes.`,
+					nextRecords,
+				};
+			}
+			case 'not-found-cleared': {
+				if (safePendingIntentId !== null) {
+					const nextRecords: PublicationIndexRecordV2[] = siblingRecords.map((rec) => {
+						const pending = rec.pendingPublish ?? pendingPublish;
+						const remotePath = pending.remotePath;
+						const isMigrating = pending.migratedFromRemotePath !== undefined
+							&& pending.oldPathDisposition !== undefined;
+						const retainedRemotePath = pending.migratedFromRemotePath ?? rec.remotePath;
+						const historyEntry: PublicationHistoryEntryV2 = {
+							entryId: this.nextHistoryEntryId(rec.history),
+							kind: 'reconciled-not-landed',
+							source: 'auto-reconcile',
+							recordedAt: outcome.updatedAt,
+							targetRepo: pendingPublish.targetRepo,
+							targetBranch: pendingPublish.targetBranch,
+							remotePath,
+							commitSha: null,
+							blobSha: null,
+							snapshotHash: pending.snapshotHash,
+							prNumber: rec.lastPrNumber,
+							prBranch: pendingPublish.prBranch,
+							intentId: safePendingIntentId,
+							...(isMigrating
+								? {
+									migratedFromRemotePath: pending.migratedFromRemotePath,
+									oldPathDisposition: pending.oldPathDisposition,
+									oldPathDeleted: false,
+								}
+								: {}),
+						};
+						return buildRecordWithoutPending(rec, {
+							remotePath: retainedRemotePath,
+							updatedAt: outcome.updatedAt,
+							history: appendHistoryEntry(rec.history, historyEntry),
+						});
+					});
+					try {
+						await this.deps.indexService.applyBatchPublishResult(pendingPublish.intentId, nextRecords);
+					} catch (error: unknown) {
+						if (error instanceof IndexCorruptedError) {
+							return {
+								kind: 'index-corrupted',
+								primaryError: error.primaryError,
+								backupError: error.backupError,
+								actionError: 'No matching batch commit landed, but clearing local locks failed.',
+							};
+						}
+						return {
+							kind: 'unresolved',
+							reason: 'No matching batch commit landed, but clearing local locks failed.',
+							historyUrl: buildHistoryUrl(pendingPublish),
+							pagesFetched: 0,
+							commitsScanned: 0,
+							actionError: sanitizeErrorSummary(error),
+						};
+					}
+					return {
+						kind: 'resolved-cleared',
+						summary: outcome.reason,
+						advisory: `Batch pending publish locks were cleared safely across ${nextRecords.length} notes because no matching commit landed.`,
+						nextRecords,
+					};
+				}
+				try {
+					await this.deps.indexService.clearBatchPendingPublish(
+						pendingPublish.intentId,
+						siblingRecords.map((rec) => ({ localPath: rec.localPath, profileId: rec.profileId })),
+					);
+				} catch (error: unknown) {
+					return {
+						kind: 'unresolved',
+						reason: 'No matching batch commit landed, but clearing local locks failed.',
+						historyUrl: buildHistoryUrl(pendingPublish),
+						pagesFetched: 0,
+						commitsScanned: 0,
+						actionError: sanitizeErrorSummary(error),
+					};
+				}
+				return {
+					kind: 'resolved-cleared',
+					summary: outcome.reason,
+					advisory: 'Batch pending publish locks were cleared safely.',
+					nextRecords: null,
+				};
+			}
+			case 'unresolved-reconciliation-required':
+				return {
+					kind: 'unresolved',
+					reason: outcome.reason,
+					historyUrl: isSafeHttpsUrl(outcome.historyUrl, 'github.com')
+						? outcome.historyUrl
+						: buildHistoryUrl(pendingPublish),
+					pagesFetched: outcome.pagesFetched,
+					commitsScanned: outcome.commitsScanned,
+					actionError: null,
+				};
+			case 'failed':
+				return {
+					kind: 'unresolved',
+					reason: 'Automatic batch reconciliation failed.',
+					historyUrl: buildHistoryUrl(pendingPublish),
+					pagesFetched: 0,
+					commitsScanned: 0,
+					actionError: outcome.summary,
+				};
+		}
+	}
+
+	private async manualBindBatchCommitShaCore(
+		profile: AstroSiteProfileV1,
+		token: string,
+		pendingPublish: PendingPublishIntentV1,
+		siblingRecords: readonly PublicationIndexRecordV2[],
+		normalizedSha: GitCommitSha1,
+	): Promise<
+		| {
+			readonly ok: true;
+			readonly nextRecords: readonly PublicationIndexRecordV2[];
+			readonly summary: string;
+			readonly commitSha: GitCommitSha1;
+			readonly commitUrl: string | null;
+			readonly prNumber: number | null;
+			readonly prBranch: string | null;
+			readonly prUrl: string | null;
+		}
+		| { readonly ok: false; readonly error: string }
+	> {
+		if (this.deps.gitProvider.verifyBatchCommitBySha === undefined) {
+			return { ok: false, error: 'The active Git provider does not support batch commit verification.' };
+		}
+		const remotePaths = siblingRecords.map((rec) => rec.pendingPublish?.remotePath ?? rec.remotePath);
+		const oldRemotePathEntries = siblingRecords
+			.filter((rec) => rec.pendingPublish?.migratedFromRemotePath !== undefined)
+			.map((rec) => ({
+				localPath: rec.localPath,
+				remotePath: rec.pendingPublish?.remotePath ?? rec.remotePath,
+				oldRemotePath: rec.pendingPublish?.migratedFromRemotePath as PosixRelativePath,
+			}));
+		const pendingContext: PendingCommitVerificationContext = {
+			intentId: pendingPublish.intentId,
+			publishMode: pendingPublish.publishMode,
+			targetRepo: pendingPublish.targetRepo,
+			targetBranch: pendingPublish.targetBranch,
+			prBranch: pendingPublish.prBranch,
+			expectedPrNumber: null,
+			baseCommitSha: pendingPublish.baseCommitSha ?? null,
+			...(oldRemotePathEntries.length > 0 ? { oldRemotePathEntries } : {}),
+		};
+		let verification: Awaited<ReturnType<NonNullable<GitProviderPort['verifyBatchCommitBySha']>>>;
+		try {
+			verification = await this.deps.gitProvider.verifyBatchCommitBySha(
+				profile,
+				token,
+				normalizedSha,
+				remotePaths,
+				pendingContext,
+			);
+		} catch (error: unknown) {
+			return { ok: false, error: sanitizeErrorSummary(error) };
+		}
+		if (!verification.ok) {
+			return { ok: false, error: verification.summary };
+		}
+
+		const safePendingIntentId = isSafeHistoryIntentId(pendingPublish.intentId)
+			? pendingPublish.intentId
+			: null;
+		const nowIso = this.deps.clock.nowIso();
+		const nextRecords: PublicationIndexRecordV2[] = [];
+		let prNumber: number | null = null;
+		let prBranch: string | null = null;
+		let prUrl: string | null = null;
+		const [owner = '', repo = ''] = pendingPublish.targetRepo.split('/');
+		const encodedOwner = encodeURIComponent(owner);
+		const encodedRepo = encodeURIComponent(repo);
+
+		if (pendingPublish.publishMode === 'direct') {
+			const hasDeleteOldMigration = siblingRecords.some(
+				(rec) => rec.pendingPublish?.migratedFromRemotePath !== undefined && rec.pendingPublish.oldPathDisposition === 'delete-old',
+			);
+			if (hasDeleteOldMigration && verification.oldPathCheckAmbiguous === true) {
+				return {
+					ok: false,
+					error: `Could not verify unambiguously whether deleted old remote file(s) are absent in commit ${verification.commitSha.slice(0, 8)}; check GitHub manually before binding.`,
+				};
+			}
+			for (const rec of siblingRecords) {
+				const pending = rec.pendingPublish ?? pendingPublish;
+				const remotePath = pending.remotePath;
+				const blobSha = verification.verifiedNoteBlobShas[remotePath];
+				if (!blobSha) {
+					return { ok: false, error: `Commit ${normalizedSha.slice(0, 8)} is missing verified blob SHA for "${remotePath}".` };
+				}
+				const isMigrating = pending.migratedFromRemotePath !== undefined
+					&& pending.oldPathDisposition !== undefined;
+				const oldPathDeleted = isMigrating
+					&& pending.oldPathDisposition === 'delete-old'
+					&& verification.verifiedOldPathDeletedByLocalPath?.[rec.localPath] === true;
+				const historyEntry: PublicationHistoryEntryV2 = {
+					entryId: this.nextHistoryEntryId(rec.history),
+					kind: 'committed-direct',
+					source: 'manual-bind',
+					recordedAt: nowIso,
+					targetRepo: pendingPublish.targetRepo,
+					targetBranch: pendingPublish.targetBranch,
+					remotePath,
+					commitSha: verification.commitSha,
+					blobSha,
+					snapshotHash: pending.snapshotHash,
+					prNumber: null,
+					prBranch: null,
+					intentId: safePendingIntentId,
+					...(isMigrating
+						? {
+							migratedFromRemotePath: pending.migratedFromRemotePath,
+							oldPathDisposition: pending.oldPathDisposition,
+							oldPathDeleted,
+						}
+						: {}),
+				};
+				nextRecords.push(buildRecordWithoutPending(rec, {
+					remotePath,
+					lastMergedBlobSha: blobSha,
+					lastSubmittedBlobSha: blobSha,
+					lastCommitSha: verification.commitSha,
+					lastPrNumber: null,
+					prBranch: null,
+					prHeadSha: null,
+					updatedAt: nowIso,
+					history: appendHistoryEntry(rec.history, historyEntry),
+				}));
+			}
+		} else {
+			const pr = verification.associatedPr;
+			if (!pr) {
+				return { ok: false, error: 'Pull request verification metadata is missing; cannot bind batch commit SHA.' };
+			}
+			prNumber = pr.prNumber;
+			prBranch = pr.headRef;
+			const candidatePrUrl = `https://github.com/${encodedOwner}/${encodedRepo}/pull/${pr.prNumber}`;
+			prUrl = isSafeHttpsUrl(candidatePrUrl, 'github.com') ? candidatePrUrl : null;
+			if (pr.merged && pr.mergeCommitSha !== null && pr.mergedNoteBlobShas !== null) {
+				const hasDeleteOldMigration = siblingRecords.some(
+					(rec) => rec.pendingPublish?.migratedFromRemotePath !== undefined && rec.pendingPublish.oldPathDisposition === 'delete-old',
+				);
+				if (hasDeleteOldMigration && verification.oldPathCheckAmbiguous === true) {
+					return {
+						ok: false,
+						error: `Could not verify unambiguously whether deleted old remote file(s) are absent in merged PR #${pr.prNumber}; check GitHub manually before binding.`,
+					};
+				}
+				for (const rec of siblingRecords) {
+					const pending = rec.pendingPublish ?? pendingPublish;
+					const remotePath = pending.remotePath;
+					const blobSha = pr.mergedNoteBlobShas[remotePath];
+					if (!blobSha) {
+						return { ok: false, error: `Merged PR #${pr.prNumber} is missing verified blob SHA for "${remotePath}".` };
+					}
+					const isMigrating = pending.migratedFromRemotePath !== undefined
+						&& pending.oldPathDisposition !== undefined;
+					const oldPathDeleted = isMigrating
+						&& pending.oldPathDisposition === 'delete-old'
+						&& verification.verifiedOldPathDeletedByLocalPath?.[rec.localPath] === true;
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(rec.history),
+						kind: 'pr-merged',
+						source: 'manual-bind',
+						recordedAt: nowIso,
+						targetRepo: pendingPublish.targetRepo,
+						targetBranch: pendingPublish.targetBranch,
+						remotePath,
+						commitSha: pr.mergeCommitSha,
+						blobSha,
+						snapshotHash: pending.snapshotHash,
+						prNumber: pr.prNumber,
+						prBranch: pr.headRef,
+						intentId: safePendingIntentId,
+						submittedMismatch: blobSha !== pending.expectedBlobSha,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: pending.migratedFromRemotePath,
+								oldPathDisposition: pending.oldPathDisposition,
+								oldPathDeleted,
+							}
+							: {}),
+					};
+					nextRecords.push(buildRecordWithoutPending(rec, {
+						remotePath,
+						lastMergedBlobSha: blobSha,
+						lastSubmittedBlobSha: blobSha,
+						lastCommitSha: pr.mergeCommitSha,
+						lastPrNumber: null,
+						prBranch: null,
+						prHeadSha: null,
+						updatedAt: nowIso,
+						history: appendHistoryEntry(rec.history, historyEntry),
+					}));
+				}
+			} else if (pr.state === 'open') {
+				for (const rec of siblingRecords) {
+					const pending = rec.pendingPublish ?? pendingPublish;
+					const remotePath = pending.remotePath;
+					const blobSha = verification.verifiedNoteBlobShas[remotePath];
+					if (!blobSha) {
+						return { ok: false, error: `Open PR #${pr.prNumber} is missing verified blob SHA for "${remotePath}".` };
+					}
+					const isMigrating = pending.migratedFromRemotePath !== undefined
+						&& pending.oldPathDisposition !== undefined;
+					const nextRecordRemotePath = isMigrating && pending.migratedFromRemotePath !== undefined
+						? pending.migratedFromRemotePath
+						: remotePath;
+					const nextPendingMigration: PendingMigrationV2 | undefined = isMigrating && pending.oldPathDisposition !== undefined
+						? {
+							targetRemotePath: remotePath,
+							oldPathDisposition: pending.oldPathDisposition,
+							expectedOldRemoteBlobSha: pending.oldPathDisposition === 'delete-old'
+								? (pending.expectedOldRemoteBlobSha ?? null)
+								: null,
+						}
+						: undefined;
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(rec.history),
+						kind: rec.lastPrNumber === pr.prNumber ? 'pr-updated' : 'pr-opened',
+						source: 'manual-bind',
+						recordedAt: nowIso,
+						targetRepo: pendingPublish.targetRepo,
+						targetBranch: pendingPublish.targetBranch,
+						remotePath,
+						commitSha: verification.commitSha,
+						blobSha,
+						snapshotHash: pending.snapshotHash,
+						prNumber: pr.prNumber,
+						prBranch: pr.headRef,
+						intentId: safePendingIntentId,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: pending.migratedFromRemotePath,
+								oldPathDisposition: pending.oldPathDisposition,
+								oldPathDeleted: false,
+							}
+							: {}),
+					};
+					nextRecords.push(buildRecordWithoutPending(rec, {
+						remotePath: nextRecordRemotePath,
+						lastSubmittedBlobSha: blobSha,
+						lastCommitSha: verification.commitSha,
+						lastPrNumber: pr.prNumber,
+						prBranch: pr.headRef,
+						prHeadSha: verification.commitSha,
+						updatedAt: nowIso,
+						history: appendHistoryEntry(rec.history, historyEntry),
+						...(nextPendingMigration !== undefined ? { pendingMigration: nextPendingMigration } : {}),
+					}));
+				}
+			} else {
+				return { ok: false, error: `Associated pull request #${pr.prNumber} is neither open nor merged.` };
+			}
+		}
+
+		const postMismatch = await this.verifyLiveProfileMatchesBatchPending(profile, pendingPublish, siblingRecords, 'binding a batch commit SHA');
+		if (postMismatch !== null) {
+			return { ok: false, error: postMismatch };
+		}
+		try {
+			await this.deps.indexService.applyBatchPublishResult(pendingPublish.intentId, nextRecords);
+		} catch (error: unknown) {
+			return { ok: false, error: sanitizeErrorSummary(error) };
+		}
+		return {
+			ok: true,
+			nextRecords,
+			summary: `Verified batch commit ${verification.commitSha.slice(0, 8)} across ${nextRecords.length} notes.`,
+			commitSha: verification.commitSha,
+			commitUrl: verification.commitUrl,
+			prNumber,
+			prBranch,
+			prUrl,
+		};
+	}
+
+	private async manualConfirmBatchNotLandedCore(
+		profile: AstroSiteProfileV1,
+		pendingPublish: PendingPublishIntentV1,
+		siblingRecords: readonly PublicationIndexRecordV2[],
+	): Promise<{ readonly ok: true; readonly nextRecords: readonly PublicationIndexRecordV2[] | null } | { readonly ok: false; readonly error: string }> {
+		const mismatch = await this.verifyLiveProfileMatchesBatchPending(profile, pendingPublish, siblingRecords, 'clearing batch pending state');
+		if (mismatch !== null) {
+			return { ok: false, error: mismatch };
+		}
+		const safePendingIntentId = isSafeHistoryIntentId(pendingPublish.intentId)
+			? pendingPublish.intentId
+			: null;
+		try {
+			if (safePendingIntentId !== null) {
+				const nowIso = this.deps.clock.nowIso();
+				const nextRecords: PublicationIndexRecordV2[] = siblingRecords.map((rec) => {
+					const pending = rec.pendingPublish ?? pendingPublish;
+					const isMigrating = pending.migratedFromRemotePath !== undefined
+						&& pending.oldPathDisposition !== undefined;
+					const retainedRemotePath = pending.migratedFromRemotePath ?? rec.remotePath;
+					const historyEntry: PublicationHistoryEntryV2 = {
+						entryId: this.nextHistoryEntryId(rec.history),
+						kind: 'reconciled-not-landed',
+						source: 'manual-not-landed',
+						recordedAt: nowIso,
+						targetRepo: rec.targetRepo,
+						targetBranch: rec.targetBranch,
+						remotePath: pending.remotePath,
+						commitSha: null,
+						blobSha: null,
+						snapshotHash: pending.snapshotHash,
+						prNumber: rec.lastPrNumber,
+						prBranch: rec.prBranch,
+						intentId: safePendingIntentId,
+						...(isMigrating
+							? {
+								migratedFromRemotePath: pending.migratedFromRemotePath,
+								oldPathDisposition: pending.oldPathDisposition,
+								oldPathDeleted: false,
+							}
+							: {}),
+					};
+					return buildRecordWithoutPending(rec, {
+						remotePath: retainedRemotePath,
+						updatedAt: nowIso,
+						history: appendHistoryEntry(rec.history, historyEntry),
+					});
+				});
+				await this.deps.indexService.applyBatchPublishResult(pendingPublish.intentId, nextRecords);
+				return { ok: true, nextRecords };
+			}
+			await this.deps.indexService.clearBatchPendingPublish(
+				pendingPublish.intentId,
+				siblingRecords.map((rec) => ({ localPath: rec.localPath, profileId: rec.profileId })),
+			);
+			return { ok: true, nextRecords: null };
+		} catch (error: unknown) {
+			return { ok: false, error: sanitizeErrorSummary(error) };
+		}
+	}
+
+	private async refreshActiveSingleNoteQuietly(): Promise<void> {
+		if (
+			this.state.kind !== 'preparing'
+			&& this.state.kind !== 'confirming'
+			&& this.state.kind !== 'publishing'
+			&& this.state.kind !== 'reconciling'
+		) {
+			try {
+				await this.selectNoteInternal(this.state.context.activeSourcePath, { forceRefresh: true });
+			} catch {
+				// Best-effort refresh after batch completion; batch state already reflects persisted truth.
+			}
+		}
 	}
 
 	private emit(nextState: WorkflowViewState): WorkflowViewState {
@@ -3648,6 +9353,7 @@ function buildRecordWithoutPending(
 		readonly updatedAt: PublicationIndexRecordV2['updatedAt'];
 		readonly lastVerifiedLive?: VerifiedLiveEvidenceV2 | null;
 		readonly history?: readonly PublicationHistoryEntryV2[];
+		readonly pendingMigration?: PendingMigrationV2;
 	},
 ): PublicationIndexRecordV2 {
 	return {
@@ -3670,6 +9376,7 @@ function buildRecordWithoutPending(
 			: {}),
 		lastVerifiedLive: updates.lastVerifiedLive !== undefined ? updates.lastVerifiedLive : base.lastVerifiedLive,
 		history: updates.history !== undefined ? updates.history : base.history,
+		...(updates.pendingMigration !== undefined ? { pendingMigration: updates.pendingMigration } : {}),
 	};
 }
 

@@ -5,6 +5,8 @@ import {
 	type DeploymentVerificationConfigV1,
 } from './deployment-verification';
 import {
+	GITHUB_PAT_SECRET_ID,
+	githubPatSecretIdForProfile,
 	hasControlCharacter,
 	hasUnsafeKeysDeep,
 	isPlainRecord,
@@ -15,6 +17,8 @@ import {
 } from './v422-security';
 
 export { isValidSiteBase };
+
+export const MAX_SITE_PROFILES = 20 as const;
 
 export interface AstroSiteProfileV1 {
 	readonly schemaVersion: 1;
@@ -38,12 +42,20 @@ export interface PluginSettingsEnvelopeV3 {
 	readonly legacyQueueArchive?: unknown;
 }
 
+export interface PluginSettingsEnvelopeV4 {
+	readonly schemaVersion: 4;
+	readonly profiles: readonly AstroSiteProfileV1[];
+	readonly activeProfileId: string | null;
+	readonly legacyQueueArchive?: unknown;
+}
+
 export type PluginDataLoadResult =
-	| { readonly kind: 'fresh-empty'; readonly envelope: PluginSettingsEnvelopeV3 }
-	| { readonly kind: 'v3'; readonly envelope: PluginSettingsEnvelopeV3 }
-	| { readonly kind: 'legacy-v1'; readonly rawLegacyData: unknown; readonly suggestedEnvelope: PluginSettingsEnvelopeV3 }
-	| { readonly kind: 'legacy-v2'; readonly rawLegacyData: unknown; readonly suggestedEnvelope: PluginSettingsEnvelopeV3 }
-	| { readonly kind: 'corrupted'; readonly error: string; readonly rawData: unknown };
+	| { readonly kind: 'fresh-empty'; readonly envelope: PluginSettingsEnvelopeV4 }
+	| { readonly kind: 'v4'; readonly envelope: PluginSettingsEnvelopeV4 }
+	| { readonly kind: 'v3'; readonly envelope: PluginSettingsEnvelopeV3; readonly suggestedEnvelope: PluginSettingsEnvelopeV4 }
+	| { readonly kind: 'legacy-v1'; readonly rawLegacyData: unknown; readonly suggestedEnvelope: PluginSettingsEnvelopeV4 }
+	| { readonly kind: 'legacy-v2'; readonly rawLegacyData: unknown; readonly suggestedEnvelope: PluginSettingsEnvelopeV4 }
+	| { readonly kind: 'corrupted'; readonly error: string; readonly rawData: unknown; readonly unsupportedFutureVersion?: boolean };
 
 export type SiteProfileParseResult =
 	| { readonly ok: true; readonly value: AstroSiteProfileV1 }
@@ -87,6 +99,17 @@ const PROFILE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 const V3_ENVELOPE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
 	'schemaVersion',
 	'activeProfile',
+	'legacyQueueArchive',
+]);
+
+const V4_ENVELOPE_REQUIRED_KEYS: readonly string[] = [
+	'schemaVersion',
+	'profiles',
+	'activeProfileId',
+];
+
+const V4_ENVELOPE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+	...V4_ENVELOPE_REQUIRED_KEYS,
 	'legacyQueueArchive',
 ]);
 
@@ -223,8 +246,9 @@ export function parsePluginDataEnvelope(raw: unknown): PluginDataLoadResult {
 		return {
 			kind: 'fresh-empty',
 			envelope: {
-				schemaVersion: 3,
-				activeProfile: null,
+				schemaVersion: 4,
+				profiles: [],
+				activeProfileId: null,
 			},
 		};
 	}
@@ -234,6 +258,135 @@ export function parsePluginDataEnvelope(raw: unknown): PluginDataLoadResult {
 			kind: 'corrupted',
 			error: 'Plugin data has unsafe keys or is not a plain object.',
 			rawData: raw,
+		};
+	}
+
+	if (typeof raw.schemaVersion === 'number' && Number.isFinite(raw.schemaVersion) && raw.schemaVersion > 4) {
+		return {
+			kind: 'corrupted',
+			error: `Plugin settings schema version ${raw.schemaVersion} is newer than this version of Baukasten Press supports. Upgrade the plugin before modifying settings.`,
+			rawData: raw,
+			unsupportedFutureVersion: true,
+		};
+	}
+
+	if (raw.schemaVersion === 4) {
+		if (!hasAllRequiredAndOnlyAllowedKeys(raw, V4_ENVELOPE_REQUIRED_KEYS, V4_ENVELOPE_ALLOWED_KEYS)) {
+			return {
+				kind: 'corrupted',
+				error: 'Plugin data v4 envelope has unexpected or missing keys.',
+				rawData: raw,
+			};
+		}
+		if (!Array.isArray(raw.profiles)) {
+			return {
+				kind: 'corrupted',
+				error: 'Plugin data v4 profiles must be an array.',
+				rawData: raw,
+			};
+		}
+		if (raw.profiles.length > MAX_SITE_PROFILES) {
+			return {
+				kind: 'corrupted',
+				error: `Plugin data v4 exceeds maximum of ${MAX_SITE_PROFILES} site profiles.`,
+				rawData: raw,
+			};
+		}
+
+		const profiles: AstroSiteProfileV1[] = [];
+		const exactIds = new Set<string>();
+		const seenLowerIds = new Set<string>();
+		const seenSecretIds = new Set<string>();
+
+		for (let index = 0; index < raw.profiles.length; index += 1) {
+			if (!Object.prototype.hasOwnProperty.call(raw.profiles, index)) {
+				return {
+					kind: 'corrupted',
+					error: 'Plugin data v4 profiles array must not contain sparse holes.',
+					rawData: raw,
+				};
+			}
+			const parsedProfile = parseAstroSiteProfileV1(raw.profiles[index]);
+			if (!parsedProfile.ok) {
+				return {
+					kind: 'corrupted',
+					error: parsedProfile.error,
+					rawData: raw,
+				};
+			}
+			const profile = parsedProfile.value;
+			const lowerId = profile.profileId.toLowerCase();
+			if (lowerId === GITHUB_PAT_SECRET_ID) {
+				return {
+					kind: 'corrupted',
+					error: `Site profile ID "${profile.profileId}" collides with a reserved secret identifier.`,
+					rawData: raw,
+				};
+			}
+			if (exactIds.has(profile.profileId) || seenLowerIds.has(lowerId)) {
+				return {
+					kind: 'corrupted',
+					error: `Duplicate site profile ID "${profile.profileId}" detected (case-insensitive uniqueness required).`,
+					rawData: raw,
+				};
+			}
+			let secretId: string;
+			try {
+				secretId = githubPatSecretIdForProfile(profile.profileId);
+			} catch (error: unknown) {
+				return {
+					kind: 'corrupted',
+					error: error instanceof Error ? error.message : 'Invalid site profile ID for secret derivation.',
+					rawData: raw,
+				};
+			}
+			if (seenSecretIds.has(secretId)) {
+				return {
+					kind: 'corrupted',
+					error: `Site profile ID "${profile.profileId}" collides on derived credential storage key.`,
+					rawData: raw,
+				};
+			}
+			exactIds.add(profile.profileId);
+			seenLowerIds.add(lowerId);
+			seenSecretIds.add(secretId);
+			profiles.push(profile);
+		}
+
+		let activeProfileId: string | null = null;
+		if (raw.activeProfileId !== null) {
+			if (!isValidProfileId(raw.activeProfileId) || !exactIds.has(raw.activeProfileId)) {
+				return {
+					kind: 'corrupted',
+					error: 'Plugin data v4 activeProfileId does not match any configured profile.',
+					rawData: raw,
+				};
+			}
+			activeProfileId = raw.activeProfileId;
+		}
+		if (profiles.length === 0 && activeProfileId !== null) {
+			return {
+				kind: 'corrupted',
+				error: 'Plugin data v4 activeProfileId must be null when no profiles exist.',
+				rawData: raw,
+			};
+		}
+
+		const hasArchive = Object.prototype.hasOwnProperty.call(raw, 'legacyQueueArchive') && raw.legacyQueueArchive !== undefined;
+		return {
+			kind: 'v4',
+			envelope: hasArchive
+				? {
+					schemaVersion: 4,
+					profiles,
+					activeProfileId,
+					legacyQueueArchive: raw.legacyQueueArchive,
+				}
+				: {
+					schemaVersion: 4,
+					profiles,
+					activeProfileId,
+				},
 		};
 	}
 
@@ -257,22 +410,43 @@ export function parsePluginDataEnvelope(raw: unknown): PluginDataLoadResult {
 					rawData: raw,
 				};
 			}
+			if (parsedProfile.value.profileId.toLowerCase() === GITHUB_PAT_SECRET_ID) {
+				return {
+					kind: 'corrupted',
+					error: `Site profile ID "${parsedProfile.value.profileId}" collides with a reserved secret identifier.`,
+					rawData: raw,
+				};
+			}
 			activeProfile = parsedProfile.value;
 		}
 
 		const hasArchive = Object.prototype.hasOwnProperty.call(raw, 'legacyQueueArchive') && raw.legacyQueueArchive !== undefined;
+		const v3Envelope: PluginSettingsEnvelopeV3 = hasArchive
+			? {
+				schemaVersion: 3,
+				activeProfile,
+				legacyQueueArchive: raw.legacyQueueArchive,
+			}
+			: {
+				schemaVersion: 3,
+				activeProfile,
+			};
+		const suggestedEnvelope: PluginSettingsEnvelopeV4 = hasArchive
+			? {
+				schemaVersion: 4,
+				profiles: activeProfile ? [activeProfile] : [],
+				activeProfileId: activeProfile?.profileId ?? null,
+				legacyQueueArchive: raw.legacyQueueArchive,
+			}
+			: {
+				schemaVersion: 4,
+				profiles: activeProfile ? [activeProfile] : [],
+				activeProfileId: activeProfile?.profileId ?? null,
+			};
 		return {
 			kind: 'v3',
-			envelope: hasArchive
-				? {
-					schemaVersion: 3,
-					activeProfile,
-					legacyQueueArchive: raw.legacyQueueArchive,
-				}
-				: {
-					schemaVersion: 3,
-					activeProfile,
-				},
+			envelope: v3Envelope,
+			suggestedEnvelope,
 		};
 	}
 
@@ -281,8 +455,9 @@ export function parsePluginDataEnvelope(raw: unknown): PluginDataLoadResult {
 			kind: 'legacy-v1',
 			rawLegacyData: raw,
 			suggestedEnvelope: {
-				schemaVersion: 3,
-				activeProfile: null,
+				schemaVersion: 4,
+				profiles: [],
+				activeProfileId: null,
 				legacyQueueArchive: raw,
 			},
 		};
@@ -293,8 +468,9 @@ export function parsePluginDataEnvelope(raw: unknown): PluginDataLoadResult {
 			kind: 'legacy-v2',
 			rawLegacyData: raw,
 			suggestedEnvelope: {
-				schemaVersion: 3,
-				activeProfile: null,
+				schemaVersion: 4,
+				profiles: [],
+				activeProfileId: null,
 				legacyQueueArchive: raw,
 			},
 		};

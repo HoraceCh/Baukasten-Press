@@ -24,6 +24,7 @@ import {
 	PublicationIndexService,
 	type IndexStoragePort,
 } from '../src/application/publication-index-service';
+import { ContentPipeline } from '../src/application/content-pipeline';
 import { SiteProfileService } from '../src/application/site-profile-service';
 import type {
 	ClockPort,
@@ -32,6 +33,8 @@ import type {
 	HttpTransportPort,
 	SecretCredentialPort,
 	SiteProfileStorePort,
+	VaultSourcePort,
+	YamlCodecPort,
 } from '../src/application/ports';
 import {
 	deriveReusableRemoteAssetBlobs,
@@ -55,7 +58,7 @@ import {
 	parsePluginDataEnvelope,
 	type AstroSiteProfileV1,
 	type PluginDataLoadResult,
-	type PluginSettingsEnvelopeV3,
+	type PluginSettingsEnvelopeV4,
 } from '../src/contracts/site-profile';
 import { ConfirmationSessionRegistry } from '../src/contracts/v422-security';
 import {
@@ -315,7 +318,7 @@ test('P1-01 Direct Push executes atomic blob+SHA verify+tree+commit(trailer)+PAT
 			return makeResponse(201, { sha: expected });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-next-1' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '1') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -476,7 +479,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(201, { sha: remoteSha });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-pr-1' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '2') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -544,7 +547,7 @@ test('P1-04..P1-08 & C-01 cover all PR creation, synchronous ref update, merge r
 			return makeResponse(201, { sha: remoteSha });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-pr-next' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '3') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -732,7 +735,7 @@ test('P1-09..P1-11 (C-06) pendingPublish WAL reconciliation, bounded scan cap, z
 			return makeResponse(201, { sha: BLOB_MERGED });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-next' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '4') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -1023,21 +1026,21 @@ test('ERRATA-02 PublicationIndexService manages backups, EBUSY retries, failover
 
 test('SiteProfileService fails closed on corrupted data, preserves legacyQueueArchive, and isolates PAT storage', async () => {
 	let storedRaw: unknown = { schemaVersion: 1, queue: [{ sourcePath: 'Notes/Legacy.md', queuedAt: T0 }] };
-	let storedSecret: string | null = null;
+	const storedSecrets = new Map<string, string>();
 
 	const store: SiteProfileStorePort = {
 		loadEnvelope: async (): Promise<PluginDataLoadResult> => parsePluginDataEnvelope(storedRaw),
-		saveEnvelope: async (envelope: PluginSettingsEnvelopeV3): Promise<void> => {
+		saveEnvelope: async (envelope: PluginSettingsEnvelopeV4): Promise<void> => {
 			storedRaw = envelope;
 		},
 	};
 	const secrets: SecretCredentialPort = {
-		getGitHubPat: async () => storedSecret,
-		setGitHubPat: async (token) => {
-			storedSecret = token;
+		getGitHubPat: async (profileId) => storedSecrets.get(profileId) ?? null,
+		setGitHubPat: async (profileId, token) => {
+			storedSecrets.set(profileId, token);
 		},
-		clearGitHubPat: async () => {
-			storedSecret = null;
+		clearGitHubPat: async (profileId) => {
+			storedSecrets.delete(profileId);
 		},
 	};
 
@@ -1047,25 +1050,27 @@ test('SiteProfileService fails closed on corrupted data, preserves legacyQueueAr
 
 	const profile = makeProfile({ targetRepo: 'horace/astro-blog' });
 	await service.saveProfile(profile);
-	const afterSave = storedRaw as PluginSettingsEnvelopeV3;
-	assert.equal(afterSave.schemaVersion, 3);
+	const afterSave = storedRaw as PluginSettingsEnvelopeV4;
+	assert.equal(afterSave.schemaVersion, 4);
+	assert.equal(afterSave.activeProfileId, profile.profileId);
+	assert.deepEqual(afterSave.profiles, [profile]);
 	assert.deepEqual(afterSave.legacyQueueArchive, { schemaVersion: 1, queue: [{ sourcePath: 'Notes/Legacy.md', queuedAt: T0 }] });
 
 	// PAT management delegates exclusively to SecretCredentialPort and never touches data.json.
-	assert.equal(await service.getPatPresence(), false);
-	const badPat = await service.savePat('Bearer ghp_wrong');
+	assert.equal(await service.getPatPresence(profile.profileId), false);
+	const badPat = await service.savePat(profile.profileId, 'Bearer ghp_wrong');
 	assert.equal(badPat.ok, false);
-	const goodPat = await service.savePat(`  ${VALID_PAT}  `);
+	const goodPat = await service.savePat(profile.profileId, `  ${VALID_PAT}  `);
 	assert.deepEqual(goodPat, { ok: true, isFineGrained: true });
-	assert.equal(await service.getPatPresence(), true);
+	assert.equal(await service.getPatPresence(profile.profileId), true);
 	assert.equal(JSON.stringify(storedRaw).includes(VALID_PAT), false);
-	await service.clearPat();
-	assert.equal(await service.getPatPresence(), false);
+	await service.clearPat(profile.profileId);
+	assert.equal(await service.getPatPresence(profile.profileId), false);
 
 	// Corrupted envelope never fabricates default profile and refuses overwrite.
 	storedRaw = { schemaVersion: 99, corrupted: true };
 	assert.equal(await service.getActiveProfile(), null);
-	await assert.rejects(() => service.saveProfile(profile), /corrupted/i);
+	await assert.rejects(() => service.saveProfile(profile), /newer than this version|corrupted/i);
 });
 
 test('G4 regression: resolvePluginDataFromDisk and isSafeManifestId fail closed for malformed, empty, or unreadable data.json', async () => {
@@ -1092,12 +1097,12 @@ test('G4 regression: resolvePluginDataFromDisk and isSafeManifestId fail closed 
 	}, dataPath);
 	assert.equal(absentResult, null);
 
-	// Literal JSON null returns fresh-empty.
+	// Literal JSON null on disk fails closed as corrupted (never silently treated as fresh-empty).
 	const literalNullResult = await resolvePluginDataFromDisk({
 		exists: async () => true,
 		read: async () => 'null',
 	}, dataPath);
-	assert.equal(literalNullResult?.kind, 'fresh-empty');
+	assert.equal(literalNullResult?.kind, 'corrupted');
 
 	// Valid v3 JSON returns v3 envelope.
 	const validV3Json = JSON.stringify({
@@ -2123,7 +2128,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
 			const parsed = JSON.parse(String(req.body)) as { tree: Array<{ path: string; sha: string }> };
 			capturedTreeEntries = parsed.tree;
-			return makeResponse(201, { sha: 'tree-mixed-next' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '5') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2227,7 +2232,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 			return makeResponse(201, { sha: markdownBlobSha1 });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-all-reused' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '6') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2281,7 +2286,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 			return makeResponse(201, { sha: markdownBlobSha1 });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-pr-reused' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '7') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2356,7 +2361,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 				return makeResponse(201, { sha: markdownBlobSha1 });
 			}
 			if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-				return makeResponse(201, { sha: 'tree-pr-post-patch' });
+				return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '8') });
 			}
 			if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 				return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2417,7 +2422,7 @@ test('BAP-106: remote media SHA deduplication, matchedAssetPaths, deriveReusable
 			return makeResponse(201, { sha: markdownBlobSha1 });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-trunc-ok' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + '9') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -2813,7 +2818,7 @@ test('BAP-106 F1 & F3: tiered blob timeouts, zero write retries, transport clamp
 			return makeResponse(201, { sha: noteBlobSha1 });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/trees')) {
-			return makeResponse(201, { sha: 'tree-t2' });
+			return makeResponse(201, { sha: asGitCommitSha1('9'.repeat(39) + 'a') });
 		}
 		if (req.method === 'POST' && req.url.endsWith('/git/commits')) {
 			return makeResponse(201, { sha: COMMIT_NEXT });
@@ -3012,4 +3017,185 @@ test('BAP-106 F1 & F3: tiered blob timeouts, zero write retries, transport clamp
 	);
 	assert.equal(scheduledMs, 1_000);
 	assert.deepEqual(clearedIds, [77]);
+});
+
+test('BAP-108 / BAP-112 / BAP-113: buildPublishedSlugMap strict eligibility, root stem ambiguity, rekey cleanup, and lookupPublishedUrl multi-match fail-closed', async () => {
+	let primary: string | null = null;
+	let backup: string | null = null;
+	const storage: IndexStoragePort = {
+		readPrimary: async () => primary,
+		readBackup: async () => backup,
+		writeBackup: async (content) => { backup = content; },
+		writePrimary: async (content) => { primary = content; },
+	};
+	const service = new PublicationIndexService(storage, { clock: makeFixedClock() });
+	const profile = makeProfile({ siteBase: '/notes/' });
+
+	// 1. First-time open PR (lastMergedBlobSha: null) is excluded.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/OpenPrOnly.md'),
+		remotePath: asPosixRelativePath('src/content/blog/open-pr-only.md'),
+		lastMergedBlobSha: null,
+		lastSubmittedBlobSha: BLOB_OLD,
+		lastPrNumber: 12,
+		prBranch: 'baukasten/open-pr-only',
+		prHeadSha: COMMIT_PR_HEAD,
+	}));
+
+	// 2. Migrating note with pendingMigration uses merged remotePath, NEVER pendingMigration.targetRemotePath.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/Migrating.md'),
+		remotePath: asPosixRelativePath('src/content/blog/old-mig.md'),
+		lastMergedBlobSha: BLOB_OLD,
+		lastPrNumber: 15,
+		prBranch: 'baukasten/mig',
+		prHeadSha: COMMIT_PR_HEAD,
+		pendingMigration: {
+			targetRemotePath: asPosixRelativePath('src/content/blog/new-mig.md'),
+			oldPathDisposition: 'keep-old',
+			expectedOldRemoteBlobSha: null,
+		},
+	}));
+
+	// 3. Non-.md, dotfile, outside-contentDir records are excluded.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/NotMd.txt'),
+		remotePath: asPosixRelativePath('src/content/blog/not-md.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/.md'),
+		remotePath: asPosixRelativePath('src/content/blog/dot-local.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/Outside.md'),
+		remotePath: asPosixRelativePath('src/content/other/outside.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/DotRemote.md'),
+		remotePath: asPosixRelativePath('src/content/blog/.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/HiddenDir.md'),
+		remotePath: asPosixRelativePath('src/content/blog/.hidden/file.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+
+	// 4. Root-level Shared.md + nested b/Shared.md suppress bare "Shared" while keeping path-qualified & .md keys.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Shared.md'),
+		remotePath: asPosixRelativePath('src/content/blog/root-shared.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('b/Shared.md'),
+		remotePath: asPosixRelativePath('src/content/blog/b-shared.md'),
+		lastMergedBlobSha: BLOB_MERGED,
+	}));
+
+	// 5. Index note URL handling.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/Home.md'),
+		remotePath: asPosixRelativePath('src/content/blog/index.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/Guide.md'),
+		remotePath: asPosixRelativePath('src/content/blog/guide/index.md'),
+		lastMergedBlobSha: BLOB_OLD,
+	}));
+
+	// 6. Pending publish intent remotePath is ignored; merged remotePath wins.
+	await service.upsertRecord(makeFakeRecord({
+		localPath: asPosixRelativePath('Notes/PendingUpdate.md'),
+		remotePath: asPosixRelativePath('src/content/blog/merged-update.md'),
+		lastMergedBlobSha: BLOB_OLD,
+		pendingPublish: {
+			intentId: 'pending-slug-intent',
+			publishMode: 'direct',
+			targetRepo: profile.targetRepo,
+			targetBranch: profile.targetBranch,
+			remotePath: asPosixRelativePath('src/content/blog/pending-target.md'),
+			expectedBlobSha: BLOB_DRIFT,
+			snapshotHash: SHA_SNAP,
+			prBranch: null,
+			startedAt: T0,
+			baseCommitSha: COMMIT_BASE,
+		},
+	}));
+
+	const slugMap = await service.buildPublishedSlugMap(profile);
+	assert.equal(slugMap.get('OpenPrOnly'), undefined);
+	assert.equal(slugMap.get('Migrating'), '/notes/old-mig/');
+	assert.equal(Array.from(slugMap.values()).includes('/notes/new-mig/'), false);
+	assert.equal(slugMap.get('NotMd'), undefined);
+	assert.equal(slugMap.get('Notes/NotMd.txt'), undefined);
+	assert.equal(slugMap.get('Outside'), undefined);
+	assert.equal(slugMap.get('DotRemote'), undefined);
+	assert.equal(slugMap.get('HiddenDir'), undefined);
+	assert.equal(slugMap.get('Shared'), undefined);
+	assert.equal(slugMap.get('Shared.md'), '/notes/root-shared/');
+	assert.equal(slugMap.get('b/Shared'), '/notes/b-shared/');
+	assert.equal(slugMap.get('b/Shared.md'), '/notes/b-shared/');
+	assert.equal(slugMap.get('Home'), '/notes/');
+	assert.equal(slugMap.get('Guide'), '/notes/guide/');
+	assert.equal(slugMap.get('PendingUpdate'), '/notes/merged-update/');
+	assert.equal(Array.from(slugMap.values()).includes('/notes/pending-target/'), false);
+
+	// 7. rekeyOnRename leaves zero stale keys in slug map.
+	await service.rekeyOnRename(
+		asPosixRelativePath('Notes/Migrating.md'),
+		asPosixRelativePath('Notes/Migrating Renamed.md'),
+	);
+	const afterRekey = await service.buildPublishedSlugMap(profile);
+	assert.equal(afterRekey.get('Migrating'), undefined);
+	assert.equal(afterRekey.get('Notes/Migrating'), undefined);
+	assert.equal(afterRekey.get('Notes/Migrating.md'), undefined);
+	assert.equal(afterRekey.get('Migrating Renamed'), '/notes/old-mig/');
+	assert.equal(afterRekey.get('Notes/Migrating Renamed.md'), '/notes/old-mig/');
+
+	// 8. lookupPublishedUrl fails closed on multi-match case-insensitive / NFC-NFD ambiguity.
+	const vault: VaultSourcePort = {
+		getConfigDir: () => `.${'obsidian'}`,
+		findUnsavedViews: () => [],
+		readNote: async () => '---\ntitle: Test\n---\n\nLink [[CAFE]] and [[caf\u00e9]].\n',
+		readAssetBytes: async () => null,
+		exists: async () => false,
+		resolveLinkTarget: () => null,
+	};
+	const yamlCodec: YamlCodecPort = {
+		parse: () => ({ title: 'Test' }),
+		stringify: () => 'title: Test\n',
+	};
+	const pipeline = new ContentPipeline(vault, yamlCodec, makeFixedClock());
+	const ambiguousMap = new Map<string, string>([
+		['cafe', '/notes/cafe-lower/'],
+		['Cafe', '/notes/cafe-title/'],
+	]);
+	const processed = await pipeline.process(
+		{
+			sourcePath: asPosixRelativePath('Notes/Test.md'),
+			rawMarkdown: 'See [[CAFE]] and [[normal]].\n',
+			sourceSha256: SHA_NOTE,
+			capturedAt: T0,
+			assets: [],
+		},
+		profile,
+		{
+			publishedSlugMap: new Map<string, string>([
+				...ambiguousMap.entries(),
+				['Normal', '/notes/normal/'],
+				['Normal.md', '/notes/normal/'],
+			]),
+			existingRecord: null,
+			processedAssetPathsBySource: {},
+			resolveVaultAssetPath: () => null,
+		},
+	);
+	assert.equal(processed.ok, false);
+	assert.ok(processed.diagnostics.some((d) => d.code === 'PRIVATE_WIKILINK' && d.refId === 'wikilink:CAFE'));
+	assert.ok(processed.derivedMarkdown.includes('[normal](/notes/normal/)'));
 });

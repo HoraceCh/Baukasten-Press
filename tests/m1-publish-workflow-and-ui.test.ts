@@ -42,7 +42,7 @@ import {
 	parsePluginDataEnvelope,
 	type AstroSiteProfileV1,
 	type PluginDataLoadResult,
-	type PluginSettingsEnvelopeV3,
+	type PluginSettingsEnvelopeV4,
 } from '../src/contracts/site-profile';
 import {
 	ConfirmationSessionRegistry,
@@ -500,13 +500,19 @@ function createHarness(options: {
 
 	const vault = new FakeVault();
 	const remote = new FakeGitHubRemote(options.initialRemoteFiles);
+	const initialProfile = options.profile === undefined ? makeProfile() : options.profile;
 	let storedPluginData: unknown = options.rawPluginData !== undefined
 		? options.rawPluginData
 		: {
-			schemaVersion: 3,
-			activeProfile: options.profile === undefined ? makeProfile() : options.profile,
+			schemaVersion: 4,
+			profiles: initialProfile === null ? [] : [initialProfile],
+			activeProfileId: initialProfile?.profileId ?? null,
 		};
-	let storedPat: string | null = options.token === undefined ? VALID_PAT : options.token;
+	const storedPats = new Map<string, string>();
+	const initialToken = options.token === undefined ? VALID_PAT : options.token;
+	if (initialToken !== null && initialProfile !== null) {
+		storedPats.set(initialProfile.profileId, initialToken);
+	}
 
 	let primaryIndex: string | null = options.initialIndex
 		? JSON.stringify(options.initialIndex)
@@ -537,17 +543,17 @@ function createHarness(options: {
 
 	const siteProfileStore: SiteProfileStorePort = {
 		loadEnvelope: async (): Promise<PluginDataLoadResult> => parsePluginDataEnvelope(storedPluginData),
-		saveEnvelope: async (envelope: PluginSettingsEnvelopeV3): Promise<void> => {
+		saveEnvelope: async (envelope: PluginSettingsEnvelopeV4): Promise<void> => {
 			storedPluginData = envelope;
 		},
 	};
 	const secretStore: SecretCredentialPort = {
-		getGitHubPat: async () => storedPat,
-		setGitHubPat: async (token) => {
-			storedPat = token;
+		getGitHubPat: async (profileId) => storedPats.get(profileId) ?? null,
+		setGitHubPat: async (profileId, token) => {
+			storedPats.set(profileId, token);
 		},
-		clearGitHubPat: async () => {
-			storedPat = null;
+		clearGitHubPat: async (profileId) => {
+			storedPats.delete(profileId);
 		},
 	};
 
@@ -715,7 +721,7 @@ test('Vertical slice: direct publish happy path, unsaved buffer gate, private wi
 		assert.ok(ready.review.processedContent.derivedMarkdown.includes('See my secret.'));
 	}
 
-	const confirmation = harness.coordinator.requestConfirmation();
+	const confirmation = await harness.coordinator.requestConfirmation();
 	assert.equal(harness.coordinator.getState().kind, 'confirming');
 
 	const completed = await harness.coordinator.executeConfirmedPublish(
@@ -746,7 +752,7 @@ test('Vertical slice: No-Op completes with zero WAL writes and zero GitHub write
 	harness.vault.notes.set(notePath, sourceContent);
 
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const firstConfirm = harness.coordinator.requestConfirmation();
+	const firstConfirm = await harness.coordinator.requestConfirmation();
 	const firstDone = await harness.coordinator.executeConfirmedPublish(firstConfirm.session.sessionId);
 	assert.equal(firstDone.kind, 'completed');
 
@@ -759,7 +765,7 @@ test('Vertical slice: No-Op completes with zero WAL writes and zero GitHub write
 		assert.equal(secondReady.review.isNoOp, true);
 	}
 
-	const secondConfirm = harness.coordinator.requestConfirmation();
+	const secondConfirm = await harness.coordinator.requestConfirmation();
 	const noopDone = await harness.coordinator.executeConfirmedPublish(secondConfirm.session.sessionId);
 	assert.equal(noopDone.kind, 'completed');
 	if (noopDone.kind === 'completed') {
@@ -812,10 +818,10 @@ test('Vertical slice: remote baseline conflict blocks confirmation until explici
 		assert.ok(ready.review.remoteDiffLines.some((line) => line.kind === 'add'));
 	}
 
-	assert.throws(() => harness.coordinator.requestConfirmation(), /acknowledgement/i);
+	await assert.rejects(() => harness.coordinator.requestConfirmation(), /acknowledgement/i);
 
 	harness.coordinator.setConflictOverwriteAcknowledged(true);
-	const confirmation = harness.coordinator.requestConfirmation();
+	const confirmation = await harness.coordinator.requestConfirmation();
 	const done = await harness.coordinator.executeConfirmedPublish(confirmation.session.sessionId);
 	assert.equal(done.kind, 'completed');
 	if (done.kind === 'completed') {
@@ -831,7 +837,7 @@ test('Vertical slice: PR creation leaves lastMergedBlobSha null, updates open PR
 	harness.vault.notes.set(notePath, '---\ntitle: PR Draft\n---\n\nVersion 1.\n');
 
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const c1 = harness.coordinator.requestConfirmation();
+	const c1 = await harness.coordinator.requestConfirmation();
 	assert.equal(c1.actionLabel, 'Create pull request');
 	const done1 = await harness.coordinator.executeConfirmedPublish(c1.session.sessionId);
 	assert.equal(done1.kind, 'completed');
@@ -844,7 +850,7 @@ test('Vertical slice: PR creation leaves lastMergedBlobSha null, updates open PR
 	// Update open PR.
 	harness.vault.notes.set(notePath, '---\ntitle: PR Draft\n---\n\nVersion 2.\n');
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const c2 = harness.coordinator.requestConfirmation();
+	const c2 = await harness.coordinator.requestConfirmation();
 	assert.equal(c2.actionLabel, 'Update pull request');
 	assert.equal(c2.existingPrNumber, 1);
 	const done2 = await harness.coordinator.executeConfirmedPublish(c2.session.sessionId);
@@ -879,7 +885,7 @@ test('C-03 pre-submit drift aborts cleanly into stale with zero WAL and zero rem
 	harness.vault.notes.set(notePath, '---\ntitle: Snapshot One\n---\n\nBody 1.\n');
 
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const confirmation = harness.coordinator.requestConfirmation();
+	const confirmation = await harness.coordinator.requestConfirmation();
 	const remoteWritesBefore = harness.remote.writeCallsCount();
 	harness.resetPrimaryWriteCount();
 
@@ -926,7 +932,7 @@ test('C-06 timeout enters reconciliation-required and resolves via manualBindCom
 	harness.vault.notes.set(notePath, '---\ntitle: Timeout Case\n---\n\nContent.\n');
 
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const confirmation = harness.coordinator.requestConfirmation();
+	const confirmation = await harness.coordinator.requestConfirmation();
 
 	// Trigger network timeout on PATCH ref AND push >90 unrelated commits so auto scan hits cap.
 	harness.remote.failNextPatchRefAsTimeout = true;
@@ -936,7 +942,7 @@ test('C-06 timeout enters reconciliation-required and resolves via manualBindCom
 
 	// Now test pinned unresolved scan (>90 commits ahead without matching trailer) + manual SHA binding.
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const c2 = harness.coordinator.requestConfirmation();
+	const c2 = await harness.coordinator.requestConfirmation();
 	harness.remote.failNextPatchRefAsTimeout = true;
 	// Push 260 commits ahead (> 250 compare cap) so reconcile falls back to bounded 3-page/90-commit scan.
 	const baseHeadBefore = harness.remote.branches.get('main');
@@ -976,7 +982,7 @@ test('C-06 timeout enters reconciliation-required and resolves via manualBindCom
 	// Verify manualConfirmNotLanded clears pendingPublish cleanly into idle.
 	harness.vault.notes.set(notePath, '---\ntitle: Timeout Case\n---\n\nSecond try.\n');
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const c3 = harness.coordinator.requestConfirmation();
+	const c3 = await harness.coordinator.requestConfirmation();
 	harness.remote.failNextPatchRefAsTimeout = true;
 	for (let idx = 0; idx < 260; idx += 1) {
 		harness.remote.pushExternalCommit('main', 'README.md', `noise2-${idx}`, `Noise2 ${idx}`);
@@ -1098,7 +1104,7 @@ test('selectNote preserves active same-note workflow state unless switching note
 	assert.equal(ready.kind, 'review-ready');
 	assert.equal((await harness.coordinator.selectNote(noteA)).kind, 'review-ready');
 
-	harness.coordinator.requestConfirmation();
+	await harness.coordinator.requestConfirmation();
 	assert.equal((await harness.coordinator.selectNote(noteA)).kind, 'confirming');
 
 	// Switching to a different note resets cleanly; switching back clears previous resolutions.
@@ -1123,7 +1129,7 @@ test('Post-commit and manual SHA-bind index write errors recover cleanly without
 
 	// 1. Transient write error on post-commit upsertRecord exits publishing -> reconciliation-required keeping WAL context.
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const c1 = harness.coordinator.requestConfirmation();
+	const c1 = await harness.coordinator.requestConfirmation();
 	harness.failPrimaryWriteAfterCalls(1, () => new Error('Transient disk write error'));
 	const afterTransient = await harness.coordinator.executeConfirmedPublish(c1.session.sessionId);
 	assert.equal(afterTransient.kind, 'reconciliation-required');
@@ -1138,7 +1144,7 @@ test('Post-commit and manual SHA-bind index write errors recover cleanly without
 	const harness2 = createHarness();
 	harness2.vault.notes.set(notePath, '---\ntitle: Persist Corrupt\n---\n\nBody.\n');
 	await harness2.coordinator.prepareCurrentNote(notePath);
-	const c2 = harness2.coordinator.requestConfirmation();
+	const c2 = await harness2.coordinator.requestConfirmation();
 	harness2.failPrimaryWriteAfterCalls(1, () => new IndexCorruptedError('primary bad', 'backup bad'));
 	const afterCorrupt = await harness2.coordinator.executeConfirmedPublish(c2.session.sessionId);
 	assert.equal(afterCorrupt.kind, 'index-corrupted');
@@ -1150,7 +1156,7 @@ test('Post-commit and manual SHA-bind index write errors recover cleanly without
 	const harness3 = createHarness();
 	harness3.vault.notes.set(notePath, '---\ntitle: Bind Fail\n---\n\nBody.\n');
 	await harness3.coordinator.prepareCurrentNote(notePath);
-	const c3 = harness3.coordinator.requestConfirmation();
+	const c3 = await harness3.coordinator.requestConfirmation();
 	harness3.remote.failNextPatchRefAsTimeout = true;
 	for (let idx = 0; idx < 260; idx += 1) {
 		harness3.remote.pushExternalCommit('main', 'README.md', `bind-noise-${idx}`, `Noise ${idx}`);
@@ -1184,7 +1190,7 @@ test('R3 Defect 5 & Hygiene: manualBindCommitSha rejects commits missing remoteP
 	const notePath = asPosixRelativePath('Notes/MissingPath.md');
 	harness.vault.notes.set(notePath, '---\ntitle: Missing Path\n---\n\nBody.\n');
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const c1 = harness.coordinator.requestConfirmation();
+	const c1 = await harness.coordinator.requestConfirmation();
 	harness.remote.failNextPatchRefAsTimeout = true;
 	for (let idx = 0; idx < 260; idx += 1) {
 		harness.remote.pushExternalCommit('main', 'README.md', `noise-miss-${idx}`, `Noise ${idx}`);
@@ -1203,7 +1209,7 @@ test('R3 Defect 5 & Hygiene: manualBindCommitSha rejects commits missing remoteP
 	const harness2 = createHarness();
 	harness2.vault.notes.set(notePath, '---\ntitle: Wal Fail\n---\n\nBody.\n');
 	await harness2.coordinator.prepareCurrentNote(notePath);
-	const c2 = harness2.coordinator.requestConfirmation();
+	const c2 = await harness2.coordinator.requestConfirmation();
 	harness2.failPrimaryWriteAfterCalls(0, () => new Error('WAL write denied'));
 	const walFailState = await harness2.coordinator.executeConfirmedPublish(c2.session.sessionId);
 	assert.equal(walFailState.kind, 'error');
@@ -1283,7 +1289,7 @@ test('Wave 5C: prepareCurrentNote keeps pin-only asset references, detects asset
 	}
 
 	// Mutating asset bytes between preparation and publish confirmation triggers C-03 stale abort.
-	const confirmation = harness.coordinator.requestConfirmation();
+	const confirmation = await harness.coordinator.requestConfirmation();
 	harness.vault.assets.set(assetPath, buildMinimalValidPng([99, 100, 101]));
 	const stale = await harness.coordinator.executeConfirmedPublish(confirmation.session.sessionId);
 	assert.equal(stale.kind, 'stale');
@@ -1538,11 +1544,12 @@ test('G2: dependency hygiene, missing CSS state classes, status contrast tokens,
 	assert.equal(modalsSource.includes('bp-private-link-disabled-reason'), true);
 	assert.equal(modalsSource.includes("setAttribute('aria-describedby', 'bp-private-link-disabled-reason')"), true);
 	assert.equal(modalsSource.includes('bp-confirm-overwrite-disabled-reason'), true);
-	assert.equal(modalsSource.includes("setAttribute('aria-describedby', 'bp-confirm-overwrite-disabled-reason')"), true);
+	assert.equal(modalsSource.includes('bp-confirm-delete-disabled-reason'), true);
+	assert.equal(modalsSource.includes("setAttribute('aria-describedby', describedBy.join(' '))"), true);
 
 	const settingsSource = readFileSync(path.join(root, 'src', 'ui', 'settings-tab.ts'), 'utf8');
 	assert.equal(settingsSource.includes('bp-settings-corrupted-reason'), true);
-	assert.equal(settingsSource.includes("button.buttonEl.setAttribute('aria-describedby', 'bp-settings-corrupted-reason')"), true);
+	assert.equal(settingsSource.includes("button.buttonEl.setAttribute('aria-describedby', info.lockReasonId)"), true);
 });
 
 test('Section 9: reconcilePending, manualConfirmNotLanded, and post-await TOCTOU profile drift preserve pendingPublish', async () => {
@@ -1674,7 +1681,7 @@ test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conf
 		assert.equal(firstReady.review.processedAssets.length, 2);
 		assert.deepEqual(firstReady.review.reusableAssetPaths, []);
 	}
-	const c1 = harness.coordinator.requestConfirmation();
+	const c1 = await harness.coordinator.requestConfirmation();
 	const firstDone = await harness.coordinator.executeConfirmedPublish(c1.session.sessionId);
 	assert.equal(firstDone.kind, 'completed');
 	if (firstDone.kind === 'completed') {
@@ -1714,7 +1721,7 @@ test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conf
 	const blobUploadsBeforeSecond = harness.remote.requests.filter(
 		(req) => req.method === 'POST' && req.url.endsWith('/git/blobs'),
 	).length;
-	const c2 = harness.coordinator.requestConfirmation();
+	const c2 = await harness.coordinator.requestConfirmation();
 	const secondDone = await harness.coordinator.executeConfirmedPublish(c2.session.sessionId);
 	unsubscribe();
 	assert.equal(secondDone.kind, 'completed');
@@ -1741,7 +1748,7 @@ test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conf
 	}
 	const writesBeforeNoop = harness.remote.writeCallsCount();
 	harness.resetPrimaryWriteCount();
-	const cNoop = harness.coordinator.requestConfirmation();
+	const cNoop = await harness.coordinator.requestConfirmation();
 	const noopDone = await harness.coordinator.executeConfirmedPublish(cNoop.session.sessionId);
 	assert.equal(noopDone.kind, 'completed');
 	if (noopDone.kind === 'completed') {
@@ -1761,7 +1768,7 @@ test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conf
 		'---\ntitle: Gallery Post\n---\n\n![[Assets/one.png]]\n\n![[Assets/two.png]]\n\nVersion 3.\n',
 	);
 	await harness.coordinator.prepareCurrentNote(notePath);
-	const cStale = harness.coordinator.requestConfirmation();
+	const cStale = await harness.coordinator.requestConfirmation();
 	harness.vault.assets.set(imgAPath, buildMinimalValidPng([77, 88, 99]));
 	const staleRes = await harness.coordinator.executeConfirmedPublish(cStale.session.sessionId);
 	assert.equal(staleRes.kind, 'stale');
@@ -1780,7 +1787,7 @@ test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conf
 	conflictHarness.vault.assets.set(imgAPath, imgABytes);
 	conflictHarness.vault.notes.set(notePath, '---\ntitle: Gallery Post\n---\n\n![[Assets/one.png]]\n');
 	await conflictHarness.coordinator.prepareCurrentNote(notePath);
-	const firstConflictConfirm = conflictHarness.coordinator.requestConfirmation();
+	const firstConflictConfirm = await conflictHarness.coordinator.requestConfirmation();
 	await conflictHarness.coordinator.executeConfirmedPublish(firstConflictConfirm.session.sessionId);
 	conflictHarness.remote.pushExternalCommit('main', 'src/content/blog/gallery.md', '# Conflicting edit\n');
 
@@ -1838,7 +1845,7 @@ test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conf
 		assert.deepEqual(preparedConflict.review.reusableAssetPaths, []);
 	}
 	spyCoordinator.setConflictOverwriteAcknowledged(true);
-	const spyConfirm = spyCoordinator.requestConfirmation();
+	const spyConfirm = await spyCoordinator.requestConfirmation();
 	const spyDone = await spyCoordinator.executeConfirmedPublish(spyConfirm.session.sessionId);
 	assert.equal(spyDone.kind, 'completed');
 	assert.equal(capturedPayloads.length, 1);
@@ -1864,7 +1871,7 @@ test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conf
 	const prNotePath = asPosixRelativePath('Notes/PrVerifyFail.md');
 	prHarness.vault.notes.set(prNotePath, '---\ntitle: PR Verify Fail\n---\n\nInitial PR.\n');
 	await prHarness.coordinator.prepareCurrentNote(prNotePath);
-	const initialPrConfirm = prHarness.coordinator.requestConfirmation();
+	const initialPrConfirm = await prHarness.coordinator.requestConfirmation();
 	const initialPrDone = await prHarness.coordinator.executeConfirmedPublish(initialPrConfirm.session.sessionId);
 	assert.equal(initialPrDone.kind, 'completed');
 	assert.equal(initialPrDone.kind === 'completed' && initialPrDone.result.outcome, 'committed-pr');
@@ -1910,7 +1917,7 @@ test('BAP-106 workflow: remote media deduplication, no-op transfer summary, conf
 	});
 	const prUpdateReady = await flakyCoordinator.prepareCurrentNote(prNotePath);
 	assert.equal(prUpdateReady.kind, 'review-ready');
-	const prUpdateConfirm = flakyCoordinator.requestConfirmation();
+	const prUpdateConfirm = await flakyCoordinator.requestConfirmation();
 	const prUpdateDone = await flakyCoordinator.executeConfirmedPublish(prUpdateConfirm.session.sessionId);
 	assert.equal(sawPostPatchHeadRead, true);
 	assert.equal(prUpdateDone.kind, 'reconciliation-required');

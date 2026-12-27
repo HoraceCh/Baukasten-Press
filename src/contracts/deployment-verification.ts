@@ -12,6 +12,7 @@ import type {
 	VerifiedLiveEvidenceV2,
 } from './publication-index';
 import {
+	hasBidiOrInvisibleChar,
 	hasControlCharacter,
 	hasUnsafeKeysDeep,
 	isPlainRecord,
@@ -312,6 +313,7 @@ export function isValidSiteBase(value: unknown): value is string {
 	}
 	if (
 		hasControlCharacter(value)
+		|| hasBidiOrInvisibleChar(value)
 		|| /\s/.test(value)
 		|| value.includes('\\')
 		|| value.includes('?')

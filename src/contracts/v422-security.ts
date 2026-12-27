@@ -3,6 +3,7 @@ import {
 	isGitBlobSha1,
 	isIsoUtcTimestamp,
 	isPosixRelativePath,
+	sha256TextSync,
 	type ContentSha256,
 	type GitBlobSha1,
 	type IsoUtcTimestamp,
@@ -10,6 +11,20 @@ import {
 } from '../domain/v422-types';
 
 export const GITHUB_PAT_SECRET_ID = 'baukasten-press-github-pat' as const;
+export const GITHUB_PAT_SCOPED_SECRET_PREFIX = 'baukasten-press-pat-' as const;
+export const MAX_OBSIDIAN_SECRET_ID_LENGTH = 64 as const;
+export const MAX_BATCH_NOTES = 20 as const;
+export const MAX_BATCH_TOTAL_FILES = 60 as const;
+export const MAX_BATCH_ASSET_READS = 80 as const;
+export const MAX_BATCH_NOTE_BYTES = 1 * 1024 * 1024;
+export const MAX_BATCH_TOTAL_MARKDOWN_BYTES = 5 * 1024 * 1024;
+export const MAX_BATCH_TOTAL_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const MAX_BATCH_TOTAL_MEDIA_BYTES = 50 * 1024 * 1024;
+export const MAX_BATCH_ROTATED_IMAGES = 5 as const;
+export const MAX_COMMIT_MESSAGE_LENGTH = 2_000 as const;
+export const MAX_PR_TITLE_LENGTH = 256 as const;
+export const MAX_PR_BODY_LENGTH = 16_384 as const;
+const HASHED_SECRET_SUFFIX_HEX_LENGTH = 42;
 
 const STATIC_CONFIG_DIR_FALLBACK = `.${'obsidian'}`;
 const MAX_DEEP_OBJECT_DEPTH = 64;
@@ -22,6 +37,7 @@ const FORBIDDEN_OAUTH_SCOPES: ReadonlySet<string> = new Set([
 ]);
 const GITHUB_REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const PROFILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const NEW_PROFILE_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,42}[a-z0-9])?$/;
 const PRINTABLE_ASCII_NO_SPACE_PATTERN = /^[\x21-\x7e]+$/;
 
 export function hasControlCharacter(value: string): boolean {
@@ -47,6 +63,138 @@ function replaceControlCharactersWithSpace(value: string): string {
 	return out;
 }
 
+function hasControlCharacterExceptLf(value: string): boolean {
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code === 0x7f || (code <= 0x1f && code !== 0x0a)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isBidiOrInvisibleCode(code: number): boolean {
+	return (
+		code === 0x061c
+		|| (code >= 0x200b && code <= 0x200f)
+		|| (code >= 0x202a && code <= 0x202e)
+		|| (code >= 0x2066 && code <= 0x2069)
+		|| code === 0xfeff
+	);
+}
+
+export function hasBidiOrInvisibleChar(value: string): boolean {
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (code <= 0x1f || code === 0x7f || isBidiOrInvisibleCode(code)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function stripBidiAndControlChars(value: string): string {
+	let out = '';
+	for (let index = 0; index < value.length; index += 1) {
+		const code = value.charCodeAt(index);
+		if (isBidiOrInvisibleCode(code)) {
+			continue;
+		}
+		if (code <= 0x1f || code === 0x7f) {
+			out += ' ';
+		} else {
+			out += value[index] ?? '';
+		}
+	}
+	return out.replace(/\s+/g, ' ').trim();
+}
+
+const COMMIT_TEXT_CREDENTIAL_PATTERNS: readonly RegExp[] = [
+	/github_pat_[A-Za-z0-9_]+/,
+	/gh[pousr]_[A-Za-z0-9_]+/,
+	/\bAuthorization:/i,
+	/\bBearer /i,
+];
+
+function hasSpoofedPublishIdTrailer(value: string): boolean {
+	for (const line of value.split('\n')) {
+		if (line.trim().toLowerCase().startsWith('baukasten-publish-id:')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function hasCredentialPattern(value: string): boolean {
+	return COMMIT_TEXT_CREDENTIAL_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+export function validateBatchCommitText(input: {
+	readonly commitMessage: string;
+	readonly prTitle?: string;
+	readonly prBody?: string;
+}): { readonly ok: true } | { readonly ok: false; readonly error: string } {
+	if (typeof input.commitMessage !== 'string') {
+		return { ok: false, error: 'Commit message must be a string.' };
+	}
+	if (hasControlCharacterExceptLf(input.commitMessage)) {
+		return { ok: false, error: 'Commit message cannot contain control characters other than line feeds.' };
+	}
+	if (input.commitMessage.length > MAX_COMMIT_MESSAGE_LENGTH) {
+		return { ok: false, error: `Commit message must be ${MAX_COMMIT_MESSAGE_LENGTH} characters or fewer.` };
+	}
+	if (input.commitMessage.trim().length === 0) {
+		return { ok: false, error: 'Commit message cannot be empty.' };
+	}
+	if (hasSpoofedPublishIdTrailer(input.commitMessage)) {
+		return { ok: false, error: 'Commit message cannot contain a Baukasten-Publish-Id trailer line.' };
+	}
+	if (hasCredentialPattern(input.commitMessage)) {
+		return { ok: false, error: 'Commit message cannot contain credential tokens or authorization headers.' };
+	}
+
+	if (input.prTitle !== undefined) {
+		if (typeof input.prTitle !== 'string') {
+			return { ok: false, error: 'Pull request title must be a string.' };
+		}
+		if (hasControlCharacter(input.prTitle)) {
+			return { ok: false, error: 'Pull request title cannot contain line breaks or control characters.' };
+		}
+		if (input.prTitle.length > MAX_PR_TITLE_LENGTH) {
+			return { ok: false, error: `Pull request title must be ${MAX_PR_TITLE_LENGTH} characters or fewer.` };
+		}
+		if (input.prTitle.trim().length === 0) {
+			return { ok: false, error: 'Pull request title cannot be empty.' };
+		}
+		if (hasSpoofedPublishIdTrailer(input.prTitle)) {
+			return { ok: false, error: 'Pull request title cannot contain a Baukasten-Publish-Id trailer.' };
+		}
+		if (hasCredentialPattern(input.prTitle)) {
+			return { ok: false, error: 'Pull request title cannot contain credential tokens or authorization headers.' };
+		}
+	}
+
+	if (input.prBody !== undefined) {
+		if (typeof input.prBody !== 'string') {
+			return { ok: false, error: 'Pull request description must be a string.' };
+		}
+		if (hasControlCharacterExceptLf(input.prBody)) {
+			return { ok: false, error: 'Pull request description cannot contain control characters other than line feeds.' };
+		}
+		if (input.prBody.length > MAX_PR_BODY_LENGTH) {
+			return { ok: false, error: `Pull request description must be ${MAX_PR_BODY_LENGTH} characters or fewer.` };
+		}
+		if (hasSpoofedPublishIdTrailer(input.prBody)) {
+			return { ok: false, error: 'Pull request description cannot contain a Baukasten-Publish-Id trailer line.' };
+		}
+		if (hasCredentialPattern(input.prBody)) {
+			return { ok: false, error: 'Pull request description cannot contain credential tokens or authorization headers.' };
+		}
+	}
+
+	return { ok: true };
+}
+
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	if (typeof value !== 'object' || value === null || Array.isArray(value)) {
 		return false;
@@ -57,6 +205,30 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
 
 export function isValidProfileId(value: unknown): value is string {
 	return typeof value === 'string' && PROFILE_ID_PATTERN.test(value) && !value.includes('..');
+}
+
+export function isValidNewProfileId(value: unknown): value is string {
+	return (
+		typeof value === 'string'
+		&& NEW_PROFILE_ID_PATTERN.test(value)
+		&& !value.includes('--')
+		&& !value.startsWith('x-')
+		&& value !== GITHUB_PAT_SECRET_ID
+	);
+}
+
+export function githubPatSecretIdForProfile(profileId: string): string {
+	if (!isValidProfileId(profileId) || profileId.toLowerCase() === GITHUB_PAT_SECRET_ID) {
+		throw new TypeError('Cannot derive GitHub PAT secret ID for an invalid or reserved profileId.');
+	}
+	if (
+		NEW_PROFILE_ID_PATTERN.test(profileId)
+		&& !profileId.includes('--')
+		&& !profileId.startsWith('x-')
+	) {
+		return `${GITHUB_PAT_SCOPED_SECRET_PREFIX}${profileId}`;
+	}
+	return `${GITHUB_PAT_SCOPED_SECRET_PREFIX}x-${sha256TextSync(profileId).slice(0, HASHED_SECRET_SUFFIX_HEX_LENGTH)}`;
 }
 
 export function isValidGitHubRepoSlug(value: unknown): value is string {
@@ -139,6 +311,12 @@ export function safeRepoTargetPath(
 	if (!isPosixRelativePath(repoPath)) {
 		return false;
 	}
+	if (/%(?:2e%2e|2f|5c)/i.test(repoPath)) {
+		return false;
+	}
+	if (repoPath !== repoPath.normalize('NFC')) {
+		return false;
+	}
 	for (const segment of repoPath.split('/')) {
 		const lower = segment.toLowerCase();
 		if (lower === '.git' || lower === '.github') {
@@ -146,6 +324,96 @@ export function safeRepoTargetPath(
 		}
 	}
 	return true;
+}
+
+export function isSafeBatchRepoTargetPath(value: unknown): value is PosixRelativePath {
+	if (typeof value !== 'string' || !safeRepoTargetPath(value)) {
+		return false;
+	}
+	return !value.split('/').some((segment) => segment.startsWith('.'));
+}
+
+const UNSAFE_PATH_SEGMENTS: ReadonlySet<string> = new Set([
+	'__proto__',
+	'constructor',
+	'prototype',
+]);
+
+export function isSafeDeletableMarkdownPath(candidate: unknown, contentDir: unknown): candidate is PosixRelativePath {
+	if (typeof candidate !== 'string' || candidate.length === 0 || candidate !== candidate.normalize('NFC')) {
+		return false;
+	}
+	if (hasBidiOrInvisibleChar(candidate)) {
+		return false;
+	}
+	if (!isPosixRelativePath(candidate)) {
+		return false;
+	}
+	if (/(?:%2e|%2f|%5c)/i.test(candidate)) {
+		return false;
+	}
+	if (!safeRepoTargetPath(candidate) || !isSafeBatchRepoTargetPath(candidate)) {
+		return false;
+	}
+	if (UNSAFE_PATH_SEGMENTS.has(candidate)) {
+		return false;
+	}
+	const segments = candidate.split('/');
+	for (const segment of segments) {
+		if (UNSAFE_PATH_SEGMENTS.has(segment) || segment.endsWith('.') || segment.endsWith(' ')) {
+			return false;
+		}
+	}
+	const base = segments[segments.length - 1] ?? '';
+	const dotIndex = base.lastIndexOf('.');
+	if (dotIndex <= 0 || base.slice(dotIndex).toLowerCase() !== '.md') {
+		return false;
+	}
+	if (
+		typeof contentDir !== 'string'
+		|| contentDir.length === 0
+		|| hasBidiOrInvisibleChar(contentDir)
+		|| !safeRepoTargetPath(contentDir)
+	) {
+		return false;
+	}
+	const prefix = `${contentDir}/`;
+	return candidate.startsWith(prefix) && candidate.length > prefix.length;
+}
+
+export function detectBatchPathCollisions(paths: readonly PosixRelativePath[]): string | null {
+	const exactSeen = new Set<string>();
+	const lowerSeen = new Map<string, string>();
+	const fileLowerSet = new Set<string>();
+	const dirPrefixLowerSet = new Set<string>();
+
+	for (const p of paths) {
+		if (exactSeen.has(p)) {
+			return `Duplicate target path "${p}" in batch payload.`;
+		}
+		exactSeen.add(p);
+		const lower = p.normalize('NFC').toLowerCase();
+		const existingCanonical = lowerSeen.get(lower);
+		if (existingCanonical !== undefined) {
+			return `Case-insensitive target path collision between "${existingCanonical}" and "${p}".`;
+		}
+		lowerSeen.set(lower, p);
+		fileLowerSet.add(lower);
+
+		const segments = lower.split('/');
+		for (let index = 1; index < segments.length; index += 1) {
+			dirPrefixLowerSet.add(segments.slice(0, index).join('/'));
+		}
+	}
+
+	for (const fileLower of fileLowerSet) {
+		if (dirPrefixLowerSet.has(fileLower)) {
+			const canonical = lowerSeen.get(fileLower) ?? fileLower;
+			return `Target path "${canonical}" collides with a directory prefix of another file in the batch.`;
+		}
+	}
+
+	return null;
 }
 
 export function hasUnsafeKeysDeep(
@@ -368,6 +636,11 @@ export interface PublishConfirmationArtifactPin {
 	readonly gitBlobSha1: GitBlobSha1;
 }
 
+export interface PublishConfirmationDeletePin {
+	readonly repoPath: PosixRelativePath;
+	readonly expectedBlobSha1: GitBlobSha1;
+}
+
 export interface PublishConfirmationDestination {
 	readonly owner: string;
 	readonly repo: string;
@@ -383,6 +656,7 @@ export interface PublishConfirmationSession {
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins?: readonly PublishConfirmationDeletePin[];
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 	readonly consumed: boolean;
@@ -394,16 +668,18 @@ export interface IssueConfirmationSessionInput {
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins?: readonly PublishConfirmationDeletePin[];
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 }
 
 export interface PublishConfirmationVerifier {
 	readonly now?: IsoUtcTimestamp;
-	readonly profileId?: string;
+	readonly profileId: string;
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins?: readonly PublishConfirmationDeletePin[];
 }
 
 export type ConfirmationConsumeErrorCode =
@@ -413,7 +689,8 @@ export type ConfirmationConsumeErrorCode =
 	| 'invalid_verifier'
 	| 'destination_mismatch'
 	| 'snapshot_mismatch'
-	| 'artifact_mismatch';
+	| 'artifact_mismatch'
+	| 'delete_mismatch';
 
 export type ConsumeConfirmationResult =
 	| { readonly ok: true; readonly session: PublishConfirmationSession }
@@ -425,6 +702,7 @@ interface StoredConfirmationSession {
 	readonly destination: PublishConfirmationDestination;
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
+	readonly deletePins: readonly PublishConfirmationDeletePin[];
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 	consumed: boolean;
@@ -461,10 +739,11 @@ function cloneDestination(destination: PublishConfirmationDestination): PublishC
 
 function normalizeArtifactPins(pins: readonly PublishConfirmationArtifactPin[]): readonly PublishConfirmationArtifactPin[] | null {
 	const rawPins: unknown = pins;
-	if (!Array.isArray(rawPins) || pins.length === 0) {
+	if (!Array.isArray(rawPins) || pins.length === 0 || pins.length > MAX_BATCH_TOTAL_FILES) {
 		return null;
 	}
 	const seenPaths = new Set<string>();
+	const seenLowerPaths = new Set<string>();
 	const copied: PublishConfirmationArtifactPin[] = [];
 	for (const pin of pins) {
 		const rawPin: unknown = pin;
@@ -478,7 +757,12 @@ function normalizeArtifactPins(pins: readonly PublishConfirmationArtifactPin[]):
 		) {
 			return null;
 		}
+		const lowerPath = pin.repoPath.normalize('NFC').toLowerCase();
+		if (seenLowerPaths.has(lowerPath)) {
+			return null;
+		}
 		seenPaths.add(pin.repoPath);
+		seenLowerPaths.add(lowerPath);
 		copied.push({
 			repoPath: pin.repoPath,
 			contentSha256: pin.contentSha256,
@@ -524,6 +808,87 @@ function artifactPinsEqual(
 	return true;
 }
 
+function normalizeDeletePins(
+	pins: unknown,
+	contentDir: string,
+	artifactPins: readonly PublishConfirmationArtifactPin[],
+): readonly PublishConfirmationDeletePin[] | null {
+	if (pins === undefined) {
+		return [];
+	}
+	if (!Array.isArray(pins)) {
+		return null;
+	}
+	if (pins.length > MAX_BATCH_NOTES || artifactPins.length + pins.length > MAX_BATCH_TOTAL_FILES) {
+		return null;
+	}
+	const seenPaths = new Set<string>();
+	const seenLowerPaths = new Set<string>();
+	const copied: PublishConfirmationDeletePin[] = [];
+	for (const rawPin of pins as readonly unknown[]) {
+		if (!isPlainRecord(rawPin)) {
+			return null;
+		}
+		const keys = Object.keys(rawPin);
+		if (
+			keys.length !== 2
+			|| !Object.prototype.hasOwnProperty.call(rawPin, 'repoPath')
+			|| !Object.prototype.hasOwnProperty.call(rawPin, 'expectedBlobSha1')
+		) {
+			return null;
+		}
+		const repoPath = rawPin.repoPath;
+		const expectedBlobSha1 = rawPin.expectedBlobSha1;
+		if (!isSafeDeletableMarkdownPath(repoPath, contentDir) || !isGitBlobSha1(expectedBlobSha1)) {
+			return null;
+		}
+		if (seenPaths.has(repoPath)) {
+			return null;
+		}
+		const lowerPath = repoPath.normalize('NFC').toLowerCase();
+		if (seenLowerPaths.has(lowerPath)) {
+			return null;
+		}
+		seenPaths.add(repoPath);
+		seenLowerPaths.add(lowerPath);
+		copied.push({
+			repoPath,
+			expectedBlobSha1,
+		});
+	}
+	if (copied.length > 0) {
+		const combined: PosixRelativePath[] = [
+			...artifactPins.map((pin) => pin.repoPath),
+			...copied.map((pin) => pin.repoPath),
+		];
+		if (detectBatchPathCollisions(combined) !== null) {
+			return null;
+		}
+	}
+	copied.sort((left, right) => (left.repoPath < right.repoPath ? -1 : left.repoPath > right.repoPath ? 1 : 0));
+	return copied;
+}
+
+function deletePinsEqual(
+	expected: readonly PublishConfirmationDeletePin[],
+	actual: readonly PublishConfirmationDeletePin[],
+): boolean {
+	if (expected.length !== actual.length) {
+		return false;
+	}
+	for (let index = 0; index < expected.length; index += 1) {
+		const left = expected[index];
+		const right = actual[index];
+		if (!left || !right) {
+			return false;
+		}
+		if (left.repoPath !== right.repoPath || left.expectedBlobSha1 !== right.expectedBlobSha1) {
+			return false;
+		}
+	}
+	return true;
+}
+
 function snapshotSession(entry: StoredConfirmationSession): PublishConfirmationSession {
 	return {
 		sessionId: entry.sessionId,
@@ -535,6 +900,14 @@ function snapshotSession(entry: StoredConfirmationSession): PublishConfirmationS
 			contentSha256: pin.contentSha256,
 			gitBlobSha1: pin.gitBlobSha1,
 		})),
+		...(entry.deletePins.length > 0
+			? {
+				deletePins: entry.deletePins.map((pin) => ({
+					repoPath: pin.repoPath,
+					expectedBlobSha1: pin.expectedBlobSha1,
+				})),
+			}
+			: {}),
 		issuedAt: entry.issuedAt,
 		expiresAt: entry.expiresAt,
 		consumed: entry.consumed,
@@ -576,6 +949,14 @@ export class ConfirmationSessionRegistry {
 		if (!normalizedPins) {
 			throw new TypeError('Confirmation session requires at least one valid unique artifact pin');
 		}
+		const normalizedDeletePins = normalizeDeletePins(
+			input.deletePins,
+			input.destination.contentDir,
+			normalizedPins,
+		);
+		if (!normalizedDeletePins) {
+			throw new TypeError('Confirmation session deletePins are invalid or collide with artifact pins');
+		}
 
 		const stored: StoredConfirmationSession = {
 			sessionId,
@@ -583,6 +964,7 @@ export class ConfirmationSessionRegistry {
 			destination: cloneDestination(input.destination),
 			snapshotHash: input.snapshotHash,
 			artifactPins: normalizedPins,
+			deletePins: normalizedDeletePins,
 			issuedAt: input.issuedAt,
 			expiresAt: input.expiresAt,
 			consumed: false,
@@ -611,7 +993,7 @@ export class ConfirmationSessionRegistry {
 			return { ok: false, code: 'expired', reason: 'Confirmation session has expired; preview and confirm again.' };
 		}
 
-		if (verifier.profileId !== undefined && verifier.profileId !== entry.profileId) {
+		if (!isValidProfileId(verifier.profileId) || verifier.profileId !== entry.profileId) {
 			return { ok: false, code: 'destination_mismatch', reason: 'Profile ID does not match confirmation session.' };
 		}
 		if (!isValidDestination(verifier.destination) || !destinationsEqual(entry.destination, verifier.destination)) {
@@ -624,6 +1006,15 @@ export class ConfirmationSessionRegistry {
 		const normalizedVerifierPins = normalizeArtifactPins(verifier.artifactPins);
 		if (!normalizedVerifierPins || !artifactPinsEqual(entry.artifactPins, normalizedVerifierPins)) {
 			return { ok: false, code: 'artifact_mismatch', reason: 'Artifact pins do not match confirmation session.' };
+		}
+
+		const normalizedVerifierDeletePins = normalizeDeletePins(
+			verifier.deletePins,
+			verifier.destination.contentDir,
+			normalizedVerifierPins,
+		);
+		if (!normalizedVerifierDeletePins || !deletePinsEqual(entry.deletePins, normalizedVerifierDeletePins)) {
+			return { ok: false, code: 'delete_mismatch', reason: 'Delete pins do not match confirmation session.' };
 		}
 
 		// Synchronously mark single-use session consumed before returning to prevent TOCTOU replay.

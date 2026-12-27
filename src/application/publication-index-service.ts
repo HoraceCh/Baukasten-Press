@@ -18,10 +18,14 @@ import {
 	type AstroSiteProfileV1,
 } from '../contracts/site-profile';
 import {
+	isValidProfileId,
 	safeRepoTargetPath,
 	sanitizeErrorSummary,
 } from '../contracts/v422-security';
-import { posixBasename } from '../domain/astro-paths';
+import {
+	buildPublishedSlugMapFromEntries,
+	isEligiblePublishedSlugRecord,
+} from '../domain/astro-paths';
 import {
 	asIsoUtcTimestamp,
 	isGitBlobSha1,
@@ -31,6 +35,7 @@ import {
 	type PosixRelativePath,
 } from '../domain/v422-types';
 import type {
+	BatchPendingPublishEntry,
 	ClockPort,
 	LocalPublicationIndexPort,
 	PersistVerifiedLiveInput,
@@ -90,32 +95,6 @@ function parseRawIndexText(rawText: string): PublicationIndexLoadParseResult {
 		return { ok: false, error: `Invalid JSON: ${sanitizeErrorSummary(error)}` };
 	}
 	return parsePublicationIndexFile(parsed);
-}
-
-function stripMdExtension(filePath: string): string {
-	return filePath.toLowerCase().endsWith('.md') ? filePath.slice(0, -3) : filePath;
-}
-
-function computePublishedNoteUrl(
-	remotePath: PosixRelativePath,
-	contentDir: PosixRelativePath,
-	siteBase: string,
-): string {
-	const prefix = `${contentDir}/`;
-	const relative = remotePath.startsWith(prefix)
-		? remotePath.slice(prefix.length)
-		: posixBasename(remotePath);
-	let slugPart = stripMdExtension(relative);
-	if (slugPart === 'index') {
-		slugPart = '';
-	} else if (slugPart.toLowerCase().endsWith('/index')) {
-		slugPart = slugPart.slice(0, -'/index'.length);
-	}
-	const cleanBase = siteBase === '/' ? '' : siteBase.replace(/\/+$/, '');
-	if (slugPart.length === 0) {
-		return cleanBase === '' ? '/' : `${cleanBase}/`;
-	}
-	return `${cleanBase}/${slugPart}/`;
 }
 
 export class PublicationIndexService implements LocalPublicationIndexPort {
@@ -185,6 +164,14 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
 			const existing = index.records[key];
+			if (
+				existing?.pendingPublish !== undefined
+				&& existing.pendingPublish.intentId !== pending.intentId
+			) {
+				throw new Error(
+					`Cannot overwrite unresolved pending publish intent "${existing.pendingPublish.intentId}" for "${localPath}" (${profileId}).`,
+				);
+			}
 			const nextRecord: PublicationIndexRecordV2 = {
 				...baseline,
 				lastVerifiedLive: existing ? existing.lastVerifiedLive : baseline.lastVerifiedLive,
@@ -225,6 +212,262 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 			};
 			await this.persistIndexInternal(nextIndex);
 			return nextRecord;
+		});
+	}
+
+	public setBatchPendingPublish(entries: readonly BatchPendingPublishEntry[]): Promise<void> {
+		const rawEntries: unknown = entries;
+		if (!Array.isArray(rawEntries) || entries.length === 0) {
+			return Promise.reject(new TypeError('setBatchPendingPublish requires at least one entry.'));
+		}
+		const first = entries[0];
+		if (!first) {
+			return Promise.reject(new TypeError('setBatchPendingPublish requires at least one entry.'));
+		}
+		const sharedProfileId = first.profileId;
+		const sharedIntentId = first.pending.intentId;
+		const sharedPublishMode = first.pending.publishMode;
+		const sharedTargetRepo = first.pending.targetRepo;
+		const sharedTargetBranch = first.pending.targetBranch;
+		const sharedPrBranch = first.pending.prBranch;
+		const sharedBaseCommitSha = first.pending.baseCommitSha ?? null;
+		const sharedStartedAt = first.pending.startedAt;
+
+		const seenKeys = new Set<string>();
+		const seenRemoteLower = new Set<string>();
+
+		for (const entry of entries) {
+			if (entry.baseRecord.localPath !== entry.localPath || entry.baseRecord.profileId !== entry.profileId) {
+				return Promise.reject(new TypeError('Batch baseline record localPath and profileId must match entry target.'));
+			}
+			if (
+				entry.profileId !== sharedProfileId
+				|| entry.pending.intentId !== sharedIntentId
+				|| entry.pending.publishMode !== sharedPublishMode
+				|| entry.pending.targetRepo !== sharedTargetRepo
+				|| entry.pending.targetBranch !== sharedTargetBranch
+				|| entry.pending.prBranch !== sharedPrBranch
+				|| (entry.pending.baseCommitSha ?? null) !== sharedBaseCommitSha
+				|| entry.pending.startedAt !== sharedStartedAt
+			) {
+				return Promise.reject(new TypeError('All entries in setBatchPendingPublish must share identical batch intent metadata.'));
+			}
+			const key = indexRecordKey(entry.localPath, entry.profileId);
+			if (seenKeys.has(key)) {
+				return Promise.reject(new TypeError(`Duplicate batch pending entry key "${key}".`));
+			}
+			seenKeys.add(key);
+
+			const remoteLower = entry.pending.remotePath.normalize('NFC').toLowerCase();
+			if (seenRemoteLower.has(remoteLower)) {
+				return Promise.reject(new TypeError(`Duplicate or colliding batch pending remotePath "${entry.pending.remotePath}".`));
+			}
+			seenRemoteLower.add(remoteLower);
+
+			if (entry.pending.migratedFromRemotePath !== undefined) {
+				const migratedFromLower = entry.pending.migratedFromRemotePath.normalize('NFC').toLowerCase();
+				if (seenRemoteLower.has(migratedFromLower)) {
+					return Promise.reject(new TypeError(`Duplicate or colliding batch pending migratedFromRemotePath "${entry.pending.migratedFromRemotePath}".`));
+				}
+				seenRemoteLower.add(migratedFromLower);
+			}
+		}
+
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			const nextRecords: Record<string, PublicationIndexRecordV2> = { ...index.records };
+
+			for (const entry of entries) {
+				const key = indexRecordKey(entry.localPath, entry.profileId);
+				const existing = index.records[key];
+				if (
+					existing?.pendingPublish !== undefined
+					&& existing.pendingPublish.intentId !== entry.pending.intentId
+				) {
+					throw new Error(
+						`Cannot overwrite unresolved pending publish intent "${existing.pendingPublish.intentId}" for "${entry.localPath}" (${entry.profileId}).`,
+					);
+				}
+				nextRecords[key] = {
+					...entry.baseRecord,
+					lastVerifiedLive: existing ? existing.lastVerifiedLive : entry.baseRecord.lastVerifiedLive,
+					history: existing ? existing.history : entry.baseRecord.history,
+					pendingPublish: entry.pending,
+				};
+			}
+
+			await this.persistIndexInternal({
+				schemaVersion: 2,
+				records: nextRecords,
+			});
+		});
+	}
+
+	public applyBatchPublishResult(
+		expectedIntentId: string,
+		nextRecords: readonly PublicationIndexRecordV2[],
+	): Promise<void> {
+		if (typeof expectedIntentId !== 'string' || expectedIntentId.trim().length === 0) {
+			return Promise.reject(new TypeError('applyBatchPublishResult requires a non-empty expectedIntentId.'));
+		}
+		const rawNextRecords: unknown = nextRecords;
+		if (!Array.isArray(rawNextRecords) || nextRecords.length === 0) {
+			return Promise.reject(new TypeError('applyBatchPublishResult requires at least one record.'));
+		}
+		const first = nextRecords[0];
+		if (!first) {
+			return Promise.reject(new TypeError('applyBatchPublishResult requires at least one record.'));
+		}
+		const sharedProfileId = first.profileId;
+		const seenKeys = new Set<string>();
+		const seenRemoteLower = new Set<string>();
+
+		for (const rec of nextRecords) {
+			if (rec.profileId !== sharedProfileId) {
+				return Promise.reject(new TypeError('All records in applyBatchPublishResult must share the same profileId.'));
+			}
+			if (rec.pendingPublish !== undefined) {
+				return Promise.reject(new TypeError(`Record "${rec.localPath}" still contains pendingPublish.`));
+			}
+			const key = indexRecordKey(rec.localPath, rec.profileId);
+			if (seenKeys.has(key)) {
+				return Promise.reject(new TypeError(`Duplicate record key "${key}" in applyBatchPublishResult.`));
+			}
+			seenKeys.add(key);
+
+			const remoteLower = rec.remotePath.normalize('NFC').toLowerCase();
+			if (seenRemoteLower.has(remoteLower)) {
+				return Promise.reject(new TypeError(`Duplicate remotePath "${rec.remotePath}" in applyBatchPublishResult.`));
+			}
+			seenRemoteLower.add(remoteLower);
+		}
+
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			const matchingCount = Object.values(index.records).filter(
+				(record) => record.profileId === sharedProfileId && record.pendingPublish?.intentId === expectedIntentId,
+			).length;
+			if (matchingCount !== nextRecords.length) {
+				throw new Error(
+					`Batch settlement record count mismatch for intent "${expectedIntentId}": expected ${matchingCount}, received ${nextRecords.length}.`,
+				);
+			}
+			const updatedRecords: Record<string, PublicationIndexRecordV2> = { ...index.records };
+
+			for (const rec of nextRecords) {
+				const key = indexRecordKey(rec.localPath, rec.profileId);
+				const existing = index.records[key];
+				if (!existing || existing.pendingPublish?.intentId !== expectedIntentId) {
+					throw new Error(
+						`Pending publish intent mismatch for "${rec.localPath}" (${rec.profileId}); expected "${expectedIntentId}".`,
+					);
+				}
+				if (
+					existing.pendingPublish.publishMode === 'pr'
+					&& rec.lastPrNumber !== null
+					&& rec.lastMergedBlobSha !== existing.lastMergedBlobSha
+				) {
+					throw new Error(
+						`Cannot advance lastMergedBlobSha for "${rec.localPath}" while pull request #${rec.lastPrNumber} is open.`,
+					);
+				}
+				if (
+					existing.remotePath !== rec.remotePath
+					&& rec.lastPrNumber !== null
+					&& rec.lastMergedBlobSha === existing.lastMergedBlobSha
+				) {
+					throw new Error(
+						`Cannot advance remotePath for "${rec.localPath}" while pull request #${rec.lastPrNumber} is open.`,
+					);
+				}
+				updatedRecords[key] = rec;
+			}
+
+			await this.persistIndexInternal({
+				schemaVersion: 2,
+				records: updatedRecords,
+			});
+		});
+	}
+
+	public clearBatchPendingPublish(
+		expectedIntentId: string,
+		targets: readonly { readonly localPath: PosixRelativePath; readonly profileId: string }[],
+	): Promise<void> {
+		if (typeof expectedIntentId !== 'string' || expectedIntentId.trim().length === 0) {
+			return Promise.reject(new TypeError('clearBatchPendingPublish requires a non-empty expectedIntentId.'));
+		}
+		const rawTargets: unknown = targets;
+		if (!Array.isArray(rawTargets) || targets.length === 0) {
+			return Promise.reject(new TypeError('clearBatchPendingPublish requires at least one target.'));
+		}
+		const firstTarget = targets[0];
+		if (!firstTarget) {
+			return Promise.reject(new TypeError('clearBatchPendingPublish requires at least one target.'));
+		}
+		const sharedProfileId = firstTarget.profileId;
+		const seenKeys = new Set<string>();
+		for (const target of targets) {
+			if (target.profileId !== sharedProfileId) {
+				return Promise.reject(new TypeError('All targets in clearBatchPendingPublish must share the same profileId.'));
+			}
+			const key = indexRecordKey(target.localPath, target.profileId);
+			if (seenKeys.has(key)) {
+				return Promise.reject(new TypeError(`Duplicate target key "${key}" in clearBatchPendingPublish.`));
+			}
+			seenKeys.add(key);
+		}
+
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			const matchingCount = Object.values(index.records).filter(
+				(record) => record.profileId === sharedProfileId && record.pendingPublish?.intentId === expectedIntentId,
+			).length;
+			if (matchingCount !== targets.length) {
+				throw new Error(
+					`Batch clear record count mismatch for intent "${expectedIntentId}": expected ${matchingCount}, received ${targets.length}.`,
+				);
+			}
+			const updatedRecords: Record<string, PublicationIndexRecordV2> = { ...index.records };
+			const nowIso = this.clock.nowIso();
+
+			for (const target of targets) {
+				const key = indexRecordKey(target.localPath, target.profileId);
+				const existing = index.records[key];
+				if (!existing || existing.pendingPublish?.intentId !== expectedIntentId) {
+					throw new Error(
+						`Pending publish intent mismatch for "${target.localPath}" (${target.profileId}); expected "${expectedIntentId}".`,
+					);
+				}
+				const { pendingPublish: _removed, ...rest } = existing;
+				updatedRecords[key] = {
+					...rest,
+					updatedAt: nowIso,
+				};
+			}
+
+			await this.persistIndexInternal({
+				schemaVersion: 2,
+				records: updatedRecords,
+			});
+		});
+	}
+
+	public getRecordsByPendingIntentId(
+		intentId: string,
+		profileId: string,
+	): Promise<readonly PublicationIndexRecordV2[]> {
+		if (typeof intentId !== 'string' || intentId.trim().length === 0) {
+			return Promise.reject(new TypeError('getRecordsByPendingIntentId requires a non-empty intentId.'));
+		}
+		if (!isValidProfileId(profileId)) {
+			return Promise.reject(new TypeError('getRecordsByPendingIntentId requires a valid profileId.'));
+		}
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			return Object.values(index.records)
+				.filter((record) => record.profileId === profileId && record.pendingPublish?.intentId === intentId)
+				.sort((left, right) => (left.localPath < right.localPath ? -1 : left.localPath > right.localPath ? 1 : 0));
 		});
 	}
 
@@ -302,6 +545,11 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
 			const existing = index.records[key];
+			if (existing?.pendingPublish !== undefined) {
+				throw new Error(
+					`Cannot manually relink "${input.localPath}" while pending publish intent "${existing.pendingPublish.intentId}" is unresolved; reconcile it first.`,
+				);
+			}
 			const nextMergedSha = input.recoveredMergedBlobSha !== undefined
 				? input.recoveredMergedBlobSha
 				: (existing?.lastMergedBlobSha ?? null);
@@ -457,47 +705,48 @@ export class PublicationIndexService implements LocalPublicationIndexPort {
 	public buildPublishedSlugMap(profile: AstroSiteProfileV1): Promise<ReadonlyMap<string, string>> {
 		return this.serial(async () => {
 			const { index } = await this.loadWithStatusInternal();
-			const slugMap = new Map<string, string>();
-			const stemCandidates = new Map<string, string[]>();
+			const entries = Object.values(index.records)
+				.filter((record) => isEligiblePublishedSlugRecord(record, profile, STATIC_CONFIG_DIR))
+				.map((record) => ({
+					localPath: record.localPath,
+					remotePath: record.remotePath,
+				}));
+			return buildPublishedSlugMapFromEntries(profile, entries);
+		});
+	}
 
-			for (const record of Object.values(index.records)) {
-				if (record.profileId !== profile.profileId || record.targetRepo !== profile.targetRepo) {
-					continue;
-				}
-				if (record.lastMergedBlobSha === null && record.lastCommitSha === null) {
-					continue;
-				}
+	public hasRecordsForProfile(profileId: string): Promise<boolean> {
+		if (!isValidProfileId(profileId)) {
+			return Promise.reject(new TypeError('hasRecordsForProfile requires a valid profileId.'));
+		}
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			return Object.values(index.records).some((record) => record.profileId === profileId);
+		});
+	}
 
-				const url = computePublishedNoteUrl(record.remotePath, profile.contentDir, profile.siteBase);
-				const localWithoutExt = stripMdExtension(record.localPath);
-				slugMap.set(record.localPath, url);
-				slugMap.set(localWithoutExt, url);
+	public getPendingPathsForProfile(profileId: string): Promise<readonly PosixRelativePath[]> {
+		if (!isValidProfileId(profileId)) {
+			return Promise.reject(new TypeError('getPendingPathsForProfile requires a valid profileId.'));
+		}
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			return Object.values(index.records)
+				.filter((record) => record.profileId === profileId && record.pendingPublish !== undefined)
+				.map((record) => record.localPath);
+		});
+	}
 
-				const stem = stripMdExtension(posixBasename(record.localPath));
-				const stemLower = stem.toLowerCase();
-				const existingUrls = stemCandidates.get(stemLower);
-				if (existingUrls) {
-					existingUrls.push(stem);
-				} else {
-					stemCandidates.set(stemLower, [stem]);
-				}
-			}
-
-			for (const record of Object.values(index.records)) {
-				if (record.profileId !== profile.profileId || record.targetRepo !== profile.targetRepo) {
-					continue;
-				}
-				if (record.lastMergedBlobSha === null && record.lastCommitSha === null) {
-					continue;
-				}
-				const stem = stripMdExtension(posixBasename(record.localPath));
-				const matches = stemCandidates.get(stem.toLowerCase());
-				if (matches && matches.length === 1 && !slugMap.has(stem)) {
-					slugMap.set(stem, computePublishedNoteUrl(record.remotePath, profile.contentDir, profile.siteBase));
-				}
-			}
-
-			return slugMap;
+	public hasOpenPrForProfile(profileId: string): Promise<boolean> {
+		if (!isValidProfileId(profileId)) {
+			return Promise.reject(new TypeError('hasOpenPrForProfile requires a valid profileId.'));
+		}
+		return this.serial(async () => {
+			const { index } = await this.loadWithStatusInternal();
+			return Object.values(index.records).some(
+				(record) => record.profileId === profileId
+					&& (record.lastPrNumber !== null || record.pendingPublish !== undefined),
+			);
 		});
 	}
 

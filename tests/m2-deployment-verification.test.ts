@@ -67,7 +67,7 @@ import {
 	parseAstroSiteProfileV1,
 	type AstroSiteProfileV1,
 	type PluginDataLoadResult,
-	type PluginSettingsEnvelopeV3,
+	type PluginSettingsEnvelopeV4,
 } from '../src/contracts/site-profile';
 import {
 	ConfirmationSessionRegistry,
@@ -233,34 +233,38 @@ class MemoryVault implements VaultSourcePort {
 }
 
 class MemoryProfileStore implements SiteProfileStorePort {
-	public envelope: PluginSettingsEnvelopeV3;
+	public envelope: PluginSettingsEnvelopeV4;
 
 	public constructor(profile: AstroSiteProfileV1 | null) {
-		this.envelope = { schemaVersion: 3, activeProfile: profile };
+		this.envelope = {
+			schemaVersion: 4,
+			profiles: profile ? [profile] : [],
+			activeProfileId: profile?.profileId ?? null,
+		};
 	}
 
 	public async loadEnvelope(): Promise<PluginDataLoadResult> {
-		return { kind: 'v3', envelope: this.envelope };
+		return { kind: 'v4', envelope: this.envelope };
 	}
 
-	public async saveEnvelope(envelope: PluginSettingsEnvelopeV3): Promise<void> {
+	public async saveEnvelope(envelope: PluginSettingsEnvelopeV4): Promise<void> {
 		this.envelope = envelope;
 	}
 }
 
 class MemorySecretStore implements SecretCredentialPort {
-	public token: string | null = VALID_PAT;
+	public readonly tokens = new Map<string, string>();
 
-	public async getGitHubPat(): Promise<string | null> {
-		return this.token;
+	public async getGitHubPat(profileId: string): Promise<string | null> {
+		return this.tokens.get(profileId) ?? null;
 	}
 
-	public async setGitHubPat(token: string): Promise<void> {
-		this.token = token;
+	public async setGitHubPat(profileId: string, token: string): Promise<void> {
+		this.tokens.set(profileId, token);
 	}
 
-	public async clearGitHubPat(): Promise<void> {
-		this.token = null;
+	public async clearGitHubPat(profileId: string): Promise<void> {
+		this.tokens.delete(profileId);
 	}
 }
 
@@ -301,7 +305,10 @@ function makeCoordinatorHarness(options: {
 
 	const profileStore = new MemoryProfileStore(options.profile);
 	const secretStore = new MemorySecretStore();
-	secretStore.token = options.token === undefined ? VALID_PAT : options.token;
+	const initToken = options.token === undefined ? VALID_PAT : options.token;
+	if (initToken !== null) {
+		secretStore.tokens.set(options.profile.profileId, initToken);
+	}
 	const siteProfileService = new SiteProfileService(profileStore, secretStore);
 
 	const storage = new MemoryIndexStorage();
@@ -1287,9 +1294,11 @@ test('Coordinator: Layer A + Layer B minimal/full verification, tree/commit/rele
 	const beforePathSwitch = await beaconDriftHarness.coordinator.verifyLiveDeployment();
 	assert.equal(beforePathSwitch.live.result?.status, 'verified-live');
 	assert.equal(beforePathSwitch.isSessionVerificationStale, false);
+	const nextBeaconProfile = makeProfile({ deploymentVerification: makeDvConfig({ beaconRelativePath: 'baukasten/release.json' }) });
 	beaconDriftHarness.profileStore.envelope = {
-		schemaVersion: 3,
-		activeProfile: makeProfile({ deploymentVerification: makeDvConfig({ beaconRelativePath: 'baukasten/release.json' }) }),
+		schemaVersion: 4,
+		profiles: [nextBeaconProfile],
+		activeProfileId: nextBeaconProfile.profileId,
 	};
 	await beaconDriftHarness.coordinator.selectNote(beaconDriftHarness.notePath, { forceRefresh: true });
 	assert.equal(beaconDriftHarness.coordinator.getDeploymentObservation().isSessionVerificationStale, true);

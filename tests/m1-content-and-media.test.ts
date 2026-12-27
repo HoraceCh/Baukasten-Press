@@ -400,6 +400,7 @@ test('P2-01 & P2-09: astro-paths handles nested relative links, public URLs, det
 	);
 	assert.equal(unchanged.diagnostic, null);
 	assert.equal(unchanged.targetPath, 'src/content/blog/post.md');
+	assert.equal(unchanged.migration, null);
 
 	const changedSlug = deriveTargetNoteSlugAndPath(
 		asPosixRelativePath('Notes/Post.md'),
@@ -407,8 +408,13 @@ test('P2-01 & P2-09: astro-paths handles nested relative links, public URLs, det
 		profile,
 		existing,
 	);
-	assert.equal(changedSlug.targetPath, 'src/content/blog/post.md');
-	assert.equal(changedSlug.diagnostic?.code, 'SLUG_CHANGE_UNSUPPORTED_IN_M1');
+	assert.equal(changedSlug.diagnostic, null);
+	assert.equal(changedSlug.slug, 'renamed-post');
+	assert.equal(changedSlug.targetPath, 'src/content/blog/renamed-post.md');
+	assert.deepEqual(changedSlug.migration, {
+		oldRemotePath: 'src/content/blog/post.md',
+		newRemotePath: 'src/content/blog/renamed-post.md',
+	});
 });
 
 test('P2-02 & P2-04: frontmatter rewriting, field mapping, custom key preservation, and ERRATA-04 YAML validation', async () => {

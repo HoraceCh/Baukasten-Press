@@ -3,7 +3,14 @@ import type {
 	LayerADeploymentResult,
 } from '../contracts/deployment-verification';
 import type {
+	BatchCommitVerificationResult,
+	BatchNoteSyncInput,
+	BatchPublishExecutionResult,
+	BatchPublishProgressEvent,
+	BatchReconcileResult,
+	BatchRemoteSyncResult,
 	CommitVerificationResult,
+	GitHubBatchPublishPayload,
 	GitHubPublishPayload,
 	ManualReconcileOutcome,
 	PendingCommitVerificationContext,
@@ -26,7 +33,7 @@ import type {
 import type {
 	AstroSiteProfileV1,
 	PluginDataLoadResult,
-	PluginSettingsEnvelopeV3,
+	PluginSettingsEnvelopeV4,
 } from '../contracts/site-profile';
 import type { GitBlobSha1, GitCommitSha1, IsoUtcTimestamp, PosixRelativePath } from '../domain/v422-types';
 
@@ -38,6 +45,7 @@ export interface VaultSourcePort {
 	readAssetBytes(vaultPath: PosixRelativePath): Promise<Uint8Array | null>;
 	exists(vaultPath: PosixRelativePath): Promise<boolean>;
 	resolveLinkTarget(linkPath: string, fromSourcePath: PosixRelativePath): PosixRelativePath | null;
+	listMarkdownNotes?(): readonly PosixRelativePath[];
 }
 
 export interface YamlCodecPort {
@@ -54,13 +62,21 @@ export interface ImageRotatorPort {
 
 export interface SiteProfileStorePort {
 	loadEnvelope(): Promise<PluginDataLoadResult>;
-	saveEnvelope(envelope: PluginSettingsEnvelopeV3): Promise<void>;
+	saveEnvelope(envelope: PluginSettingsEnvelopeV4): Promise<void>;
 }
 
 export interface SecretCredentialPort {
-	getGitHubPat(): Promise<string | null>;
-	setGitHubPat(token: string): Promise<void>;
-	clearGitHubPat(): Promise<void>;
+	getGitHubPat(profileId: string): Promise<string | null>;
+	setGitHubPat(profileId: string, token: string): Promise<void>;
+	clearGitHubPat(profileId: string): Promise<void>;
+}
+
+export interface LegacySecretMigrationPort {
+	isSecretStorageAvailable(): boolean;
+	readLegacyV3GitHubPat(): Promise<string | null>;
+	migrateLegacyV3PatToProfile(profileId: string): Promise<{ readonly migrated: boolean; readonly warning?: string }>;
+	clearLegacyV3GitHubPat(): Promise<void>;
+	scrubOrphanSecretIfPresent(profileId: string): Promise<void>;
 }
 
 export interface PersistVerifiedLiveInput {
@@ -83,6 +99,13 @@ export type PersistVerifiedLiveResult =
 	}
 	| { readonly status: 'skipped-stale' };
 
+export interface BatchPendingPublishEntry {
+	readonly localPath: PosixRelativePath;
+	readonly profileId: string;
+	readonly baseRecord: PublicationIndexRecordV2;
+	readonly pending: PendingPublishIntentV1;
+}
+
 export interface LocalPublicationIndexPort {
 	load(): Promise<PublicationIndexFileV2>;
 	loadWithStatus(): Promise<{
@@ -99,6 +122,13 @@ export interface LocalPublicationIndexPort {
 		pending: PendingPublishIntentV1,
 	): Promise<PublicationIndexRecordV2>;
 	clearPendingPublish(localPath: PosixRelativePath, profileId: string): Promise<PublicationIndexRecordV2 | null>;
+	setBatchPendingPublish(entries: readonly BatchPendingPublishEntry[]): Promise<void>;
+	applyBatchPublishResult(expectedIntentId: string, nextRecords: readonly PublicationIndexRecordV2[]): Promise<void>;
+	clearBatchPendingPublish(
+		expectedIntentId: string,
+		targets: readonly { readonly localPath: PosixRelativePath; readonly profileId: string }[],
+	): Promise<void>;
+	getRecordsByPendingIntentId(intentId: string, profileId: string): Promise<readonly PublicationIndexRecordV2[]>;
 	rekeyOnRename(oldPath: PosixRelativePath, newPath: PosixRelativePath): Promise<boolean>;
 	manualRelink(input: {
 		readonly localPath: PosixRelativePath;
@@ -108,6 +138,9 @@ export interface LocalPublicationIndexPort {
 	}): Promise<PublicationIndexRecordV2>;
 	persistVerifiedLiveIfCurrent(input: PersistVerifiedLiveInput): Promise<PersistVerifiedLiveResult>;
 	buildPublishedSlugMap(profile: AstroSiteProfileV1): Promise<ReadonlyMap<string, string>>;
+	hasRecordsForProfile(profileId: string): Promise<boolean>;
+	getPendingPathsForProfile(profileId: string): Promise<readonly PosixRelativePath[]>;
+	hasOpenPrForProfile(profileId: string): Promise<boolean>;
 }
 
 export interface HttpRequestOptions {
@@ -156,6 +189,32 @@ export interface GitProviderPort {
 		remotePath: PosixRelativePath,
 		pendingContext?: PendingCommitVerificationContext,
 	): Promise<CommitVerificationResult>;
+	checkRemoteSyncStatusBatch?(
+		profile: AstroSiteProfileV1,
+		token: string,
+		items: readonly BatchNoteSyncInput[],
+		candidateAssetPaths?: readonly PosixRelativePath[],
+	): Promise<BatchRemoteSyncResult>;
+	publishBatch?(
+		payload: GitHubBatchPublishPayload,
+		token: string,
+		options?: {
+			readonly onProgress?: (event: BatchPublishProgressEvent) => void;
+			readonly shouldAbortBeforeTree?: () => boolean;
+		},
+	): Promise<BatchPublishExecutionResult>;
+	reconcilePendingBatch?(
+		profile: AstroSiteProfileV1,
+		token: string,
+		records: readonly (PublicationIndexRecordV1 | PublicationIndexRecordV2)[],
+	): Promise<BatchReconcileResult>;
+	verifyBatchCommitBySha?(
+		profile: AstroSiteProfileV1,
+		token: string,
+		commitSha: GitCommitSha1,
+		remotePaths: readonly PosixRelativePath[],
+		pendingContext?: PendingCommitVerificationContext,
+	): Promise<BatchCommitVerificationResult>;
 }
 
 export interface ReleaseBeaconTransportPort {
