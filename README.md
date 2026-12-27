@@ -1,12 +1,27 @@
 # Baukasten Press
 
-Baukasten Press (`baukasten-press`) is an Obsidian plugin for creating and publishing controlled public copies of notes from the `Baukasten_Nexus` vault.
+Baukasten Press (`baukasten-press`) is a desktop Obsidian plugin for creating controlled public copies of vault notes and publishing them to GitHub-hosted Astro repositories — with read-only source notes, explicit review, and zero background queues.
 
-This repository is deliberately separate from the vault. The vault's `.obsidian/plugins` directory is only a later manual-test target for compiled release artifacts; it is not the development workspace.
+Originally built for the `Baukasten_Nexus` vault, it supports up to 20 isolated GitHub Astro site profiles. This repository is deliberately separate from any Obsidian vault: a vault's `.obsidian/plugins` directory is only a manual-test or installation target for compiled release artifacts (`manifest.json`, `main.js`, `styles.css`), not the development workspace.
+
+## Installation and quick start
+
+Requires Obsidian desktop `1.11.5` or later (`isDesktopOnly: true`). Per-profile token storage uses Obsidian `SecretStorage` (API `1.11.4+`).
+
+- **Community Plugins (once listed)**: Open **Settings → Community plugins → Browse**, search for **Baukasten Press**, install it, and enable it.
+- **BRAT (beta testing)**: Install Obsidian42 - BRAT, add `HoraceCh/Baukasten-Press`, install the plugin, and enable it.
+- **Manual release installation**: Download `manifest.json`, `main.js`, and `styles.css` from a release into `<vault>/.obsidian/plugins/baukasten-press/`, reload Obsidian, and enable **Baukasten Press**.
+
+Quick start:
+
+1. **Configure a Site Profile**: Open **Settings → Baukasten Press** (or run **Open publishing settings**) and add a Site Profile with your target GitHub repository, branch, content directory, media directory, and delivery mode (direct commit or pull request).
+2. **Save a fine-grained PAT**: Enter a repository-scoped GitHub fine-grained Personal Access Token (`github_pat_...`) for that profile. It is stored per profile in Obsidian `SecretStorage` and is never written to `data.json`.
+3. **Open the Publishing Workspace**: Click the ribbon icon or run **Open publishing workspace** (you can also run **Prepare current note for publication** or **Batch publish notes...**).
+4. **Review and explicitly confirm**: Inspect the derived Markdown, frontmatter, media privacy-stripping status, wikilink handling, and line diff, then explicitly confirm to commit or open a pull request on GitHub.
 
 ## Current status
 
-The M3 (`v0.3.0`, Workspace Expansion, Architecture B) implementation provides:
+The current `v0.3.1` release packages M3 (Workspace Expansion, Architecture B) for Obsidian Community Plugin submission with repository license, author attribution, and updated documentation. It provides:
 
 - a desktop Obsidian plugin (`minAppVersion: "1.11.5"`, `isDesktopOnly: true`) with an explicit publishing workspace view (`baukasten-press-workspace`), ribbon action, commands (including `Batch publish notes...`), and plugin settings tab;
 - M1 core publishing: fail-closed local intake of read-only source notes (`ObsidianVaultSourceAdapter`) with unsaved editor detection, `C-03` snapshot freshness checks, Markdown/frontmatter/callout/wikilink transformation (`ContentPipeline`), serial PNG/JPEG privacy metadata stripping (`MediaPipeline`), `GitHubProvider` direct/PR delivery over HTTPS (`api.github.com`) with `C-01` post-merge baseline recovery, `C-07` remote-tree asset collision checks, and `C-06` pending-intent reconciliation, plus `.baukasten-press`-scoped Horace Linear-style UI (`src/ui/`), with historical Phase 0–1 modules (`publication-queue`, `durable-ledger`, `processing-orchestrator`, `publication-state-machine`, `domain/publication`) left isolated in place and excluded from the active bundle;
@@ -25,6 +40,14 @@ The M3 (`v0.3.0`, Workspace Expansion, Architecture B) implementation provides:
   - optional read-only permissions for **Delivery & live truth** checks: `Checks: Read`, `Commit statuses: Read`, and `Deployments: Read` (see `docs/guides/GITHUB_PAGES_RELEASE_BEACON.md`).
 - Baukasten Press **never requests the `workflow` scope** and **never creates, reads, or modifies `.github/workflows/*`**.
 - Tokens are isolated **per profile in Obsidian `SecretStorage`** (API v1.11.4+, never written to `data.json`, never displayed after saving, and never copied when duplicating a profile). Upgrading from legacy v3 migrates the legacy token slot only after read-back verification before scrubbing the old slot.
+
+## Network use and privacy disclosure
+
+- **Zero telemetry, analytics, or tracking**: Baukasten Press does not collect usage data, send crash reports, or contact third-party analytics services.
+- **Zero unprompted background network calls**: Outbound HTTPS requests occur only in response to explicit user actions (such as preparing, reconciling, publishing, or refreshing delivery/live-verification checks).
+- **GitHub API requests (`https://api.github.com`)**: All repository reads, writes, CI check/status observations, and GitHub Deployments reads go strictly to `https://api.github.com` over HTTPS using the active profile's user-provided fine-grained PAT stored in Obsidian `SecretStorage`. Requests outside `https://api.github.com` are refused by `src/contracts/github-http-transport-core.ts`.
+- **Optional GitHub Pages release beacon**: If you configure an HTTPS site origin and beacon path, Baukasten Press performs unauthenticated `GET` requests only to that HTTPS origin and fixed path (with optional `<siteBase>`: `<siteOrigin><siteBase>/__baukasten/release.json` or `<siteOrigin><siteBase>/baukasten/release.json`) with a cache-busting `bp_nonce` query parameter, `Accept: application/json`, and `Cache-Control: no-cache` headers. No PAT, authorization header, or credentials are sent, explicit 3xx/cross-origin redirect responses are rejected when exposed by the transport (note: Obsidian desktop's `requestUrl` follows HTTP redirects transparently; see `docs/guides/GITHUB_PAGES_RELEASE_BEACON.md`), and responses are capped at 16 KiB before JSON parsing.
+- **Read-only source notes and local write scope**: Source notes and other vault folders are strictly read-only inputs. Local plugin writes are confined to `<configDir>/plugins/baukasten-press/` (`data.json` for non-secret settings and site profiles, plus `publication-index.json` and `publication-index.json.bak` for publication history and recovery metadata).
 
 ## Publishing workflow and safety boundaries
 
@@ -83,10 +106,13 @@ For a later manual test, copy `manifest.json`, the generated `main.js`, and `sty
 
 ## Deferred interfaces (post-M3)
 
-The following capabilities remain intentionally out of M3 (`v0.3.0`) scope until their interfaces are approved:
+The following capabilities remain intentionally out of M3 (`v0.3.1`) scope until their interfaces are approved:
 
 - non-GitHub-Pages hosting adapters and website rollback hooks beyond GitHub delivery and GitHub Pages release beacon verification;
 - editable intermediate public-copy revision storage beyond the derived-Markdown preview;
 - credential storage and transport for OpenAI, Anthropic, DeepSeek, and compatible model endpoints;
-- a provider-neutral local agent execution adapter contract (OpenCode active harness integration was retired under BP-GOV-03), model-profile schema, and repair/regeneration runtime wiring;
-- release author attribution and repository license.
+- a provider-neutral local agent execution adapter contract (OpenCode active harness integration was retired under BP-GOV-03), model-profile schema, and repair/regeneration runtime wiring.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

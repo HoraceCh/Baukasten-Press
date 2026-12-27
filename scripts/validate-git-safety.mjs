@@ -91,7 +91,7 @@ export function validateExactRelativePath(value) {
 	if (typeof value !== 'string' || value.length === 0 || value.startsWith('-') || value.startsWith(':') || path.isAbsolute(value) || value.startsWith('/') || value.includes('..') || /[?*[\]{}]/.test(value) || value.includes('\\') || value.endsWith('/') || value.includes('//') || value.split('/').some((part) => part === '.' || part.length === 0)) return false;
 	const approvedDotFile = value === '.gitignore' || value === '.npmrc' || ['.agents/', '.codex/', '.github/'].some((prefix) => value.startsWith(prefix));
 	if ((value.startsWith('.') && !approvedDotFile) || ignoredPathPatterns.some((entry) => entry.endsWith('/') ? value.startsWith(entry) : value === entry) || value.endsWith('.iml') || value.endsWith('.map')) return false;
-	return /\.[A-Za-z0-9]+$/.test(value);
+	return value === 'LICENSE' || /\.[A-Za-z0-9]+$/.test(value);
 }
 
 const exact = (actual, expected) => actual.length === expected.length && actual.every((entry, index) => entry === expected[index]);
