@@ -49,7 +49,7 @@ export function parseToolchainManifest(text) {
 }
 
 export function validatePackageMetadata(manifest, toolchain) {
-	const expectedEngine = (name, version) => ({ name, version, onFail: 'error' });
+	const expectedEngine = (name, version) => ({ name, version, onFail: 'warn' });
 	return manifest !== null && typeof manifest === 'object' && !Array.isArray(manifest)
 		&& manifest.packageManager === `${toolchain.packageManager}@${toolchain.npm}`
 		&& exactKeys(manifest.devEngines, ['runtime', 'packageManager'])
@@ -66,7 +66,7 @@ export function validateAuthority(authority) {
 	if (!exactKeys(environment, required.environment) || !emptyObject(environment.optional) || !emptyObject(environment.default) || !emptyObject(environment.envVariables) || !emptyObject(environment.secrets)) return fail('CONFIG_SCHEMA_INVALID');
 	if (!exactKeys(environment.repository, required.repository) || !exactKeys(environment.repository.root, ['windows', 'linux']) || Object.values(environment.repository.root).some((root) => typeof root !== 'string' || root.length === 0) || typeof environment.repository.slug !== 'string' || environment.repository.slug.length === 0) return fail('CONFIG_SCHEMA_INVALID');
 	const ciRootPolicy = environment.repository.ciRootPolicy;
-	if (!exactKeys(ciRootPolicy, ['metadata', 'trackedAllowlist']) || !exactEntries(ciRootPolicy.metadata, { CI: 'true', GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: environment.repository.slug, GITHUB_EVENT_NAME: 'pull_request', GITHUB_BASE_REF: 'main', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux' }) || !sameStrings(ciRootPolicy.trackedAllowlist, ['.github/workflows/pr-validation.yml'])) return fail('CONFIG_SCHEMA_INVALID');
+	if (!exactKeys(ciRootPolicy, ['metadata', 'trackedAllowlist']) || !exactEntries(ciRootPolicy.metadata, { CI: 'true', GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: environment.repository.slug, GITHUB_EVENT_NAME: 'pull_request', GITHUB_BASE_REF: 'main', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux' }) || !sameStrings(ciRootPolicy.trackedAllowlist, ['.github/workflows/pr-validation.yml', '.github/workflows/release.yml'])) return fail('CONFIG_SCHEMA_INVALID');
 	const toolchain = environment.toolchain;
 	if (!exactKeys(toolchain, required.toolchain) || typeof toolchain.node !== 'string' || typeof toolchain.npm !== 'string' || toolchain.packageManager !== 'npm' || toolchain.resolver !== 'mise' || toolchain.resolverManifest !== 'mise.toml' || typeof toolchain.lockfile !== 'string' || !Number.isInteger(toolchain.lockfileVersion) || !isStringList(toolchain.requiredLockedPackages)) return fail('CONFIG_SCHEMA_INVALID');
 	if (!exactKeys(environment.paths, required.paths) || !isStringList(environment.paths.tracked) || !isStringList(environment.paths.ignoredRuntime) || environment.paths.tracked.some((entry) => entry === 'opencode.jsonc' || entry.startsWith('.omo/') || entry.startsWith('.opencode/'))) return fail('CONFIG_SCHEMA_INVALID');
@@ -83,7 +83,12 @@ export function validateExample(example, authority) {
 }
 
 function ciMetadataMatches(environment, policy) {
-	return Object.entries(policy.metadata).every(([name, value]) => environment[name] === value) && typeof environment.GITHUB_WORKSPACE === 'string' && environment.GITHUB_WORKSPACE.length > 0;
+	const release = environment.GITHUB_EVENT_NAME === 'workflow_dispatch'
+		&& environment.GITHUB_REF_TYPE === 'tag'
+		&& /^refs\/tags\/\d+\.\d+\.\d+$/.test(environment.GITHUB_REF)
+		&& environment.GITHUB_WORKFLOW_REF === `${policy.metadata.GITHUB_REPOSITORY}/.github/workflows/release.yml@${environment.GITHUB_REF}`;
+	const expected = release ? { ...policy.metadata, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_BASE_REF: environment.GITHUB_BASE_REF === undefined ? undefined : '' } : policy.metadata;
+	return Object.entries(expected).every(([name, value]) => environment[name] === value) && typeof environment.GITHUB_WORKSPACE === 'string' && environment.GITHUB_WORKSPACE.length > 0;
 }
 
 export function canonicalEnvironmentGitArguments(root, argumentsList) {

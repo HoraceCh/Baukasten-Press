@@ -151,7 +151,13 @@ test('the sole PR workflow is pinned, least-privilege, and rejects structural or
 	assert.equal(await auditPrValidationWorkflow(), null);
 	const workflowPath = path.join(repositoryRoot, '.github', 'workflows', 'pr-validation.yml');
 	const workflow = await readFile(workflowPath, 'utf8');
-	const readDirectory = async () => [{ name: 'pr-validation.yml', isFile: () => true }];
+	const readDirectory = async () => ['pr-validation.yml', 'release.yml'].map((name) => ({ name, isFile: () => true }));
+	const release = await readFile(path.join(repositoryRoot, '.github', 'workflows', 'release.yml'), 'utf8');
+	const audit = (candidate) => auditPrValidationWorkflow({ readDirectory, readText: async (file) => file.endsWith('release.yml') ? candidate : workflow });
+	assert.equal(await audit(release), null);
+	for (const mutation of ['git/ref/tags/', 'git/tags/', '--draft', '--verify-tag', 'sha256sum', 'workflow_dispatch', 'contents: read', 'attestations: write']) {
+		assert.equal(await audit(release.replace(mutation, 'changed')), 'POLICY_INVALID');
+	}
 	for (const changed of [workflow.replace('pull_request:', 'push:'), workflow.replace('branches:\n      - main', 'branches:\n      - release'), workflow.replace('contents: read', 'contents: write'), workflow.replace('ubuntu-24.04', 'ubuntu-latest'), workflow.replace('npm ci --no-audit --no-fund', 'npm ci'), workflow.replace('npm run validate', 'npm run typecheck'), `${workflow}\n# drift\n`]) assert.equal(await auditPrValidationWorkflow({ readDirectory, readText: async () => changed }), 'POLICY_INVALID');
 	assert.equal(await auditPrValidationWorkflow({ readDirectory: async () => [{ name: 'pr-validation.yml', isFile: () => true }, { name: 'other.yml', isFile: () => true }], readText: async () => workflow }), 'POLICY_INVALID');
 	assert.equal(await auditPrValidationWorkflow({ readDirectory: async () => [{ name: 'pr-validation.yml', isFile: () => false }], readText: async () => workflow }), 'POLICY_INVALID');

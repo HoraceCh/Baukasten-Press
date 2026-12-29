@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -57,20 +58,29 @@ jobs:
       - run: npm --version
       - run: npm ci --no-audit --no-fund
       - run: npm run validate
+      - run: node --test tests/release.test.mjs
 `;
 const equalStrings = (value, expected) => Array.isArray(value) && value.length === expected.length && value.every((entry, index) => entry === expected[index]);
 const exactKeys = (value, expected) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 const fail = (code) => safeFailureCodes.has(code) ? code : 'POLICY_INVALID';
 
 function deliveryEnvironment(environment) {
-	const names = ['CI', 'GITHUB_ACTIONS', 'GITHUB_REPOSITORY', 'GITHUB_EVENT_NAME', 'GITHUB_BASE_REF', 'RUNNER_ENVIRONMENT', 'RUNNER_OS', 'GITHUB_WORKSPACE'];
+	const names = ['GITHUB_REF', 'GITHUB_REF_TYPE', 'GITHUB_WORKFLOW_REF', 'CI', 'GITHUB_ACTIONS', 'GITHUB_REPOSITORY', 'GITHUB_EVENT_NAME', 'GITHUB_BASE_REF', 'RUNNER_ENVIRONMENT', 'RUNNER_OS', 'GITHUB_WORKSPACE'];
 	return Object.fromEntries([...names, ...Object.keys(environment).filter((name) => /^baukasten_press_/i.test(name))].filter((name, index, all) => all.indexOf(name) === index && environment[name] !== undefined).map((name) => [name, environment[name]]));
 }
 
 export async function auditPrValidationWorkflow({ root = repositoryRoot, readText = (file) => readFile(file, 'utf8'), readDirectory = (directory) => readdir(directory, { withFileTypes: true }) } = {}) {
-	let entries; let workflow;
-	try { entries = await readDirectory(path.join(root, prWorkflowDirectory)); workflow = await readText(path.join(root, prWorkflowDirectory, prWorkflowName)); } catch { return fail('POLICY_INVALID'); }
-	if (!Array.isArray(entries) || entries.length !== 1 || entries[0]?.name !== prWorkflowName || (entries[0]?.isFile && !entries[0].isFile()) || workflow !== expectedPrWorkflow) return fail('POLICY_INVALID');
+	const directory = path.join(root, prWorkflowDirectory);
+	try {
+		const entries = await readDirectory(directory);
+		if (entries.length !== 2 || !entries.every((entry) => entry.isFile())
+			|| !equalStrings(entries.map((entry) => entry.name).sort(), [prWorkflowName, 'release.yml'])) return fail('POLICY_INVALID');
+		if (await readText(path.join(directory, prWorkflowName)) !== expectedPrWorkflow) return fail('POLICY_INVALID');
+		const release = await readText(path.join(directory, 'release.yml'));
+		if (createHash('sha256').update(release).digest('hex') !== 'a4678d3e3efac0e777b67a581aa24a2d44d53cd09386c112a675fc1bdad0f374') return fail('POLICY_INVALID');
+	} catch {
+		return fail('POLICY_INVALID');
+	}
 	return null;
 }
 

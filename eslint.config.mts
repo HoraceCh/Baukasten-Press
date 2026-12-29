@@ -49,7 +49,7 @@ export default defineConfig(
 		},
 	},
 	{
-		files: ['scripts/validate-git-safety.mjs', 'scripts/r3-snapshot-hash.mjs', 'scripts/verify-media-memory-budget.mjs', 'tests/git-safety-contract.test.mjs', 'tests/r3-snapshot-hash.test.mjs', 'tests/verify-media-memory-budget.test.mjs'],
+		files: ['scripts/release.mjs', 'scripts/notices.mjs', 'tests/release.test.mjs', 'scripts/validate-git-safety.mjs', 'scripts/r3-snapshot-hash.mjs', 'scripts/verify-media-memory-budget.mjs', 'tests/git-safety-contract.test.mjs', 'tests/r3-snapshot-hash.test.mjs', 'tests/verify-media-memory-budget.test.mjs'],
 		extends: [tseslint.configs.disableTypeChecked],
 		languageOptions: {
 			globals: globals.node,

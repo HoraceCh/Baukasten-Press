@@ -30,3 +30,4 @@ jobs:
       - run: npm --version
       - run: npm ci --no-audit --no-fund
       - run: npm run validate
+      - run: node --test tests/release.test.mjs
