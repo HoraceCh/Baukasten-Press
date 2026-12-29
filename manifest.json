@@ -1,7 +1,7 @@
 {
 	"id": "baukasten-press",
 	"name": "Baukasten Press",
-	"version": "0.3.1",
+	"version": "0.3.2",
 	"minAppVersion": "1.11.5",
 	"description": "Creates controlled public copies from vault notes and publishes them to GitHub Astro repositories.",
 	"author": "Horace Chan",

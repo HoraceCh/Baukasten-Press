@@ -59,7 +59,7 @@ test('the tracked resolver manifest and package metadata are exact toolchain gua
 	for (const mutate of [
 		(value) => { delete value.packageManager; }, (value) => { value.packageManager = 'npm@0.0.0'; },
 		(value) => { delete value.devEngines.runtime; }, (value) => { delete value.devEngines.packageManager; }, (value) => { value.devEngines.runtime.version = '0.0.0'; },
-		(value) => { value.devEngines.packageManager.onFail = 'warn'; }, (value) => { value.devEngines.extra = {}; },
+		(value) => { value.devEngines.packageManager.onFail = 'error'; }, (value) => { value.devEngines.extra = {}; },
 	]) { const invalidMetadata = parseStrictJson(packageText); mutate(invalidMetadata); assert.equal(validatePackageMetadata(invalidMetadata, authority.environment.toolchain), 'PACKAGE_METADATA_INVALID'); }
 	const invalidManifestRead = async (file) => file.endsWith('package.json') ? packageText : file.endsWith('mise.toml') ? '[tools]\nnode = "24.14.1"\nnpm = "0.0.0"\n' : file.endsWith('.gitignore') ? ignoreTextV2 : lockTextV2;
 	assert.equal(await validateEnvironment(options({ readText: invalidManifestRead })), 'TOOLCHAIN_MANIFEST_INVALID');
@@ -225,4 +225,17 @@ test('documentation and script retain canonical authority and no command overrid
 	assert.match(documentation, /sole authority/i);
 	assert.match(documentation, /local.*test.*production-like/is);
 	assert.doesNotMatch(documentation, /24\.14\.1|11\.14\.1|HoraceCh\/Baukasten-Press/);
+});
+
+test('release admission requires manual dispatch on the exact tagged workflow', async () => {
+	const options = ciOptions();
+	const environment = { ...options.environment, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_BASE_REF: '',
+		GITHUB_REF_TYPE: 'tag', GITHUB_REF: 'refs/tags/0.3.2',
+		GITHUB_WORKFLOW_REF: 'HoraceCh/Baukasten-Press/.github/workflows/release.yml@refs/tags/0.3.2' };
+	assert.equal(await validateEnvironment({ ...options, environment }), null);
+	delete environment.GITHUB_BASE_REF;
+	assert.equal(await validateEnvironment({ ...options, environment }), null);
+	for (const override of [{ GITHUB_BASE_REF: 'main' }, { GITHUB_REF_TYPE: 'branch' }, { GITHUB_EVENT_NAME: 'push' }, { GITHUB_WORKFLOW_REF: 'other' }]) {
+		assert.equal(await validateEnvironment({ ...options, environment: { ...environment, ...override } }), 'CI_METADATA_INVALID');
+	}
 });

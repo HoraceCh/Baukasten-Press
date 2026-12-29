@@ -62,7 +62,14 @@ function hasSettingManager(value: unknown): value is AppWithSettingManager {
 export default class BaukastenPressPlugin extends Plugin {
 	private activeBatchModal: BatchPublishModal | null = null;
 
+	public onunload(): void {
+		this.activeBatchModal?.close();
+		this.activeBatchModal = null;
+	}
+
 	public async onload(): Promise<void> {
+		let unloaded = false;
+		this.register(() => { unloaded = true; });
 		const clock: ClockPort = {
 			nowIso: () => asIsoUtcTimestamp(new Date().toISOString()),
 			nowMs: () => Date.now(),
@@ -245,6 +252,7 @@ export default class BaukastenPressPlugin extends Plugin {
 		);
 
 		this.app.workspace.onLayoutReady(() => {
+			if (unloaded) return;
 			void this.syncActiveMarkdownNote(coordinator, true);
 		});
 	}
