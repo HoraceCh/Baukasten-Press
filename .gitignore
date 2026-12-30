@@ -19,3 +19,6 @@ data.json
 # Operating systems
 .DS_Store
 Thumbs.db
+
+# Local GitHub Rulesets rollout backups and scripts
+gh-rulesets-rollout/
