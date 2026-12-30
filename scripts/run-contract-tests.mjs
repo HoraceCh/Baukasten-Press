@@ -26,6 +26,7 @@ export const canonicalTypeScriptTests = Object.freeze([
 	'tests/m3-batch-publish.test.ts',
 	'tests/m3-path-migration.test.ts',
 	'tests/m3-batch-wikilinks.test.ts',
+	'tests/bap115-pre-publish-safety.test.ts',
 ]);
 export const environmentTest = 'tests/environment-contract.test.mjs';
 
@@ -48,6 +49,7 @@ export const canonicalChildPlan = Object.freeze([
 	Object.freeze({ testPath: outputRelativePath(canonicalTypeScriptTests[12]), failureCode: 'M3_BATCH_PUBLISH_TESTS_INVALID' }),
 	Object.freeze({ testPath: outputRelativePath(canonicalTypeScriptTests[13]), failureCode: 'M3_PATH_MIGRATION_TESTS_INVALID' }),
 	Object.freeze({ testPath: outputRelativePath(canonicalTypeScriptTests[14]), failureCode: 'M3_BATCH_WIKILINKS_TESTS_INVALID' }),
+	Object.freeze({ testPath: outputRelativePath(canonicalTypeScriptTests[15]), failureCode: 'BAP115_PRE_PUBLISH_SAFETY_TESTS_INVALID' }),
 ]);
 const childFailures = Object.freeze(Object.fromEntries(
 	canonicalChildPlan.map(({ failureCode }) => [failureCode, Object.freeze({ failureCode })]),

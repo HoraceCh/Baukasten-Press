@@ -1,14 +1,14 @@
 import esbuild from 'esbuild';
 import { readFileSync } from 'node:fs';
-import { thirdPartyNotices } from './scripts/notices.mjs';
+import { bundleLicenseBanner, thirdPartyNotices } from './scripts/notices.mjs';
 import process from 'process';
 import { builtinModules } from 'node:module';
 
-const banner = `/*
-Baukasten Press ${JSON.parse(readFileSync('manifest.json', 'utf8')).version} | Apache-2.0
-${readFileSync('THIRD_PARTY_NOTICES.md', 'utf8').replaceAll('\r\n', '\n')}
-*/
-`;
+const banner = bundleLicenseBanner(
+	JSON.parse(readFileSync('manifest.json', 'utf8')).version,
+	readFileSync('LICENSE', 'utf8'),
+	readFileSync('THIRD_PARTY_NOTICES.md', 'utf8'),
+);
 
 const production = process.argv[2] === 'production';
 const context = await esbuild.context({

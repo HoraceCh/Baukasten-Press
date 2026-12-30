@@ -47,6 +47,16 @@ Before uploading JPEG or PNG images, Baukasten Press strips binary metadata (`sr
 
 Stripping binary metadata does not hide visible details in the image itself, nor does it redact filenames, alt text, or link text. Review every image and filename before confirming publication.
 
+## Local pre-publication content checks and visibility awareness
+
+Before the first remote write (across single-note, batch, existing-PR update, and retry workflows), Baukasten Press runs a deterministic local check over the final outbound Markdown body, frontmatter, filenames, and image alt text:
+
+- **Hard-blocked**: clearly recognizable credentials and private key material (such as GitHub tokens, PEM/OpenSSH/PGP private key headers, and common cloud/API key formats). Matched credential values are never displayed in warnings, error summaries, logs, or the local publication index.
+- **Explicit review required**: local absolute paths, private network addresses, email addresses, password-like assignments, and `draft: true` / `publish: false` / `private: true` frontmatter flags. Each flagged item requires explicit, un-prechecked confirmation before publishing.
+- **Destination visibility awareness**: Baukasten Press reads repository visibility (`public`, `private`, `internal`, or `unavailable`) from GitHub and displays the owner, repository, branch, content path, and visibility during confirmation. Unknown or unreadable visibility is never misrepresented as private. On public repositories, confirmation warns that creating or updating a pull request exposes the branch and its content immediately.
+
+**Limitation**: Automated rule-based checks cannot guarantee discovering all private, sensitive, or unintended content (for example, bespoke secrets, obfuscated text, or sensitive details inside images). Always inspect the full preview and diff manually before confirming publication.
+
 ## Clearing tokens, revocation, and uninstall
 
 1. **Clear stored tokens**: In **Settings → Baukasten Press**, run **Clear stored token** for each site profile before removing the plugin.

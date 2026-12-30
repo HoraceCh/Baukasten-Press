@@ -11,6 +11,11 @@ import type {
 	UnresolvedPrivateLinkItem,
 } from '../application/publish-workflow';
 import { formatOldRemoteFileStatusText } from '../application/publish-workflow';
+import {
+	buildRepositoryVisibilityWarning,
+	formatRepositoryVisibilityLabel,
+	type SafetyFinding,
+} from '../contracts/pre-publish-safety';
 import type { PendingPublishIntentV1 } from '../contracts/publication-index';
 import type { AstroSiteProfileV1 } from '../contracts/site-profile';
 import {
@@ -40,6 +45,29 @@ export interface ConfirmationModalOutcome {
 	readonly commitMessage: string;
 	readonly prTitle: string;
 	readonly deleteOldRemotePathAcked: boolean;
+	readonly acknowledgedSafetyFindingIds: readonly string[];
+}
+
+function formatSafetyFindingLocation(finding: SafetyFinding): string {
+	const parts: string[] = [];
+	switch (finding.locationKind) {
+		case 'frontmatter':
+			parts.push(finding.field ? `Frontmatter (${stripBidiAndControlChars(finding.field)})` : 'Frontmatter');
+			break;
+		case 'body':
+			parts.push('Markdown body');
+			break;
+		case 'filename':
+			parts.push('Filename');
+			break;
+		case 'image-alt':
+			parts.push('Image alt text');
+			break;
+	}
+	if (finding.line !== undefined) {
+		parts.push(`line ${finding.line}`);
+	}
+	return parts.join(', ');
 }
 
 export interface RelinkModalSubmission {
@@ -309,7 +337,10 @@ export class PublicationConfirmModal extends Modal {
 		appendKvPair(kvList, 'Profile', this.summary.profileId);
 		appendKvPair(kvList, 'Action', this.summary.actionLabel);
 		appendKvPair(kvList, 'Mode', this.summary.publishMode === 'direct' ? 'Direct commit' : 'Pull request');
-		appendKvPair(kvList, 'Destination', this.summary.destinationSummary);
+		appendKvPair(kvList, 'Repository', `${stripBidiAndControlChars(this.summary.owner)}/${stripBidiAndControlChars(this.summary.repo)}`);
+		appendKvPair(kvList, 'Branch', stripBidiAndControlChars(this.summary.targetBranch));
+		appendKvPair(kvList, 'Content path', stripBidiAndControlChars(this.summary.remoteNotePath));
+		appendKvPair(kvList, 'Visibility', formatRepositoryVisibilityLabel(this.summary.repositoryVisibility));
 		if (this.summary.migration !== null) {
 			const safeOld = stripBidiAndControlChars(this.summary.migration.oldRemotePath);
 			const safeNew = stripBidiAndControlChars(this.summary.migration.newRemotePath);
@@ -324,6 +355,20 @@ export class PublicationConfirmModal extends Modal {
 		}
 		appendKvPair(kvList, 'Source snapshot', this.summary.snapshotHash.slice(0, 12));
 		appendKvPair(kvList, 'Note hash', this.summary.noteBlobSha1.slice(0, 12));
+
+		const visibilityWarning = buildRepositoryVisibilityWarning(
+			this.summary.repositoryVisibility,
+			this.summary.publishMode,
+		);
+		if (visibilityWarning !== null) {
+			const warningText = this.summary.repositoryVisibility === 'unavailable' && this.summary.repositoryVisibilityReason
+				? `${visibilityWarning} (${stripBidiAndControlChars(this.summary.repositoryVisibilityReason)})`
+				: visibilityWarning;
+			contentEl.createDiv({
+				text: warningText,
+				cls: 'bp-banner bp-banner--warning',
+			});
+		}
 
 		if (this.summary.migration !== null) {
 			const timingText = this.summary.deleteOldRemotePath !== null
@@ -370,6 +415,42 @@ export class PublicationConfirmModal extends Modal {
 			deleteHelper.id = 'bp-confirm-delete-disabled-reason';
 		}
 
+		const safetyChecks = new Map<string, HTMLInputElement>();
+		let safetyHelper: HTMLParagraphElement | null = null;
+		if (this.summary.safetyReviewFindings.length > 0) {
+			const safetyBox = contentEl.createDiv({ cls: 'bp-modal-section bp-safety-review-box' });
+			safetyBox.createDiv({
+				text: `Pre-publication privacy review (${this.summary.safetyReviewFindings.length})`,
+				cls: 'bp-field-label',
+			});
+			safetyBox.createEl('p', {
+				text: 'Review and confirm each flagged item before publishing. Matched secret values are never displayed.',
+				cls: 'bp-muted',
+			});
+			if (this.summary.safetyScanTruncated) {
+				safetyBox.createDiv({
+					text: 'Additional reviewable findings were omitted after reaching the per-note display limit. Review the full file carefully before confirming.',
+					cls: 'bp-banner bp-banner--warning',
+				});
+			}
+			this.summary.safetyReviewFindings.forEach((finding, index) => {
+				const checkLabel = safetyBox.createEl('label', { cls: 'bp-checkbox-row' });
+				const checkbox = checkLabel.createEl('input');
+				checkbox.type = 'checkbox';
+				checkbox.checked = false;
+				checkbox.id = `bp-confirm-safety-${index}`;
+				checkLabel.createSpan({
+					text: `${formatSafetyFindingLocation(finding)} — ${stripBidiAndControlChars(finding.summary)}`,
+				});
+				safetyChecks.set(finding.id, checkbox);
+			});
+			safetyHelper = safetyBox.createEl('p', {
+				text: 'Check every privacy review item above to enable commit confirmation.',
+				cls: 'bp-disabled-reason',
+			});
+			safetyHelper.id = 'bp-confirm-safety-disabled-reason';
+		}
+
 		if (this.summary.advisories.length > 0) {
 			const advBox = contentEl.createDiv({ cls: 'bp-modal-section bp-advisory-box' });
 			advBox.createDiv({ text: 'Advisories', cls: 'bp-field-label' });
@@ -378,6 +459,11 @@ export class PublicationConfirmModal extends Modal {
 				advList.createEl('li', { text: stripBidiAndControlChars(adv.message) });
 			}
 		}
+
+		const textValidationEl = contentEl.createEl('p', { cls: 'bp-error-inline' });
+		textValidationEl.id = 'bp-confirm-text-error';
+		textValidationEl.setAttribute('aria-live', 'polite');
+		textValidationEl.hidden = true;
 
 		const commitField = contentEl.createDiv({ cls: 'bp-field' });
 		const commitLabel = commitField.createEl('label', { text: 'Commit message', cls: 'bp-field-label' });
@@ -438,7 +524,11 @@ export class PublicationConfirmModal extends Modal {
 		const confirmText = this.summary.actionLabel === 'Direct commit'
 			? 'Confirm direct commit'
 			: 'Confirm pull request commit';
-		const isWarningAction = this.summary.hasConflict || this.summary.deleteOldRemotePath !== null;
+		const isWarningAction = this.summary.hasConflict
+			|| this.summary.deleteOldRemotePath !== null
+			|| this.summary.safetyReviewFindings.length > 0
+			|| this.summary.repositoryVisibility === 'public'
+			|| this.summary.repositoryVisibility === 'unavailable';
 		const confirmButton = actions.createEl('button', {
 			text: confirmText,
 			cls: isWarningAction ? 'bp-button mod-warning' : 'bp-button mod-cta',
@@ -446,9 +536,26 @@ export class PublicationConfirmModal extends Modal {
 		confirmButton.type = 'button';
 
 		const syncConfirmState = (): void => {
+			const commitMessage = commitInput.value.trim() || this.summary.defaultCommitMessage;
+			const prTitle = prTitleInput ? (prTitleInput.value.trim() || this.summary.defaultPrTitle) : undefined;
+			const textCheck = validateBatchCommitText({
+				commitMessage,
+				...(prTitle !== undefined ? { prTitle } : {}),
+			});
 			const conflictOk = !this.summary.hasConflict || (overwriteAckCheckbox?.checked === true);
 			const deleteOk = this.summary.deleteOldRemotePath === null || (deleteAckCheckbox?.checked === true);
+			const safetyOk = this.summary.safetyReviewFindings.every(
+				(finding) => safetyChecks.get(finding.id)?.checked === true,
+			);
 			const describedBy: string[] = [];
+			if (!textCheck.ok) {
+				textValidationEl.hidden = false;
+				textValidationEl.setText(textCheck.error);
+				describedBy.push(textValidationEl.id);
+			} else {
+				textValidationEl.hidden = true;
+				textValidationEl.setText('');
+			}
 			if (conflictHelper) {
 				conflictHelper.hidden = conflictOk;
 				if (!conflictOk) {
@@ -461,7 +568,13 @@ export class PublicationConfirmModal extends Modal {
 					describedBy.push(deleteHelper.id);
 				}
 			}
-			confirmButton.disabled = !(conflictOk && deleteOk);
+			if (safetyHelper) {
+				safetyHelper.hidden = safetyOk;
+				if (!safetyOk) {
+					describedBy.push(safetyHelper.id);
+				}
+			}
+			confirmButton.disabled = !(textCheck.ok && conflictOk && deleteOk && safetyOk);
 			if (describedBy.length > 0) {
 				confirmButton.setAttribute('aria-describedby', describedBy.join(' '));
 			} else {
@@ -469,11 +582,18 @@ export class PublicationConfirmModal extends Modal {
 			}
 		};
 
+		commitInput.addEventListener('input', syncConfirmState);
+		if (prTitleInput) {
+			prTitleInput.addEventListener('input', syncConfirmState);
+		}
 		if (overwriteAckCheckbox) {
 			overwriteAckCheckbox.addEventListener('change', syncConfirmState);
 		}
 		if (deleteAckCheckbox) {
 			deleteAckCheckbox.addEventListener('change', syncConfirmState);
+		}
+		for (const checkbox of safetyChecks.values()) {
+			checkbox.addEventListener('change', syncConfirmState);
 		}
 		syncConfirmState();
 
@@ -481,17 +601,35 @@ export class PublicationConfirmModal extends Modal {
 			this.finish(null);
 		});
 		confirmButton.addEventListener('click', () => {
+			const commitMessage = commitInput.value.trim() || this.summary.defaultCommitMessage;
+			const prTitle = prTitleInput ? (prTitleInput.value.trim() || this.summary.defaultPrTitle) : this.summary.defaultPrTitle;
+			const textCheck = validateBatchCommitText({
+				commitMessage,
+				...(prTitleInput ? { prTitle } : {}),
+			});
+			const acknowledgedSafetyFindingIds = this.summary.safetyReviewFindings
+				.filter((finding) => safetyChecks.get(finding.id)?.checked === true)
+				.map((finding) => finding.id);
+			if (!textCheck.ok) {
+				syncConfirmState();
+				return;
+			}
 			if (this.summary.hasConflict && (!overwriteAckCheckbox || !overwriteAckCheckbox.checked)) {
 				return;
 			}
 			if (this.summary.deleteOldRemotePath !== null && (!deleteAckCheckbox || !deleteAckCheckbox.checked)) {
 				return;
 			}
+			if (acknowledgedSafetyFindingIds.length !== this.summary.safetyReviewFindings.length) {
+				syncConfirmState();
+				return;
+			}
 			this.finish({
 				confirmed: true,
-				commitMessage: commitInput.value.trim() || this.summary.defaultCommitMessage,
-				prTitle: prTitleInput ? (prTitleInput.value.trim() || this.summary.defaultPrTitle) : this.summary.defaultPrTitle,
+				commitMessage,
+				prTitle,
 				deleteOldRemotePathAcked: deleteAckCheckbox?.checked === true,
+				acknowledgedSafetyFindingIds,
 			});
 		});
 	}
@@ -1041,6 +1179,7 @@ export interface BatchConfirmModalOutcome {
 	readonly prTitle: string;
 	readonly acknowledgedConflictPaths: readonly PosixRelativePath[];
 	readonly acknowledgedDeleteOldPaths: readonly PosixRelativePath[];
+	readonly acknowledgedSafetyFindingIds: readonly string[];
 }
 
 const ALL_FOLDERS_VALUE = '__all__';
@@ -1097,7 +1236,10 @@ export class BatchPublishConfirmModal extends Modal {
 		appendKvPair(kvList, 'Profile', stripBidiAndControlChars(this.summary.profileId));
 		appendKvPair(kvList, 'Action', this.summary.actionLabel);
 		appendKvPair(kvList, 'Mode', this.summary.publishMode === 'direct' ? 'Direct commit' : 'Pull request');
-		appendKvPair(kvList, 'Destination', stripBidiAndControlChars(this.summary.destinationSummary));
+		appendKvPair(kvList, 'Repository', `${stripBidiAndControlChars(this.summary.owner)}/${stripBidiAndControlChars(this.summary.repo)}`);
+		appendKvPair(kvList, 'Branch', stripBidiAndControlChars(this.summary.targetBranch));
+		appendKvPair(kvList, 'Content directory', stripBidiAndControlChars(this.summary.contentDir));
+		appendKvPair(kvList, 'Visibility', formatRepositoryVisibilityLabel(this.summary.repositoryVisibility));
 		appendKvPair(kvList, 'Notes to publish', String(this.summary.notesToPublish.length));
 		appendKvPair(kvList, 'Skipped', String(this.summary.skippedNotes.length));
 		appendKvPair(
@@ -1106,6 +1248,20 @@ export class BatchPublishConfirmModal extends Modal {
 			`${this.summary.assetCounts.totalAssetPaths} path(s) (${this.summary.assetCounts.uploadBlobs} upload, ${this.summary.assetCounts.reusableRemoteBlobs} reused, ${this.summary.assetCounts.deduplicatedWithinBatch} dedup)`,
 		);
 		appendKvPair(kvList, 'Batch snapshot', this.summary.batchSnapshotHash.slice(0, 12));
+
+		const batchVisibilityWarning = buildRepositoryVisibilityWarning(
+			this.summary.repositoryVisibility,
+			this.summary.publishMode,
+		);
+		if (batchVisibilityWarning !== null) {
+			const warningText = this.summary.repositoryVisibility === 'unavailable' && this.summary.repositoryVisibilityReason
+				? `${batchVisibilityWarning} (${stripBidiAndControlChars(this.summary.repositoryVisibilityReason)})`
+				: batchVisibilityWarning;
+			contentEl.createDiv({
+				text: warningText,
+				cls: 'bp-banner bp-banner--warning',
+			});
+		}
 
 		const filesSection = contentEl.createDiv({ cls: 'bp-modal-section' });
 		filesSection.createDiv({
@@ -1150,6 +1306,60 @@ export class BatchPublishConfirmModal extends Modal {
 				cls: 'bp-disabled-reason',
 			});
 			deleteHelper.id = 'bp-batch-confirm-delete-helper';
+		}
+
+		const safetyChecks = new Map<string, HTMLInputElement>();
+		let safetyHelper: HTMLParagraphElement | null = null;
+		if (this.summary.safetyReviewFindings.length > 0) {
+			const findingsByFile = new Map<string, SafetyFinding[]>();
+			for (const finding of this.summary.safetyReviewFindings) {
+				const existing = findingsByFile.get(finding.filePath);
+				if (existing) {
+					existing.push(finding);
+				} else {
+					findingsByFile.set(finding.filePath, [finding]);
+				}
+			}
+			const safetyBox = contentEl.createDiv({ cls: 'bp-modal-section bp-safety-review-box' });
+			safetyBox.createDiv({
+				text: `Pre-publication privacy review (${this.summary.safetyReviewFindings.length} item(s) across ${findingsByFile.size} affected file(s))`,
+				cls: 'bp-field-label',
+			});
+			safetyBox.createEl('p', {
+				text: 'Only affected files are listed below. Review and confirm each item before publishing.',
+				cls: 'bp-muted',
+			});
+			if (this.summary.safetyScanTruncated) {
+				safetyBox.createDiv({
+					text: 'Additional reviewable findings were omitted after reaching the per-note display limit. Review affected files carefully before confirming.',
+					cls: 'bp-banner bp-banner--warning',
+				});
+			}
+			let safetyIndex = 0;
+			for (const [filePath, fileFindings] of findingsByFile.entries()) {
+				const groupEl = safetyBox.createEl('fieldset', { cls: 'bp-safety-file-group' });
+				groupEl.createEl('legend', {
+					text: stripBidiAndControlChars(filePath),
+					cls: 'bp-safety-file-heading bp-mono',
+				});
+				for (const finding of fileFindings) {
+					const checkLabel = groupEl.createEl('label', { cls: 'bp-checkbox-row' });
+					const checkbox = checkLabel.createEl('input');
+					checkbox.type = 'checkbox';
+					checkbox.checked = false;
+					checkbox.id = `bp-batch-confirm-safety-${safetyIndex}`;
+					safetyIndex += 1;
+					checkLabel.createSpan({
+						text: `${formatSafetyFindingLocation(finding)} — ${stripBidiAndControlChars(finding.summary)}`,
+					});
+					safetyChecks.set(finding.id, checkbox);
+				}
+			}
+			safetyHelper = safetyBox.createEl('p', {
+				text: 'Check every privacy review item above to enable batch confirmation.',
+				cls: 'bp-disabled-reason',
+			});
+			safetyHelper.id = 'bp-batch-confirm-safety-helper';
 		}
 
 		if (this.summary.skippedNotes.length > 0) {
@@ -1254,7 +1464,11 @@ export class BatchPublishConfirmModal extends Modal {
 		});
 		backButton.type = 'button';
 
-		const isWarningAction = this.summary.includedConflictPaths.length > 0 || this.summary.filesToDelete.length > 0;
+		const isWarningAction = this.summary.includedConflictPaths.length > 0
+			|| this.summary.filesToDelete.length > 0
+			|| this.summary.safetyReviewFindings.length > 0
+			|| this.summary.repositoryVisibility === 'public'
+			|| this.summary.repositoryVisibility === 'unavailable';
 		const confirmButton = actions.createEl('button', {
 			text: this.summary.publishMode === 'direct'
 				? 'Confirm batch direct commit'
@@ -1276,6 +1490,9 @@ export class BatchPublishConfirmModal extends Modal {
 			const allDeletesAcked = this.summary.filesToDelete.every(
 				(deletePath) => deleteChecks.get(deletePath)?.checked === true,
 			);
+			const allSafetyAcked = this.summary.safetyReviewFindings.every(
+				(finding) => safetyChecks.get(finding.id)?.checked === true,
+			);
 
 			if (!textCheck.ok) {
 				validationEl.hidden = false;
@@ -1290,6 +1507,9 @@ export class BatchPublishConfirmModal extends Modal {
 			if (deleteHelper) {
 				deleteHelper.hidden = allDeletesAcked;
 			}
+			if (safetyHelper) {
+				safetyHelper.hidden = allSafetyAcked;
+			}
 
 			const describedBy: string[] = [];
 			if (!textCheck.ok) {
@@ -1301,7 +1521,10 @@ export class BatchPublishConfirmModal extends Modal {
 			if (!allDeletesAcked && deleteHelper) {
 				describedBy.push(deleteHelper.id);
 			}
-			const enabled = textCheck.ok && allConflictsAcked && allDeletesAcked;
+			if (!allSafetyAcked && safetyHelper) {
+				describedBy.push(safetyHelper.id);
+			}
+			const enabled = textCheck.ok && allConflictsAcked && allDeletesAcked && allSafetyAcked;
 			confirmButton.disabled = !enabled;
 			if (describedBy.length > 0) {
 				confirmButton.setAttribute('aria-describedby', describedBy.join(' '));
@@ -1320,6 +1543,9 @@ export class BatchPublishConfirmModal extends Modal {
 		for (const checkbox of deleteChecks.values()) {
 			checkbox.addEventListener('change', syncState);
 		}
+		for (const checkbox of safetyChecks.values()) {
+			checkbox.addEventListener('change', syncState);
+		}
 		syncState();
 
 		backButton.addEventListener('click', () => {
@@ -1336,10 +1562,14 @@ export class BatchPublishConfirmModal extends Modal {
 			const acknowledgedDeleteOldPaths = this.summary.filesToDelete.filter(
 				(deletePath) => deleteChecks.get(deletePath)?.checked === true,
 			);
+			const acknowledgedSafetyFindingIds = this.summary.safetyReviewFindings
+				.filter((finding) => safetyChecks.get(finding.id)?.checked === true)
+				.map((finding) => finding.id);
 			if (
 				!textCheck.ok
 				|| acknowledgedConflictPaths.length !== this.summary.includedConflictPaths.length
 				|| acknowledgedDeleteOldPaths.length !== this.summary.filesToDelete.length
+				|| acknowledgedSafetyFindingIds.length !== this.summary.safetyReviewFindings.length
 			) {
 				syncState();
 				return;
@@ -1350,6 +1580,7 @@ export class BatchPublishConfirmModal extends Modal {
 				prTitle: prTitleInput ? prTitleInput.value : this.summary.defaultPrTitle,
 				acknowledgedConflictPaths,
 				acknowledgedDeleteOldPaths,
+				acknowledgedSafetyFindingIds,
 			});
 		});
 	}
@@ -1975,6 +2206,11 @@ export class BatchPublishModal extends Modal {
 							detailParts.push(`${diag.code}: ${stripBidiAndControlChars(diag.message)}`);
 						}
 					}
+					if (note.safetyReviewFindings.length > 0) {
+						detailParts.push(
+							`${note.safetyReviewFindings.length} privacy review item(s) to confirm.`,
+						);
+					}
 					if (
 						(note.intraBatchLinkCount ?? 0) > 0
 						&& (note.classification === 'ready' || note.classification === 'conflict')
@@ -2228,6 +2464,7 @@ export class BatchPublishModal extends Modal {
 				prTitle: outcome.prTitle,
 				acknowledgedConflictPaths: outcome.acknowledgedConflictPaths,
 				acknowledgedDeleteOldPaths: outcome.acknowledgedDeleteOldPaths,
+				acknowledgedSafetyFindingIds: outcome.acknowledgedSafetyFindingIds,
 			});
 		} catch (error: unknown) {
 			this.childConfirmModal = null;

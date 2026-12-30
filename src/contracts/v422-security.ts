@@ -109,9 +109,23 @@ export function stripBidiAndControlChars(value: string): string {
 	return out.replace(/\s+/g, ' ').trim();
 }
 
+const INVISIBLE_FORMAT_RE = /[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+
 const COMMIT_TEXT_CREDENTIAL_PATTERNS: readonly RegExp[] = [
 	/github_pat_[A-Za-z0-9_]+/,
 	/gh[pousr]_[A-Za-z0-9_]+/,
+	/-----BEGIN (?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY(?: BLOCK)?-----/,
+	/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/,
+	/(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/,
+	/(?<![A-Za-z0-9])(?:sk|rk)_live_[0-9A-Za-z_]{20,255}(?![A-Za-z0-9])/,
+	/(?<![A-Za-z0-9])xox[baprs]-[0-9A-Za-z-]{10,255}(?![A-Za-z0-9-])/,
+	/(?<![A-Za-z0-9])sk-ant-(?:api|admin|oat|ort)[0-9]{0,2}-[A-Za-z0-9_-]{20,255}(?![A-Za-z0-9_-])/,
+	/(?<![A-Za-z0-9])sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,255}(?![A-Za-z0-9_-])/,
+	/(?<![A-Za-z0-9])sk-[A-Za-z0-9]{16,32}T3BlbkFJ[A-Za-z0-9]{16,32}(?![A-Za-z0-9_-])/,
+	/(?<![A-Za-z0-9])glpat-[A-Za-z0-9_.-]{20,255}(?![A-Za-z0-9_=-])/,
+	/(?<![A-Za-z0-9])npm_[A-Za-z0-9]{30,255}(?![A-Za-z0-9])/,
+	/(?<![A-Za-z0-9])pypi-AgE[A-Za-z0-9_-]{20,512}(?![A-Za-z0-9_-])/,
+	/(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,255}(?![A-Za-z0-9])/,
 	/\bAuthorization:/i,
 	/\bBearer /i,
 ];
@@ -125,8 +139,41 @@ function hasSpoofedPublishIdTrailer(value: string): boolean {
 	return false;
 }
 
+const GENERIC_PYPI_COMMIT_PATTERN = /(?<![A-Za-z0-9])pypi-[A-Za-z0-9_-]{50,512}(?![A-Za-z0-9_-])/g;
+
+function hasMixedCommitTokenClasses(body: string): boolean {
+	let classes = 0;
+	if (/[a-z]/.test(body)) classes += 1;
+	if (/[A-Z]/.test(body)) classes += 1;
+	if (/[0-9]/.test(body)) classes += 1;
+	return classes >= 2;
+}
+
+function hasCredentialPatternSinglePass(text: string): boolean {
+	if (COMMIT_TEXT_CREDENTIAL_PATTERNS.some((pattern) => pattern.test(text))) {
+		return true;
+	}
+	GENERIC_PYPI_COMMIT_PATTERN.lastIndex = 0;
+	let match: RegExpExecArray | null = GENERIC_PYPI_COMMIT_PATTERN.exec(text);
+	while (match !== null) {
+		if (hasMixedCommitTokenClasses(match[0].slice('pypi-'.length))) {
+			return true;
+		}
+		match = GENERIC_PYPI_COMMIT_PATTERN.exec(text);
+	}
+	return false;
+}
+
 function hasCredentialPattern(value: string): boolean {
-	return COMMIT_TEXT_CREDENTIAL_PATTERNS.some((pattern) => pattern.test(value));
+	const cleaned = value.replace(INVISIBLE_FORMAT_RE, '');
+	if (hasCredentialPatternSinglePass(cleaned)) {
+		return true;
+	}
+	const nfkc = cleaned.normalize('NFKC');
+	if (nfkc !== cleaned && hasCredentialPatternSinglePass(nfkc)) {
+		return true;
+	}
+	return false;
 }
 
 export function validateBatchCommitText(input: {
@@ -516,21 +563,37 @@ export function sanitizeErrorSummary(raw: unknown): string {
 			? raw.message
 			: UNEXPECTED_FAILURE_SUMMARY;
 
-	let sanitized = base.replace(/\r?\n\s*at\s+[\s\S]*$/, '');
+	let sanitized = base.replace(INVISIBLE_FORMAT_RE, '');
+	sanitized = sanitized.replace(/\r?\n\s*at\s+[\s\S]*$/, '');
 	sanitized = sanitized.replace(
 		/\s+at\s+(?:(?:(?:async|new)\s+)?[^\s()]+\s+\([^)]+:\d+:\d+\)|\([^)]+:\d+:\d+\)|[^\s()]+:\d+:\d+)/g,
 		' ',
 	);
 	sanitized = sanitized.replace(/\bstack\s*trace\b/gi, ' ');
+	sanitized = sanitized.replace(
+		/-----BEGIN (?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY(?: BLOCK)?-----|$)/g,
+		'[REDACTED_PRIVATE_KEY]',
+	);
 	sanitized = sanitized.replace(/github_pat_[A-Za-z0-9_]+/g, '[REDACTED_TOKEN]');
 	sanitized = sanitized.replace(/gh[pousr]_[A-Za-z0-9_]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16,}/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])(?:sk|rk)_live_[0-9A-Za-z_]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])xox[baprs]-[0-9A-Za-z-]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])sk-ant-(?:api|admin|oat|ort)[0-9]{0,2}-[A-Za-z0-9_-]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])sk-[A-Za-z0-9]{16,32}T3BlbkFJ[A-Za-z0-9]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])glpat-[A-Za-z0-9_.-]+/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])npm_[A-Za-z0-9]{20,}/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])pypi-(?:AgE[A-Za-z0-9_-]+|[A-Za-z0-9_-]{32,})/g, '[REDACTED_TOKEN]');
+	sanitized = sanitized.replace(/(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}/g, '[REDACTED_TOKEN]');
 	sanitized = sanitized.replace(/https?:\/\/[^/\s:@]+(?::[^/\s@]*)?@/gi, 'https://[REDACTED]@');
-	sanitized = sanitized.replace(/\b(?:Set-)?Cookie\s*:\s*[^\r\n;]+(?:;[^\r\n]*)*/gi, 'Cookie: [REDACTED]');
+	sanitized = sanitized.replace(/\b(?:Set-)?Cookie\s*:\s*[^\r\n]+/gi, 'Cookie: [REDACTED]');
 	sanitized = sanitized.replace(/\bbp_nonce=[^&\s#;]+/gi, 'bp_nonce=[REDACTED]');
 	sanitized = sanitized.replace(/\bAuthorization\s*[:=]\s*[^\s,;]+(?:\s+[^\s,;]+)?/gi, 'Authorization: [REDACTED]');
 	sanitized = sanitized.replace(/\b(?:Bearer|Basic|token)\s+\S+/gi, '[REDACTED_AUTH]');
 	sanitized = sanitized.replace(
-		/\b(?:access_token|refresh_token|token|password|passwd|secret|api_key|apikey|pat)\s*[:=]\s*[^\s&;,\]]+/gi,
+		/(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,40}(?:access_token|refresh_token|token|password|passwd|secret_key|api_secret|client_secret|private_key|secret|api_key|apikey|x-api-key|pat)\s*[:=：＝]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,\]]+)/gi,
 		'[REDACTED_CREDENTIAL]',
 	);
 	sanitized = replaceControlCharactersWithSpace(sanitized);
@@ -648,6 +711,7 @@ export interface PublishConfirmationDestination {
 	readonly publishMode: 'direct' | 'pr';
 	readonly contentDir: PosixRelativePath;
 	readonly assetsDir: PosixRelativePath;
+	readonly repositoryVisibility?: 'public' | 'private' | 'internal' | 'unavailable';
 }
 
 export interface PublishConfirmationSession {
@@ -657,6 +721,7 @@ export interface PublishConfirmationSession {
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
 	readonly deletePins?: readonly PublishConfirmationDeletePin[];
+	readonly safetyReviewHash?: ContentSha256;
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 	readonly consumed: boolean;
@@ -669,6 +734,7 @@ export interface IssueConfirmationSessionInput {
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
 	readonly deletePins?: readonly PublishConfirmationDeletePin[];
+	readonly safetyReviewHash?: ContentSha256;
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 }
@@ -680,6 +746,7 @@ export interface PublishConfirmationVerifier {
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
 	readonly deletePins?: readonly PublishConfirmationDeletePin[];
+	readonly safetyReviewHash?: ContentSha256;
 }
 
 export type ConfirmationConsumeErrorCode =
@@ -690,7 +757,8 @@ export type ConfirmationConsumeErrorCode =
 	| 'destination_mismatch'
 	| 'snapshot_mismatch'
 	| 'artifact_mismatch'
-	| 'delete_mismatch';
+	| 'delete_mismatch'
+	| 'safety_review_mismatch';
 
 export type ConsumeConfirmationResult =
 	| { readonly ok: true; readonly session: PublishConfirmationSession }
@@ -703,9 +771,20 @@ interface StoredConfirmationSession {
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
 	readonly deletePins: readonly PublishConfirmationDeletePin[];
+	readonly safetyReviewHash: ContentSha256 | undefined;
 	readonly issuedAt: IsoUtcTimestamp;
 	readonly expiresAt: IsoUtcTimestamp;
 	consumed: boolean;
+}
+
+function isValidRepositoryVisibilityValue(value: unknown): boolean {
+	return (
+		value === undefined
+		|| value === 'public'
+		|| value === 'private'
+		|| value === 'internal'
+		|| value === 'unavailable'
+	);
 }
 
 function isValidDestination(destination: PublishConfirmationDestination): boolean {
@@ -723,6 +802,7 @@ function isValidDestination(destination: PublishConfirmationDestination): boolea
 		&& safeRepoTargetPath(destination.contentDir)
 		&& isPosixRelativePath(destination.assetsDir)
 		&& safeRepoTargetPath(destination.assetsDir)
+		&& isValidRepositoryVisibilityValue(destination.repositoryVisibility)
 	);
 }
 
@@ -734,6 +814,9 @@ function cloneDestination(destination: PublishConfirmationDestination): PublishC
 		publishMode: destination.publishMode,
 		contentDir: destination.contentDir,
 		assetsDir: destination.assetsDir,
+		...(destination.repositoryVisibility !== undefined
+			? { repositoryVisibility: destination.repositoryVisibility }
+			: {}),
 	};
 }
 
@@ -781,6 +864,7 @@ function destinationsEqual(left: PublishConfirmationDestination, right: PublishC
 		&& left.publishMode === right.publishMode
 		&& left.contentDir === right.contentDir
 		&& left.assetsDir === right.assetsDir
+		&& left.repositoryVisibility === right.repositoryVisibility
 	);
 }
 
@@ -908,6 +992,7 @@ function snapshotSession(entry: StoredConfirmationSession): PublishConfirmationS
 				})),
 			}
 			: {}),
+		...(entry.safetyReviewHash !== undefined ? { safetyReviewHash: entry.safetyReviewHash } : {}),
 		issuedAt: entry.issuedAt,
 		expiresAt: entry.expiresAt,
 		consumed: entry.consumed,
@@ -958,6 +1043,10 @@ export class ConfirmationSessionRegistry {
 			throw new TypeError('Confirmation session deletePins are invalid or collide with artifact pins');
 		}
 
+		if (input.safetyReviewHash !== undefined && !isContentSha256(input.safetyReviewHash)) {
+			throw new TypeError('Confirmation session safetyReviewHash must be a valid SHA-256 digest when provided');
+		}
+
 		const stored: StoredConfirmationSession = {
 			sessionId,
 			profileId: input.profileId,
@@ -965,6 +1054,7 @@ export class ConfirmationSessionRegistry {
 			snapshotHash: input.snapshotHash,
 			artifactPins: normalizedPins,
 			deletePins: normalizedDeletePins,
+			safetyReviewHash: input.safetyReviewHash,
 			issuedAt: input.issuedAt,
 			expiresAt: input.expiresAt,
 			consumed: false,
@@ -1015,6 +1105,23 @@ export class ConfirmationSessionRegistry {
 		);
 		if (!normalizedVerifierDeletePins || !deletePinsEqual(entry.deletePins, normalizedVerifierDeletePins)) {
 			return { ok: false, code: 'delete_mismatch', reason: 'Delete pins do not match confirmation session.' };
+		}
+		if (
+			entry.safetyReviewHash !== undefined
+			|| verifier.safetyReviewHash !== undefined
+		) {
+			if (
+				entry.safetyReviewHash === undefined
+				|| verifier.safetyReviewHash === undefined
+				|| !isContentSha256(verifier.safetyReviewHash)
+				|| entry.safetyReviewHash !== verifier.safetyReviewHash
+			) {
+				return {
+					ok: false,
+					code: 'safety_review_mismatch',
+					reason: 'Pre-publication safety review findings do not match confirmation session.',
+				};
+			}
 		}
 
 		// Synchronously mark single-use session consumed before returning to prevent TOCTOU replay.

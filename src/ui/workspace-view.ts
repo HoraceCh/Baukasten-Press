@@ -849,15 +849,6 @@ export class PublishingWorkspaceView extends ItemView {
 				this.openBatchPublishModal();
 			}
 		});
-		if (batchDisabledReason !== null) {
-			const batchReasonEl = actionCol.createEl('p', {
-				text: batchDisabledReason,
-				cls: 'bp-disabled-reason',
-			});
-			batchReasonEl.id = 'bp-batch-action-disabled-reason';
-			batchBtn.setAttribute('aria-describedby', batchReasonEl.id);
-		}
-
 		if (profile === null || !isValidGitHubRepoSlug(profile.targetRepo) || !state.context.hasPat) {
 			const settingsBtn = actionRow.createEl('button', {
 				text: 'Open settings',
@@ -876,6 +867,15 @@ export class PublishingWorkspaceView extends ItemView {
 			});
 			disabledReasonEl.id = 'bp-primary-action-disabled-reason';
 			primaryBtn.setAttribute('aria-describedby', 'bp-primary-action-disabled-reason');
+		}
+
+		if (batchDisabledReason !== null) {
+			const batchReasonEl = actionCol.createEl('p', {
+				text: batchDisabledReason,
+				cls: 'bp-disabled-reason',
+			});
+			batchReasonEl.id = 'bp-batch-action-disabled-reason';
+			batchBtn.setAttribute('aria-describedby', batchReasonEl.id);
 		}
 	}
 
@@ -1895,6 +1895,7 @@ export class PublishingWorkspaceView extends ItemView {
 				outcome.commitMessage,
 				outcome.prTitle,
 				outcome.deleteOldRemotePathAcked,
+				outcome.acknowledgedSafetyFindingIds,
 			);
 			if (nextState.kind === 'completed') {
 				new Notice('GitHub publication update finished.');

@@ -1,3 +1,4 @@
+import { bundleLicenseBanner } from './notices.mjs';
 import { transformSync } from 'esbuild';
 import { createHash } from 'node:crypto';
 import { readFileSync, lstatSync } from 'node:fs';
@@ -25,7 +26,7 @@ export function verifyCandidate(tag, read = (file) => {
 	const entry = js.match(/default:\(\)=>([\w$]+)\}\);module\.exports=/);
 	if (!entry || !js.includes(entry[1] + '=class extends ') || !js.includes('.Plugin{')
 		|| !js.includes('onload(){') || !js.includes('onunload(){')
-		|| !js.startsWith('/*\nBaukasten Press ' + version + ' | Apache-2.0\n' + read('THIRD_PARTY_NOTICES.md').toString().replaceAll('\r\n', '\n'))
+		|| !js.startsWith(bundleLicenseBanner(version, read('LICENSE').toString(), read('THIRD_PARTY_NOTICES.md').toString()))
 		|| !js.includes('require("obsidian")') || /\beval\b(?!:)|\.innerHTML\b/.test(js)) throw new Error('Unexpected bundle');
 	const css = read('styles.css').toString();
 	const parsed = transformSync(css, { loader: 'css', minify: true, logLevel: 'silent' });

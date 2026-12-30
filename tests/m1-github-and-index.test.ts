@@ -272,10 +272,11 @@ test('P1-00 & checkAccess handle empty repositories (404/409) and valid repo per
 	}
 
 	const sync = await provider.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, null);
-	assert.deepEqual(sync, {
-		kind: 'empty-repository',
-		targetBranch: 'main',
-	});
+	assert.equal(sync.kind, 'empty-repository');
+	if (sync.kind === 'empty-repository') {
+		assert.equal(sync.targetBranch, 'main');
+		assert.equal(sync.repositoryVisibility, 'unavailable');
+	}
 
 	// 404 on branch ref also detects empty repository when repo metadata itself is readable.
 	const transport404 = new FakeHttpTransport((req) => {
@@ -285,10 +286,12 @@ test('P1-00 & checkAccess handle empty repositories (404/409) and valid repo per
 		return makeResponse(404, { message: 'Not Found' });
 	});
 	const provider404 = new GitHubProvider(transport404, makeFixedClock(), registry);
-	assert.deepEqual(await provider404.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, null), {
-		kind: 'empty-repository',
-		targetBranch: 'main',
-	});
+	const sync404 = await provider404.checkRemoteSyncStatus(profile, VALID_PAT, remotePath, null);
+	assert.equal(sync404.kind, 'empty-repository');
+	if (sync404.kind === 'empty-repository') {
+		assert.equal(sync404.targetBranch, 'main');
+		assert.equal(sync404.repositoryVisibility, 'unavailable');
+	}
 });
 
 test('P1-01 Direct Push executes atomic blob+SHA verify+tree+commit(trailer)+PATCH(force:false) and aborts on blob SHA mismatch', async () => {

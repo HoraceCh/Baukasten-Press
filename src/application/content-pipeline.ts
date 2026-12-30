@@ -53,6 +53,10 @@ import {
 	sanitizeErrorSummary,
 	stripBidiAndControlChars,
 } from '../contracts/v422-security';
+import {
+	extractRawFrontmatterPrivacyFlags,
+	type OutboundPrivacyFlag,
+} from '../contracts/pre-publish-safety';
 import type { AstroSiteProfileV1 } from '../contracts/site-profile';
 import type { PublicationIndexRecordV1 } from '../contracts/publication-index';
 
@@ -123,6 +127,7 @@ export interface ProcessedContentResult {
 	readonly noteSha256: ContentSha256;
 	readonly noteGitBlobSha1: GitBlobSha1;
 	readonly frontmatter: Readonly<Record<string, unknown>>;
+	readonly rawFrontmatterPrivacyFlags?: readonly OutboundPrivacyFlag[];
 	readonly assetJobs: readonly AssetJob[];
 	readonly strippedCommentCount: number;
 	readonly diagnostics: readonly ContentDiagnostic[];
@@ -809,6 +814,7 @@ export class ContentPipeline {
 			readonly ok: true;
 			readonly topYaml: Yaml | null;
 			readonly mappedFrontmatter: Record<string, unknown>;
+			readonly rawFrontmatterPrivacyFlags: readonly OutboundPrivacyFlag[];
 			readonly imageKeyAliases: ReadonlySet<string>;
 		}
 		| {
@@ -883,6 +889,7 @@ export class ContentPipeline {
 			ok: true,
 			topYaml,
 			mappedFrontmatter,
+			rawFrontmatterPrivacyFlags: extractRawFrontmatterPrivacyFlags(rawFrontmatter),
 			imageKeyAliases,
 		};
 	}
@@ -912,7 +919,7 @@ export class ContentPipeline {
 			diagnostics.push(frontmatterRes.diagnostic);
 			return this.buildFailedResult(snapshot, profile, options.existingRecord, stripped.strippedCount, diagnostics);
 		}
-		const { topYaml, mappedFrontmatter, imageKeyAliases } = frontmatterRes;
+		const { topYaml, mappedFrontmatter, rawFrontmatterPrivacyFlags, imageKeyAliases } = frontmatterRes;
 
 		const derivedPathResult = deriveTargetNoteSlugAndPath(
 			snapshot.sourcePath,
@@ -1415,6 +1422,7 @@ export class ContentPipeline {
 			noteSha256,
 			noteGitBlobSha1,
 			frontmatter: mappedFrontmatter,
+			...(rawFrontmatterPrivacyFlags.length > 0 ? { rawFrontmatterPrivacyFlags } : {}),
 			assetJobs,
 			strippedCommentCount: stripped.strippedCount,
 			diagnostics,

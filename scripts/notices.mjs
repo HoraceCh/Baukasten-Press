@@ -1,5 +1,13 @@
 import { readFileSync, readdirSync } from 'node:fs';
 
+// Obsidian installs only the three plugin files. Keep both license texts in main.js.
+export function bundleLicenseBanner(version, license, notices) {
+	if ([license, notices].some((text) => !text.trim() || text.includes('*/'))) {
+		throw new Error('Missing or unsafe license text for bundle banner');
+	}
+	return `/*\nBaukasten Press ${version} | Apache-2.0\n${license}\n${notices.replaceAll('\r\n', '\n')}\n*/\n`;
+}
+
 export function thirdPartyNotices({ inputs }) {
 	const roots = new Set();
 	for (const input of Object.keys(inputs)) {
