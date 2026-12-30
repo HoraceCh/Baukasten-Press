@@ -31,6 +31,9 @@ import type {
 	ReleaseBeaconFetchOutcome,
 } from '../contracts/release-beacon-transport-core';
 import type {
+	RepositoryVisibilityResolution,
+} from '../contracts/pre-publish-safety';
+import type {
 	AstroSiteProfileV1,
 	PluginDataLoadResult,
 	PluginSettingsEnvelopeV4,
@@ -165,6 +168,10 @@ export interface HttpTransportPort {
 
 export interface GitProviderPort {
 	checkAccess(profile: AstroSiteProfileV1, token: string): Promise<RepositoryAccessCheckResult>;
+	getRepositoryVisibility?(
+		profile: AstroSiteProfileV1,
+		token: string,
+	): Promise<RepositoryVisibilityResolution>;
 	checkRemoteSyncStatus(
 		profile: AstroSiteProfileV1,
 		token: string,

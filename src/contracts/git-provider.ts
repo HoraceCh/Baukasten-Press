@@ -7,6 +7,10 @@ import {
 	type PosixRelativePath,
 } from '../domain/v422-types';
 import type {
+	OutboundPrivacyFlag,
+	RepositoryVisibility,
+} from './pre-publish-safety';
+import type {
 	OldPathDisposition,
 	PendingPublishIntentV1,
 	PublicationIndexRecordV2,
@@ -90,6 +94,8 @@ export type RemoteSyncStatus =
 	| {
 		readonly kind: 'empty-repository';
 		readonly targetBranch: string;
+		readonly repositoryVisibility?: RepositoryVisibility;
+		readonly repositoryVisibilityReason?: string;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
 	}
 	| {
@@ -101,6 +107,8 @@ export type RemoteSyncStatus =
 		readonly targetAdvancementNotice?: boolean;
 		readonly remoteTreeBlobs?: Readonly<Record<string, GitBlobSha1>>;
 		readonly openPrAdvisory?: string;
+		readonly repositoryVisibility?: RepositoryVisibility;
+		readonly repositoryVisibilityReason?: string;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
 		readonly migration?: RemoteMigrationOldFileStatus;
 	}
@@ -114,6 +122,8 @@ export type RemoteSyncStatus =
 		readonly targetAdvancementNotice?: boolean;
 		readonly remoteTreeBlobs?: Readonly<Record<string, GitBlobSha1>>;
 		readonly existingOpenPr: OpenPullRequestRef | null;
+		readonly repositoryVisibility?: RepositoryVisibility;
+		readonly repositoryVisibilityReason?: string;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
 		readonly migration?: RemoteMigrationOldFileStatus;
 	}
@@ -124,6 +134,8 @@ export type RemoteSyncStatus =
 		readonly remoteContent: string | null;
 		readonly expectedBaselineBlobSha: GitBlobSha1 | null;
 		readonly conflictReason?: string;
+		readonly repositoryVisibility?: RepositoryVisibility;
+		readonly repositoryVisibilityReason?: string;
 		readonly recoveredBaseline?: RecoveredBaselineCleanup;
 		readonly migration?: RemoteMigrationOldFileStatus;
 	}
@@ -186,6 +198,10 @@ export interface GitHubPublishPayload {
 	readonly intentId: string;
 	readonly snapshotHash: ContentSha256;
 	readonly confirmationSessionId: string;
+	readonly repositoryVisibility?: RepositoryVisibility;
+	readonly safetyReviewHash?: ContentSha256;
+	readonly acknowledgedSafetyFindingIds?: readonly string[];
+	readonly extraFrontmatterFlags?: readonly OutboundPrivacyFlag[];
 	readonly migration?: RemoteMigrationPayloadInfo;
 	readonly deletePaths?: readonly RemotePathDeletionEntry[];
 }
@@ -351,6 +367,7 @@ export type RepositoryAccessCheckResult =
 		readonly canPush: boolean;
 		readonly oauthScopes: readonly string[];
 		readonly isFineGrainedToken: boolean;
+		readonly repositoryVisibility?: RepositoryVisibility;
 	}
 	| {
 		readonly ok: false;
@@ -482,6 +499,8 @@ export interface BatchRemoteSyncResult {
 	readonly isEmptyRepository: boolean;
 	readonly remoteTreeTruncated: boolean;
 	readonly remoteTreeBlobs: ReadonlyMap<PosixRelativePath, GitBlobSha1>;
+	readonly repositoryVisibility?: RepositoryVisibility;
+	readonly repositoryVisibilityReason?: string;
 	readonly notes: readonly BatchRemoteSyncNoteResult[];
 }
 
@@ -494,6 +513,7 @@ export interface BatchNotePublishEntry {
 	readonly snapshotHash: ContentSha256;
 	readonly expectedRemoteBlobSha: GitBlobSha1 | null;
 	readonly forceOverwriteConflict: boolean;
+	readonly extraFrontmatterFlags?: readonly OutboundPrivacyFlag[];
 	readonly migration?: RemoteMigrationPayloadInfo;
 }
 
@@ -532,6 +552,9 @@ export interface GitHubBatchPublishPayload {
 	readonly intentId: string;
 	readonly batchSnapshotHash: ContentSha256;
 	readonly confirmationSessionId: string;
+	readonly repositoryVisibility?: RepositoryVisibility;
+	readonly safetyReviewHash?: ContentSha256;
+	readonly acknowledgedSafetyFindingIds?: readonly string[];
 	readonly migration?: RemoteMigrationPayloadInfo;
 	readonly deletePaths?: readonly RemotePathDeletionEntry[];
 }

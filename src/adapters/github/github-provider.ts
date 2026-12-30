@@ -101,6 +101,14 @@ import type {
 	PublicationIndexRecordV2,
 	VerifiedLiveEvidenceV2,
 } from '../../contracts/publication-index';
+import {
+	isRepositoryVisibility,
+	resolveRepositoryVisibility,
+	scanOutboundPublicationBatch,
+	scanOutboundPublicationContent,
+	type OutboundSafetyScanResult,
+	type RepositoryVisibilityResolution,
+} from '../../contracts/pre-publish-safety';
 import { parseAstroSiteProfileV1, type AstroSiteProfileV1 } from '../../contracts/site-profile';
 import type {
 	ClockPort,
@@ -749,6 +757,74 @@ function buildBatchHistoryUrl(slug: ParsedRepoSlug, branch: string): string {
 	return isSafeHttpsUrl(candidate, 'github.com') ? candidate : 'https://github.com';
 }
 
+function validateOutboundSafetyForPublish(
+	scan: OutboundSafetyScanResult,
+	expectedSafetyReviewHash: unknown,
+	acknowledgedFindingIds: unknown,
+): { readonly ok: true } | { readonly ok: false; readonly error: string } {
+	if (scan.blockingFindings.length > 0) {
+		return {
+			ok: false,
+			error: `Blocked by local pre-publication safety checks (${scan.blockingFindings.length} blocking finding(s)). Remove detected credentials or private keys before publishing.`,
+		};
+	}
+	if (expectedSafetyReviewHash !== undefined) {
+		if (!isContentSha256(expectedSafetyReviewHash) || expectedSafetyReviewHash !== scan.safetyReviewHash) {
+			return {
+				ok: false,
+				error: 'Pre-publication safety review does not match the current outbound content. Refresh pre-flight and confirm again.',
+			};
+		}
+	}
+	if (acknowledgedFindingIds !== undefined) {
+		if (!Array.isArray(acknowledgedFindingIds)) {
+			return { ok: false, error: 'acknowledgedSafetyFindingIds must be an array.' };
+		}
+		const ackSet = new Set<string>();
+		for (const item of acknowledgedFindingIds as readonly unknown[]) {
+			if (typeof item !== 'string' || item.trim().length === 0 || hasControlCharacter(item) || ackSet.has(item)) {
+				return { ok: false, error: 'acknowledgedSafetyFindingIds contains invalid or duplicate entries.' };
+			}
+			ackSet.add(item);
+		}
+		const requiredIds = new Set(scan.reviewFindings.map((finding) => finding.id));
+		if (ackSet.size !== requiredIds.size) {
+			return {
+				ok: false,
+				error: 'Explicit acknowledgement is required for every pre-publication privacy warning before publishing.',
+			};
+		}
+		for (const requiredId of requiredIds) {
+			if (!ackSet.has(requiredId)) {
+				return {
+					ok: false,
+					error: 'Explicit acknowledgement is required for every pre-publication privacy warning before publishing.',
+				};
+			}
+		}
+	} else if (scan.reviewFindings.length > 0) {
+		return {
+			ok: false,
+			error: `Explicit acknowledgement is required for ${scan.reviewFindings.length} pre-publication privacy warning(s) before publishing.`,
+		};
+	}
+	return { ok: true };
+}
+
+function attachVisibilityToSyncStatus(
+	status: RemoteSyncStatus,
+	resolution: RepositoryVisibilityResolution,
+): RemoteSyncStatus {
+	if (status.kind === 'reconciliation-required') {
+		return status;
+	}
+	return {
+		...status,
+		repositoryVisibility: resolution.visibility,
+		...(resolution.reason !== undefined ? { repositoryVisibilityReason: resolution.reason } : {}),
+	};
+}
+
 function toProviderError(error: unknown): GitHubProviderError {
 	if (error instanceof GitHubProviderError) {
 		return error;
@@ -882,6 +958,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				};
 			}
 
+			const visibilityRes = resolveRepositoryVisibility(repoResponse.body);
 			return {
 				ok: true,
 				owner: slug.owner,
@@ -891,6 +968,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				canPush,
 				oauthScopes,
 				isFineGrainedToken: validatedToken.isFineGrained,
+				repositoryVisibility: visibilityRes.visibility,
 			};
 		} catch (error: unknown) {
 			const providerError = toProviderError(error);
@@ -901,6 +979,16 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				...(providerError.forbiddenScopes !== undefined ? { forbiddenScopes: providerError.forbiddenScopes } : {}),
 			};
 		}
+	}
+
+	public async getRepositoryVisibility(
+		profile: AstroSiteProfileV1,
+		token: string,
+	): Promise<RepositoryVisibilityResolution> {
+		const validatedToken = this.requireValidToken(token);
+		const validProfile = this.requireValidProfile(profile);
+		const slug = parseRepoSlug(validProfile.targetRepo);
+		return this.fetchRepositoryVisibilityNonFatal(slug, validatedToken);
 	}
 
 	public async checkRemoteSyncStatus(
@@ -938,20 +1026,45 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			const slug = parseRepoSlug(validProfile.targetRepo);
 			const targetLookup = await this.getBranchHeadLookup(slug, validProfile.targetBranch, validatedToken);
 			if (targetLookup.kind === 'empty-repo-409') {
-				return {
+				const visibilityRes = await this.fetchRepositoryVisibilityNonFatal(slug, validatedToken);
+				return attachVisibilityToSyncStatus({
 					kind: 'empty-repository',
 					targetBranch: validProfile.targetBranch,
-				};
+				}, visibilityRes);
 			}
 			if (targetLookup.kind === 'missing-branch-404') {
-				await this.assertRepositoryReadable(slug, validatedToken);
-				return {
+				const visibilityRes = await this.assertRepositoryReadable(slug, validatedToken);
+				return attachVisibilityToSyncStatus({
 					kind: 'empty-repository',
 					targetBranch: validProfile.targetBranch,
-				};
+				}, visibilityRes);
 			}
-			const targetRef = targetLookup.sha;
+			const visibilityRes = await this.fetchRepositoryVisibilityNonFatal(slug, validatedToken);
+			const result = await this.checkRemoteSyncStatusWithBaseRef(
+				validProfile,
+				validatedToken,
+				slug,
+				remotePath,
+				existingRecord,
+				targetLookup.sha,
+				candidateAssetPaths,
+			);
+			return attachVisibilityToSyncStatus(result, visibilityRes);
+		} catch (error: unknown) {
+			throw toProviderError(error);
+		}
+	}
 
+	private async checkRemoteSyncStatusWithBaseRef(
+		validProfile: AstroSiteProfileV1,
+		validatedToken: string,
+		slug: ParsedRepoSlug,
+		remotePath: PosixRelativePath,
+		existingRecord: PublicationIndexRecordV1 | PublicationIndexRecordV2 | null,
+		targetRef: GitCommitSha1,
+		candidateAssetPaths?: readonly PosixRelativePath[],
+	): Promise<RemoteSyncStatus> {
+		try {
 			const targetTreeSha = await this.fetchCommitTreeSha(slug, targetRef, validatedToken);
 			const targetRemoteFile = await this.getRemoteFileAtRef(slug, remotePath, targetRef, validatedToken);
 
@@ -1529,6 +1642,39 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			};
 		}
 
+		if (payload.repositoryVisibility !== undefined && !isRepositoryVisibility(payload.repositoryVisibility)) {
+			return {
+				status: 'failed',
+				code: 'validation-error',
+				summary: 'Publish payload repositoryVisibility is invalid.',
+				retryable: false,
+			};
+		}
+		const safetyScan = scanOutboundPublicationContent({
+			filePath: payload.remotePath,
+			markdownContent: payload.markdownContent,
+			remotePath: payload.remotePath,
+			assetPaths: payload.assets.map((asset) => asset.targetRepoPath),
+			sourcePath: payload.localVaultPath,
+			sourceAssetPaths: payload.assets.map((asset) => asset.sourceVaultPath),
+			...(payload.extraFrontmatterFlags !== undefined
+				? { extraFrontmatterFlags: payload.extraFrontmatterFlags }
+				: {}),
+		});
+		const safetyCheck = validateOutboundSafetyForPublish(
+			safetyScan,
+			payload.safetyReviewHash,
+			payload.acknowledgedSafetyFindingIds,
+		);
+		if (!safetyCheck.ok) {
+			return {
+				status: 'failed',
+				code: 'validation-error',
+				summary: safetyCheck.error,
+				retryable: false,
+			};
+		}
+
 		const slug = parseRepoSlug(profile.targetRepo);
 		const consumed = this.confirmationRegistry.consume(payload.confirmationSessionId, {
 			now: this.clock.nowIso(),
@@ -1540,10 +1686,14 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				publishMode: profile.publishMode,
 				contentDir: profile.contentDir,
 				assetsDir: profile.assetsDir,
+				...(payload.repositoryVisibility !== undefined
+					? { repositoryVisibility: payload.repositoryVisibility }
+					: {}),
 			},
 			snapshotHash: payload.snapshotHash,
 			artifactPins: buildConfirmationPins(payload),
 			...(deleteValidation.deletePins.length > 0 ? { deletePins: deleteValidation.deletePins } : {}),
+			...(payload.safetyReviewHash !== undefined ? { safetyReviewHash: payload.safetyReviewHash } : {}),
 		});
 		if (!consumed.ok) {
 			return {
@@ -3502,7 +3652,7 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		return lastResponse;
 	}
 
-	private async assertRepositoryReadable(slug: ParsedRepoSlug, token: string): Promise<void> {
+	private async assertRepositoryReadable(slug: ParsedRepoSlug, token: string): Promise<RepositoryVisibilityResolution> {
 		const res = await this.requestJson(
 			'GET',
 			`/repos/${slug.encodedOwner}/${slug.encodedRepo}`,
@@ -3516,6 +3666,39 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 		}
 		if (!isPlainRecord(res.body) || typeof res.body.default_branch !== 'string') {
 			throw new GitHubProviderError('api-error', 'GitHub repository response did not include expected metadata.');
+		}
+		return resolveRepositoryVisibility(res.body);
+	}
+
+	private async fetchRepositoryVisibilityNonFatal(
+		slug: ParsedRepoSlug,
+		token: string,
+	): Promise<RepositoryVisibilityResolution> {
+		try {
+			const res = await this.requestJson(
+				'GET',
+				`/repos/${slug.encodedOwner}/${slug.encodedRepo}`,
+				token,
+			);
+			if (res.status === 401) {
+				const message = extractApiMessage(res.body, 'GitHub authentication failed while verifying repository visibility.');
+				throw new GitHubProviderError('unauthorized', message, { httpStatus: res.status });
+			}
+			if (res.status >= 400) {
+				return {
+					visibility: 'unavailable',
+					reason: `Could not read repository visibility from GitHub (HTTP ${res.status}).`,
+				};
+			}
+			return resolveRepositoryVisibility(res.body);
+		} catch (error: unknown) {
+			if (error instanceof GitHubProviderError && (error.code === 'forbidden-scope' || error.code === 'unauthorized')) {
+				throw error;
+			}
+			return {
+				visibility: 'unavailable',
+				reason: 'Could not read repository visibility from GitHub.',
+			};
 		}
 	}
 
@@ -3753,12 +3936,15 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			const slug = parseRepoSlug(validProfile.targetRepo);
 			const targetLookup = await this.getBranchHeadLookup(slug, validProfile.targetBranch, validatedToken);
 			if (targetLookup.kind === 'empty-repo-409') {
+				const visibilityRes = await this.fetchRepositoryVisibilityNonFatal(slug, validatedToken);
 				return {
 					baseCommitSha: null,
 					baseTreeSha: null,
 					isEmptyRepository: true,
 					remoteTreeTruncated: false,
 					remoteTreeBlobs: new Map(),
+					repositoryVisibility: visibilityRes.visibility,
+					...(visibilityRes.reason !== undefined ? { repositoryVisibilityReason: visibilityRes.reason } : {}),
 					notes: items.map((item) => {
 						const oldPath = item.oldRemotePath
 							?? (item.existingRecord !== null && item.existingRecord.remotePath !== item.targetNotePath
@@ -3800,13 +3986,15 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				};
 			}
 			if (targetLookup.kind === 'missing-branch-404') {
-				await this.assertRepositoryReadable(slug, validatedToken);
+				const visibilityRes = await this.assertRepositoryReadable(slug, validatedToken);
 				return {
 					baseCommitSha: null,
 					baseTreeSha: null,
 					isEmptyRepository: true,
 					remoteTreeTruncated: false,
 					remoteTreeBlobs: new Map(),
+					repositoryVisibility: visibilityRes.visibility,
+					...(visibilityRes.reason !== undefined ? { repositoryVisibilityReason: visibilityRes.reason } : {}),
 					notes: items.map((item) => {
 						const oldPath = item.oldRemotePath
 							?? (item.existingRecord !== null && item.existingRecord.remotePath !== item.targetNotePath
@@ -4288,12 +4476,15 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				});
 			}
 
+			const visibilityRes = await this.fetchRepositoryVisibilityNonFatal(slug, validatedToken);
 			return {
 				baseCommitSha: targetRef,
 				baseTreeSha,
 				isEmptyRepository: false,
 				remoteTreeTruncated: treeResult.truncated,
 				remoteTreeBlobs: remoteTreeBlobsMap,
+				repositoryVisibility: visibilityRes.visibility,
+				...(visibilityRes.reason !== undefined ? { repositoryVisibilityReason: visibilityRes.reason } : {}),
 				notes: noteResults,
 			};
 		} catch (error: unknown) {
@@ -4504,6 +4695,33 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 			return fail('validation-error', deleteValidation.error);
 		}
 
+		if (payload.repositoryVisibility !== undefined && !isRepositoryVisibility(payload.repositoryVisibility)) {
+			return fail('validation-error', 'Batch publish repositoryVisibility is invalid.');
+		}
+		const batchSafetyScan = scanOutboundPublicationBatch(
+			payload.notes.map((note) => ({
+				filePath: note.remotePath,
+				markdownContent: note.markdownContent,
+				remotePath: note.remotePath,
+				sourcePath: note.localVaultPath,
+				...(note.extraFrontmatterFlags !== undefined
+					? { extraFrontmatterFlags: note.extraFrontmatterFlags }
+					: {}),
+			})),
+			payload.assets.map((asset) => ({
+				targetRepoPath: asset.targetRepoPath,
+				sourceVaultPath: asset.sourceVaultPath,
+			})),
+		);
+		const batchSafetyCheck = validateOutboundSafetyForPublish(
+			batchSafetyScan,
+			payload.safetyReviewHash,
+			payload.acknowledgedSafetyFindingIds,
+		);
+		if (!batchSafetyCheck.ok) {
+			return fail('validation-error', batchSafetyCheck.error);
+		}
+
 		const slug = parseRepoSlug(profile.targetRepo);
 		const consumed = this.confirmationRegistry.consume(payload.confirmationSessionId, {
 			now: this.clock.nowIso(),
@@ -4515,10 +4733,14 @@ export class GitHubProvider implements GitProviderPort, GitHubObservationPort {
 				publishMode: profile.publishMode,
 				contentDir: profile.contentDir,
 				assetsDir: profile.assetsDir,
+				...(payload.repositoryVisibility !== undefined
+					? { repositoryVisibility: payload.repositoryVisibility }
+					: {}),
 			},
 			snapshotHash: payload.batchSnapshotHash,
 			artifactPins: buildBatchConfirmationPins(payload),
 			...(deleteValidation.deletePins.length > 0 ? { deletePins: deleteValidation.deletePins } : {}),
+			...(payload.safetyReviewHash !== undefined ? { safetyReviewHash: payload.safetyReviewHash } : {}),
 		});
 		if (!consumed.ok) {
 			return fail('validation-error', consumed.reason);

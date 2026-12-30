@@ -1307,6 +1307,37 @@
 	}
 }
 
+.baukasten-press .bp-safety-review-box {
+	padding: var(--bp-space-3);
+	border: 1px solid var(--bp-warning);
+	border-radius: var(--bp-radius-control);
+	background: var(--bp-surface-muted);
+}
+
+.baukasten-press .bp-safety-file-group {
+	display: flex;
+	flex-direction: column;
+	gap: var(--bp-space-2);
+	margin: 0;
+	padding: var(--bp-space-2) var(--bp-space-3);
+	border: 1px solid var(--bp-border);
+	border-radius: var(--bp-radius-control);
+	background: var(--bp-surface);
+}
+
+.baukasten-press .bp-safety-file-group + .bp-safety-file-group {
+	margin-top: var(--bp-space-2);
+}
+
+.baukasten-press .bp-safety-file-heading {
+	margin: 0;
+	padding: 0 var(--bp-space-1);
+	color: var(--bp-text);
+	font-size: 0.88em;
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+
 @media (forced-colors: active) {
 	.baukasten-press .bp-panel,
 	.baukasten-press .bp-panel--highlight,
@@ -1339,6 +1370,8 @@
 	.baukasten-press .bp-migration-box,
 	.baukasten-press .bp-migration-fieldset,
 	.baukasten-press .bp-delete-box,
+	.baukasten-press .bp-safety-review-box,
+	.baukasten-press .bp-safety-file-group,
 	.baukasten-press .bp-batch-migration-card {
 		border-color: CanvasText;
 		box-shadow: none;

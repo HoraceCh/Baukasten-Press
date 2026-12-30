@@ -43,6 +43,14 @@ import {
 	type VerifiedLiveEvidenceV2,
 } from '../contracts/publication-index';
 import {
+	scanOutboundPublicationBatch,
+	scanOutboundPublicationContent,
+	type OutboundPrivacyFlag,
+	type OutboundSafetyScanResult,
+	type RepositoryVisibility,
+	type SafetyFinding,
+} from '../contracts/pre-publish-safety';
+import {
 	parsePluginDataEnvelope,
 	type AstroSiteProfileV1,
 } from '../contracts/site-profile';
@@ -217,16 +225,24 @@ export interface PreparedReviewData {
 	readonly explicitOverwriteAcked: boolean;
 	readonly appliedResolutions: Readonly<Record<string, UnresolvedRefAction>>;
 	readonly migration: PreparedPathMigration | null;
+	readonly safetyScan: OutboundSafetyScanResult;
+	readonly repositoryVisibility: RepositoryVisibility;
+	readonly repositoryVisibilityReason?: string;
 }
 
 export interface PublishConfirmationSummary {
 	readonly session: PublishConfirmationSession;
 	readonly profileId: string;
+	readonly owner: string;
+	readonly repo: string;
 	readonly targetRepo: string;
+	readonly contentDir: PosixRelativePath;
 	readonly publishMode: 'direct' | 'pr';
 	readonly actionLabel: 'Direct commit' | 'Create pull request' | 'Update pull request';
 	readonly destinationSummary: string;
 	readonly targetBranch: string;
+	readonly repositoryVisibility: RepositoryVisibility;
+	readonly repositoryVisibilityReason?: string;
 	readonly existingPrNumber: number | null;
 	readonly remoteNotePath: PosixRelativePath;
 	readonly filesToWrite: readonly PosixRelativePath[];
@@ -235,6 +251,9 @@ export interface PublishConfirmationSummary {
 	readonly migration: PreparedPathMigration | null;
 	readonly snapshotHash: ContentSha256;
 	readonly noteBlobSha1: GitBlobSha1;
+	readonly safetyReviewFindings: readonly SafetyFinding[];
+	readonly safetyReviewHash: ContentSha256;
+	readonly safetyScanTruncated: boolean;
 	readonly advisories: readonly PreflightDiagnosticItem[];
 	readonly hasConflict: boolean;
 	readonly conflictReason: string | null;
@@ -425,6 +444,7 @@ export interface BatchPreparedNote {
 	readonly rawBytes: number;
 	readonly derivedBytes: number;
 	readonly migration: PreparedPathMigration | null;
+	readonly safetyReviewFindings: readonly SafetyFinding[];
 	readonly intraBatchLinkCount?: number;
 	readonly blockedByExcludedBatchLink?: boolean;
 	readonly resolvedLegacyBaseLocalPaths?: readonly PosixRelativePath[];
@@ -451,6 +471,8 @@ export interface BatchPreparedReview {
 	readonly baseCommitSha: GitCommitSha1 | null;
 	readonly baseTreeSha: GitCommitSha1 | null;
 	readonly isEmptyRepository: boolean;
+	readonly repositoryVisibility: RepositoryVisibility;
+	readonly repositoryVisibilityReason?: string;
 	readonly notes: readonly BatchPreparedNote[];
 	readonly summary: BatchPreparedSummary;
 	readonly advisories: readonly PreflightDiagnosticItem[];
@@ -460,12 +482,20 @@ export interface BatchPreparedReview {
 export interface BatchConfirmationSummary {
 	readonly session: PublishConfirmationSession;
 	readonly profileId: string;
+	readonly owner: string;
+	readonly repo: string;
 	readonly targetRepo: string;
+	readonly contentDir: PosixRelativePath;
 	readonly targetBranch: string;
 	readonly publishMode: 'direct' | 'pr';
 	readonly actionLabel: 'Direct batch commit' | 'Create batch pull request';
 	readonly destinationSummary: string;
+	readonly repositoryVisibility: RepositoryVisibility;
+	readonly repositoryVisibilityReason?: string;
 	readonly batchSnapshotHash: ContentSha256;
+	readonly safetyReviewFindings: readonly SafetyFinding[];
+	readonly safetyReviewHash: ContentSha256;
+	readonly safetyScanTruncated: boolean;
 	readonly notesToPublish: readonly BatchPreparedNote[];
 	readonly includedConflictPaths: readonly PosixRelativePath[];
 	readonly skippedNotes: readonly BatchPreparedNote[];
@@ -1038,6 +1068,7 @@ interface ActiveConfirmationHandle {
 	readonly snapshotHash: ContentSha256;
 	readonly artifactPins: readonly PublishConfirmationArtifactPin[];
 	readonly deletePins: readonly PublishConfirmationDeletePin[];
+	readonly safetyReviewHash?: ContentSha256;
 }
 
 function profilesMatchForPublish(a: AstroSiteProfileV1, b: AstroSiteProfileV1): boolean {
@@ -1139,14 +1170,10 @@ function buildEmptyContext(): WorkflowContextSummary {
 	};
 }
 
-function buildConfirmationDestination(profile: AstroSiteProfileV1): {
-	readonly owner: string;
-	readonly repo: string;
-	readonly targetBranch: string;
-	readonly publishMode: 'direct' | 'pr';
-	readonly contentDir: PosixRelativePath;
-	readonly assetsDir: PosixRelativePath;
-} {
+function buildConfirmationDestination(
+	profile: AstroSiteProfileV1,
+	repositoryVisibility?: RepositoryVisibility,
+): PublishConfirmationDestination {
 	const parts = profile.targetRepo.split('/');
 	return {
 		owner: parts[0] ?? '',
@@ -1155,7 +1182,45 @@ function buildConfirmationDestination(profile: AstroSiteProfileV1): {
 		publishMode: profile.publishMode,
 		contentDir: profile.contentDir,
 		assetsDir: profile.assetsDir,
+		...(repositoryVisibility !== undefined ? { repositoryVisibility } : {}),
 	};
+}
+
+function mapSafetyFindingsToDiagnostics(findings: readonly SafetyFinding[]): PreflightDiagnosticItem[] {
+	return findings.map((finding) => ({
+		source: 'content',
+		code: finding.category,
+		severity: finding.severity === 'blocking' ? 'blocking' : 'advisory',
+		message: finding.summary,
+		...(finding.line !== undefined ? { line: finding.line } : {}),
+	}));
+}
+
+function verifyAcknowledgedSafetyFindingIds(
+	requiredFindings: readonly SafetyFinding[],
+	acknowledgedIds: unknown,
+): { readonly ok: true; readonly ids: readonly string[] } | { readonly ok: false; readonly error: string } {
+	if (!Array.isArray(acknowledgedIds)) {
+		return { ok: false, error: 'acknowledgedSafetyFindingIds must be an array.' };
+	}
+	const requiredSet = new Set(requiredFindings.map((finding) => finding.id));
+	const ackSet = new Set<string>();
+	for (const rawId of acknowledgedIds as readonly unknown[]) {
+		if (typeof rawId !== 'string' || !requiredSet.has(rawId) || ackSet.has(rawId)) {
+			return {
+				ok: false,
+				error: 'Pre-publication safety warning acknowledgements do not match the reviewed findings.',
+			};
+		}
+		ackSet.add(rawId);
+	}
+	if (ackSet.size !== requiredSet.size) {
+		return {
+			ok: false,
+			error: 'Explicit acknowledgement is required for every pre-publication privacy warning before publishing.',
+		};
+	}
+	return { ok: true, ids: Array.from(ackSet) };
 }
 
 function buildArtifactPins(
@@ -2458,8 +2523,30 @@ export class PublishWorkflowCoordinator {
 				});
 			}
 
+			const safetyScan: OutboundSafetyScanResult = processedContent.ok
+				? scanOutboundPublicationContent({
+					filePath: processedContent.targetNotePath,
+					markdownContent: processedContent.derivedMarkdown,
+					remotePath: processedContent.targetNotePath,
+					assetPaths: processedAssets.map((asset) => asset.targetRepoPath),
+					sourcePath,
+					sourceAssetPaths: processedAssets.map((asset) => asset.sourceVaultPath),
+					...(processedContent.rawFrontmatterPrivacyFlags !== undefined
+						? { extraFrontmatterFlags: processedContent.rawFrontmatterPrivacyFlags }
+						: {}),
+				})
+				: {
+					scannerVersion: 'bap-115-v1',
+					findings: [],
+					blockingFindings: [],
+					reviewFindings: [],
+					truncated: false,
+					safetyReviewHash: sha256TextSync('unavailable'),
+				};
+
 			const allDiagnostics: PreflightDiagnosticItem[] = [
 				...mapContentDiagnostics(processedContent.diagnostics),
+				...mapSafetyFindingsToDiagnostics(safetyScan.findings),
 				...mapMediaDiagnostics(mediaDiagnostics),
 				...extraDiagnostics,
 			];
@@ -2791,6 +2878,9 @@ export class PublishWorkflowCoordinator {
 				? treeMatch.matchedAssetPaths
 				: [];
 
+			const repositoryVisibility: RepositoryVisibility = remoteSync.repositoryVisibility ?? 'unavailable';
+			const repositoryVisibilityReason = remoteSync.repositoryVisibilityReason;
+
 			const review: PreparedReviewData = {
 				snapshot,
 				processedContent,
@@ -2808,6 +2898,9 @@ export class PublishWorkflowCoordinator {
 				explicitOverwriteAcked: false,
 				appliedResolutions: { ...this.pendingResolutions },
 				migration: preparedMigration,
+				safetyScan,
+				repositoryVisibility,
+				...(repositoryVisibilityReason !== undefined ? { repositoryVisibilityReason } : {}),
 			};
 
 			const liveProfileAfterPrepare = await this.deps.siteProfileService.getActiveProfile();
@@ -2977,10 +3070,25 @@ export class PublishWorkflowCoordinator {
 			throw new Error('Workflow state changed while checking the active profile. Refresh pre-flight before confirming.');
 		}
 
+		const safetyScan = scanOutboundPublicationContent({
+			filePath: review.processedContent.targetNotePath,
+			markdownContent: review.processedContent.derivedMarkdown,
+			remotePath: review.processedContent.targetNotePath,
+			assetPaths: review.processedAssets.map((asset) => asset.targetRepoPath),
+			sourcePath,
+			sourceAssetPaths: review.processedAssets.map((asset) => asset.sourceVaultPath),
+			...(review.processedContent.rawFrontmatterPrivacyFlags !== undefined
+				? { extraFrontmatterFlags: review.processedContent.rawFrontmatterPrivacyFlags }
+				: {}),
+		});
+		if (safetyScan.blockingFindings.length > 0) {
+			throw new Error('Cannot confirm publication while blocking pre-publication credential or private-key findings remain.');
+		}
+
 		const nowMs = this.deps.clock.nowMs();
 		const issuedAt = asIsoUtcTimestamp(new Date(nowMs).toISOString());
 		const expiresAt = asIsoUtcTimestamp(new Date(nowMs + CONFIRMATION_TTL_MS).toISOString());
-		const destination = buildConfirmationDestination(profile);
+		const destination = buildConfirmationDestination(profile, review.repositoryVisibility);
 		const artifactPins = buildArtifactPins(
 			review.processedContent.targetNotePath,
 			review.processedContent.noteSha256,
@@ -3006,6 +3114,7 @@ export class PublishWorkflowCoordinator {
 			snapshotHash,
 			artifactPins,
 			...(deletePins.length > 0 ? { deletePins } : {}),
+			safetyReviewHash: safetyScan.safetyReviewHash,
 			issuedAt,
 			expiresAt,
 		});
@@ -3016,6 +3125,7 @@ export class PublishWorkflowCoordinator {
 			snapshotHash,
 			artifactPins,
 			deletePins,
+			safetyReviewHash: safetyScan.safetyReviewHash,
 		};
 
 		const existingOpenPr = review.remoteSync.kind === 'ready-pr' ? review.remoteSync.existingOpenPr : null;
@@ -3030,7 +3140,9 @@ export class PublishWorkflowCoordinator {
 			...review.processedAssets.map((asset) => asset.targetRepoPath),
 		];
 		const filesToDelete: PosixRelativePath[] = deleteOldRemotePath !== null ? [deleteOldRemotePath] : [];
-		const advisories: PreflightDiagnosticItem[] = review.diagnostics.filter((diag) => diag.severity === 'advisory');
+		const advisories: PreflightDiagnosticItem[] = review.diagnostics.filter(
+			(diag) => diag.severity === 'advisory' && !diag.code.startsWith('REVIEW_'),
+		);
 		if (review.remoteSync.kind === 'ready-direct' && review.remoteSync.openPrAdvisory !== undefined) {
 			advisories.push({
 				source: 'sync',
@@ -3042,11 +3154,18 @@ export class PublishWorkflowCoordinator {
 		const summary: PublishConfirmationSummary = {
 			session,
 			profileId: profile.profileId,
+			owner: destination.owner,
+			repo: destination.repo,
 			targetRepo: profile.targetRepo,
+			contentDir: profile.contentDir,
 			publishMode: profile.publishMode,
 			actionLabel,
 			destinationSummary: `${profile.targetRepo}@${profile.targetBranch}`,
 			targetBranch: profile.targetBranch,
+			repositoryVisibility: review.repositoryVisibility,
+			...(review.repositoryVisibilityReason !== undefined
+				? { repositoryVisibilityReason: review.repositoryVisibilityReason }
+				: {}),
 			existingPrNumber: existingOpenPr?.prNumber ?? null,
 			remoteNotePath: review.processedContent.targetNotePath,
 			filesToWrite,
@@ -3055,6 +3174,9 @@ export class PublishWorkflowCoordinator {
 			migration,
 			snapshotHash,
 			noteBlobSha1: review.processedContent.noteGitBlobSha1,
+			safetyReviewFindings: safetyScan.reviewFindings,
+			safetyReviewHash: safetyScan.safetyReviewHash,
+			safetyScanTruncated: safetyScan.truncated,
 			advisories,
 			hasConflict: review.hasConflict,
 			conflictReason: review.conflictReason,
@@ -3102,8 +3224,15 @@ export class PublishWorkflowCoordinator {
 		commitMessage?: string,
 		prTitle?: string,
 		deleteOldRemotePathAcked = false,
+		acknowledgedSafetyFindingIds: readonly string[] = [],
 	): Promise<WorkflowViewState> {
-		return this.enqueue(() => this.executeConfirmedPublishInternal(sessionId, commitMessage, prTitle, deleteOldRemotePathAcked));
+		return this.enqueue(() => this.executeConfirmedPublishInternal(
+			sessionId,
+			commitMessage,
+			prTitle,
+			deleteOldRemotePathAcked,
+			acknowledgedSafetyFindingIds,
+		));
 	}
 
 	private async executeConfirmedPublishInternal(
@@ -3111,6 +3240,7 @@ export class PublishWorkflowCoordinator {
 		commitMessage?: string,
 		prTitle?: string,
 		deleteOldRemotePathAcked = false,
+		acknowledgedSafetyFindingIds: readonly string[] = [],
 	): Promise<WorkflowViewState> {
 		if (isBatchActiveLockState(this.batchState.kind) || this.batchState.kind === 'reconciliation-required') {
 			this.revokeActiveConfirmationQuietly();
@@ -3256,6 +3386,103 @@ export class PublishWorkflowCoordinator {
 				driftedPaths: [],
 				review,
 			});
+		}
+
+		// Re-run shared local safety check and validate commit/PR text before any WAL or remote write.
+		const finalCommitMessagePreview = (commitMessage && commitMessage.trim().length > 0)
+			? commitMessage.trim()
+			: confirmation.defaultCommitMessage;
+		const finalPrTitlePreview = (prTitle && prTitle.trim().length > 0)
+			? prTitle.trim()
+			: confirmation.defaultPrTitle;
+		const commitTextCheck = validateBatchCommitText({
+			commitMessage: finalCommitMessagePreview,
+			...(profile.publishMode === 'pr' ? { prTitle: finalPrTitlePreview } : {}),
+		});
+		if (!commitTextCheck.ok) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'error',
+				context,
+				sourcePath,
+				summary: commitTextCheck.error,
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		const latestSafetyScan = scanOutboundPublicationContent({
+			filePath: review.processedContent.targetNotePath,
+			markdownContent: review.processedContent.derivedMarkdown,
+			remotePath: review.processedContent.targetNotePath,
+			assetPaths: review.processedAssets.map((asset) => asset.targetRepoPath),
+			sourcePath,
+			sourceAssetPaths: review.processedAssets.map((asset) => asset.sourceVaultPath),
+			...(review.processedContent.rawFrontmatterPrivacyFlags !== undefined
+				? { extraFrontmatterFlags: review.processedContent.rawFrontmatterPrivacyFlags }
+				: {}),
+		});
+		if (latestSafetyScan.blockingFindings.length > 0) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'error',
+				context,
+				sourcePath,
+				summary: 'Blocked by local pre-publication safety checks. Remove detected credentials or private keys before publishing.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: false,
+			});
+		}
+		if (latestSafetyScan.safetyReviewHash !== confirmation.safetyReviewHash) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'stale',
+				context,
+				sourcePath,
+				driftedPaths: [sourcePath],
+				review,
+			});
+		}
+		const safetyAckCheck = verifyAcknowledgedSafetyFindingIds(
+			latestSafetyScan.reviewFindings,
+			acknowledgedSafetyFindingIds,
+		);
+		if (!safetyAckCheck.ok) {
+			this.consumeSessionQuietly(sessionId, profile, review);
+			return this.emit({
+				kind: 'error',
+				context,
+				sourcePath,
+				summary: safetyAckCheck.error,
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		if (this.deps.gitProvider.getRepositoryVisibility !== undefined) {
+			try {
+				const liveVisibility = await this.deps.gitProvider.getRepositoryVisibility(profile, token);
+				if (liveVisibility.visibility !== confirmation.repositoryVisibility) {
+					this.consumeSessionQuietly(sessionId, profile, review);
+					return this.emit({
+						kind: 'stale',
+						context,
+						sourcePath,
+						driftedPaths: [],
+						review,
+					});
+				}
+			} catch (error: unknown) {
+				this.consumeSessionQuietly(sessionId, profile, review);
+				return this.emit({
+					kind: 'error',
+					context,
+					sourcePath,
+					summary: sanitizeErrorSummary(error),
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
 		}
 
 		this.emit({
@@ -3408,6 +3635,12 @@ export class PublishWorkflowCoordinator {
 			intentId,
 			snapshotHash: confirmation.snapshotHash,
 			confirmationSessionId: sessionId,
+			repositoryVisibility: confirmation.repositoryVisibility,
+			safetyReviewHash: confirmation.safetyReviewHash,
+			acknowledgedSafetyFindingIds: safetyAckCheck.ids,
+			...(review.processedContent.rawFrontmatterPrivacyFlags !== undefined
+				? { extraFrontmatterFlags: review.processedContent.rawFrontmatterPrivacyFlags }
+				: {}),
 			...(migration !== null
 				? {
 					migration: {
@@ -5240,6 +5473,7 @@ export class PublishWorkflowCoordinator {
 				snapshotHash: handle.snapshotHash,
 				artifactPins: handle.artifactPins,
 				...(handle.deletePins.length > 0 ? { deletePins: handle.deletePins } : {}),
+				...(handle.safetyReviewHash !== undefined ? { safetyReviewHash: handle.safetyReviewHash } : {}),
 			});
 		} catch {
 			// Ignore expiration or replay if already consumed/expired.
@@ -5263,6 +5497,7 @@ export class PublishWorkflowCoordinator {
 					snapshotHash: handle.snapshotHash,
 					artifactPins: handle.artifactPins,
 					...(handle.deletePins.length > 0 ? { deletePins: handle.deletePins } : {}),
+					...(handle.safetyReviewHash !== undefined ? { safetyReviewHash: handle.safetyReviewHash } : {}),
 				});
 			} catch {
 				// Ignore expiration or replay if already consumed/expired.
@@ -5282,7 +5517,7 @@ export class PublishWorkflowCoordinator {
 		try {
 			this.deps.confirmationRegistry.consume(sessionId, {
 				profileId: profile.profileId,
-				destination: buildConfirmationDestination(profile),
+				destination: buildConfirmationDestination(profile, review.repositoryVisibility),
 				snapshotHash: computeSingleMigrationSnapshotHash(review.snapshot.sourceSha256, review.migration),
 				artifactPins: buildArtifactPins(
 					review.processedContent.targetNotePath,
@@ -5291,6 +5526,7 @@ export class PublishWorkflowCoordinator {
 					review.processedAssets,
 				),
 				...(deletePins.length > 0 ? { deletePins } : {}),
+				safetyReviewHash: review.safetyScan.safetyReviewHash,
 			});
 		} catch {
 			// Ignore expiration or replay if already consumed/expired.
@@ -5469,6 +5705,7 @@ export class PublishWorkflowCoordinator {
 				snapshotHash: handle.snapshotHash,
 				artifactPins: handle.artifactPins,
 				...(handle.deletePins.length > 0 ? { deletePins: handle.deletePins } : {}),
+				...(handle.safetyReviewHash !== undefined ? { safetyReviewHash: handle.safetyReviewHash } : {}),
 			});
 		} catch {
 			// Ignore expiration or replay if already consumed/expired.
@@ -6089,6 +6326,22 @@ export class PublishWorkflowCoordinator {
 
 				entry.processedContent = processedContent;
 				entry.contentDiagnostics = mapContentDiagnostics(processedContent.diagnostics);
+				if (processedContent.ok) {
+					const noteSafetyScan = scanOutboundPublicationContent({
+						filePath: processedContent.targetNotePath,
+						markdownContent: processedContent.derivedMarkdown,
+						remotePath: processedContent.targetNotePath,
+						assetPaths: entry.processedAssets.map((asset) => asset.targetRepoPath),
+						sourcePath: entry.localPath,
+						sourceAssetPaths: entry.processedAssets.map((asset) => asset.sourceVaultPath),
+						...(processedContent.rawFrontmatterPrivacyFlags !== undefined
+							? { extraFrontmatterFlags: processedContent.rawFrontmatterPrivacyFlags }
+							: {}),
+					});
+					if (noteSafetyScan.blockingFindings.length > 0) {
+						entry.contentDiagnostics.push(...mapSafetyFindingsToDiagnostics(noteSafetyScan.blockingFindings));
+					}
+				}
 				entry.derivedBytes = batchTextEncoder.encode(processedContent.derivedMarkdown).byteLength;
 				entry.intraBatchLinkCount = intraBatchLinkCount;
 				entry.resolvedLegacyBaseLocalPaths = Array.from(resolvedLegacyBaseSet).sort((left, right) => (
@@ -6518,6 +6771,8 @@ export class PublishWorkflowCoordinator {
 			let baseCommitSha: GitCommitSha1 | null = null;
 			let baseTreeSha: GitCommitSha1 | null = null;
 			let isEmptyRepository = false;
+			let batchRepositoryVisibility: RepositoryVisibility = 'unavailable';
+			let batchRepositoryVisibilityReason: string | undefined;
 			const remoteSyncByLocal = new Map<string, {
 				readonly remoteSync: RemoteSyncStatus;
 				readonly openPrAdvisory: boolean;
@@ -6557,6 +6812,8 @@ export class PublishWorkflowCoordinator {
 				baseCommitSha = batchSync.baseCommitSha;
 				baseTreeSha = batchSync.baseTreeSha;
 				isEmptyRepository = batchSync.isEmptyRepository;
+				batchRepositoryVisibility = batchSync.repositoryVisibility ?? 'unavailable';
+				batchRepositoryVisibilityReason = batchSync.repositoryVisibilityReason;
 				for (const repoPath of batchSync.remoteTreeBlobs.keys()) {
 					const lower = repoPath.normalize('NFC').toLowerCase();
 					if (!remoteLowerToCanonical.has(lower)) {
@@ -7029,6 +7286,24 @@ export class PublishWorkflowCoordinator {
 					});
 				}
 
+				const noteSafetyReviewFindings: readonly SafetyFinding[] = (
+					(classification === 'ready' || classification === 'conflict')
+					&& entry.processedContent !== null
+					&& entry.processedContent.ok
+				)
+					? scanOutboundPublicationContent({
+						filePath: entry.processedContent.targetNotePath,
+						markdownContent: entry.processedContent.derivedMarkdown,
+						remotePath: entry.processedContent.targetNotePath,
+						assetPaths: entry.processedAssets.map((asset) => asset.targetRepoPath),
+						sourcePath: entry.localPath,
+						sourceAssetPaths: entry.processedAssets.map((asset) => asset.sourceVaultPath),
+						...(entry.processedContent.rawFrontmatterPrivacyFlags !== undefined
+							? { extraFrontmatterFlags: entry.processedContent.rawFrontmatterPrivacyFlags }
+							: {}),
+					}).reviewFindings
+					: [];
+
 				preparedNotes.push({
 					localPath: entry.localPath,
 					targetNotePath: entry.targetNotePath,
@@ -7049,6 +7324,7 @@ export class PublishWorkflowCoordinator {
 					rawBytes: entry.rawBytes,
 					derivedBytes: entry.derivedBytes,
 					migration: entry.preparedMigration,
+					safetyReviewFindings: noteSafetyReviewFindings,
 					intraBatchLinkCount: classification === 'blocked' ? 0 : entry.intraBatchLinkCount,
 					blockedByExcludedBatchLink,
 					...(
@@ -7117,6 +7393,10 @@ export class PublishWorkflowCoordinator {
 				baseCommitSha,
 				baseTreeSha,
 				isEmptyRepository,
+				repositoryVisibility: batchRepositoryVisibility,
+				...(batchRepositoryVisibilityReason !== undefined
+					? { repositoryVisibilityReason: batchRepositoryVisibilityReason }
+					: {}),
 				notes: finalizedPreparedNotes,
 				summary,
 				advisories: batchAdvisories,
@@ -7349,17 +7629,37 @@ export class PublishWorkflowCoordinator {
 		}
 		filesToWrite.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
 
+		const batchSafetyScan = scanOutboundPublicationBatch(
+			notesToPublish.map((note) => ({
+				filePath: note.targetNotePath!,
+				markdownContent: note.processedContent!.derivedMarkdown,
+				remotePath: note.targetNotePath!,
+				sourcePath: note.localPath,
+				...(note.processedContent!.rawFrontmatterPrivacyFlags !== undefined
+					? { extraFrontmatterFlags: note.processedContent!.rawFrontmatterPrivacyFlags }
+					: {}),
+			})),
+			uniqueAssets.map((asset) => ({
+				targetRepoPath: asset.targetRepoPath,
+				sourceVaultPath: asset.sourceVaultPath,
+			})),
+		);
+		if (batchSafetyScan.blockingFindings.length > 0) {
+			throw new Error('Cannot confirm batch publication while blocking pre-publication credential or private-key findings remain.');
+		}
+
 		const batchSnapshotHash = await computeBatchSnapshotHash(review.profile, hashInputs);
 		const nowMs = this.deps.clock.nowMs();
 		const issuedAt = asIsoUtcTimestamp(new Date(nowMs).toISOString());
 		const expiresAt = asIsoUtcTimestamp(new Date(nowMs + CONFIRMATION_TTL_MS).toISOString());
-		const destination = buildConfirmationDestination(review.profile);
+		const destination = buildConfirmationDestination(review.profile, review.repositoryVisibility);
 		const session = this.deps.confirmationRegistry.issue({
 			profileId: review.profile.profileId,
 			destination,
 			snapshotHash: batchSnapshotHash,
 			artifactPins,
 			...(sortedDeletePins.length > 0 ? { deletePins: sortedDeletePins } : {}),
+			safetyReviewHash: batchSafetyScan.safetyReviewHash,
 			issuedAt,
 			expiresAt,
 		});
@@ -7370,6 +7670,7 @@ export class PublishWorkflowCoordinator {
 			snapshotHash: batchSnapshotHash,
 			artifactPins,
 			deletePins: sortedDeletePins,
+			safetyReviewHash: batchSafetyScan.safetyReviewHash,
 		};
 
 		const advisories: PreflightDiagnosticItem[] = [];
@@ -7395,12 +7696,22 @@ export class PublishWorkflowCoordinator {
 		const summary: BatchConfirmationSummary = {
 			session,
 			profileId: review.profile.profileId,
+			owner: destination.owner,
+			repo: destination.repo,
 			targetRepo: review.profile.targetRepo,
+			contentDir: review.profile.contentDir,
 			targetBranch: review.profile.targetBranch,
 			publishMode: review.profile.publishMode,
 			actionLabel: review.profile.publishMode === 'direct' ? 'Direct batch commit' : 'Create batch pull request',
 			destinationSummary: `${review.profile.targetRepo}@${review.profile.targetBranch}`,
+			repositoryVisibility: review.repositoryVisibility,
+			...(review.repositoryVisibilityReason !== undefined
+				? { repositoryVisibilityReason: review.repositoryVisibilityReason }
+				: {}),
 			batchSnapshotHash,
+			safetyReviewFindings: batchSafetyScan.reviewFindings,
+			safetyReviewHash: batchSafetyScan.safetyReviewHash,
+			safetyScanTruncated: batchSafetyScan.truncated,
 			notesToPublish,
 			includedConflictPaths: verifiedIncludedConflicts,
 			skippedNotes,
@@ -7436,6 +7747,7 @@ export class PublishWorkflowCoordinator {
 			readonly prTitle?: string;
 			readonly acknowledgedConflictPaths: readonly PosixRelativePath[];
 			readonly acknowledgedDeleteOldPaths?: readonly PosixRelativePath[];
+			readonly acknowledgedSafetyFindingIds?: readonly string[];
 		},
 	): Promise<BatchWorkflowState> {
 		return this.enqueue(() => this.executeConfirmedBatchPublishInternal(sessionId, options));
@@ -7448,6 +7760,7 @@ export class PublishWorkflowCoordinator {
 			readonly prTitle?: string;
 			readonly acknowledgedConflictPaths: readonly PosixRelativePath[];
 			readonly acknowledgedDeleteOldPaths?: readonly PosixRelativePath[];
+			readonly acknowledgedSafetyFindingIds?: readonly string[];
 		},
 	): Promise<BatchWorkflowState> {
 		if (
@@ -7639,6 +7952,78 @@ export class PublishWorkflowCoordinator {
 			});
 		}
 
+		// Re-run shared local safety check and verify acknowledgements + live visibility before any WAL or remote write.
+		const uniqueAssetsForSafety = [...collectUniqueBatchAssets(confirmation.notesToPublish)];
+		const latestBatchSafetyScan = scanOutboundPublicationBatch(
+			confirmation.notesToPublish.map((note) => ({
+				filePath: note.targetNotePath!,
+				markdownContent: note.processedContent!.derivedMarkdown,
+				remotePath: note.targetNotePath!,
+				sourcePath: note.localPath,
+				...(note.processedContent!.rawFrontmatterPrivacyFlags !== undefined
+					? { extraFrontmatterFlags: note.processedContent!.rawFrontmatterPrivacyFlags }
+					: {}),
+			})),
+			uniqueAssetsForSafety.map((asset) => ({
+				targetRepoPath: asset.targetRepoPath,
+				sourceVaultPath: asset.sourceVaultPath,
+			})),
+		);
+		if (latestBatchSafetyScan.blockingFindings.length > 0) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'error',
+				summary: 'Blocked by local pre-publication safety checks. Remove detected credentials or private keys before publishing.',
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: false,
+			});
+		}
+		if (latestBatchSafetyScan.safetyReviewHash !== confirmation.safetyReviewHash) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'stale',
+				review: stripAssetBytesFromBatchReview(review),
+				driftedPaths: [],
+				reason: 'Pre-publication safety review findings changed after confirmation. Prepare the batch again.',
+			});
+		}
+		const batchSafetyAckCheck = verifyAcknowledgedSafetyFindingIds(
+			latestBatchSafetyScan.reviewFindings,
+			options.acknowledgedSafetyFindingIds ?? [],
+		);
+		if (!batchSafetyAckCheck.ok) {
+			this.revokeActiveBatchConfirmationQuietly();
+			return this.emitBatch({
+				kind: 'error',
+				summary: batchSafetyAckCheck.error,
+				unchangedMessage: 'No repository files or publication records were modified.',
+				retryable: true,
+			});
+		}
+
+		if (this.deps.gitProvider.getRepositoryVisibility !== undefined) {
+			try {
+				const liveVisibility = await this.deps.gitProvider.getRepositoryVisibility(profile, token);
+				if (liveVisibility.visibility !== confirmation.repositoryVisibility) {
+					this.revokeActiveBatchConfirmationQuietly();
+					return this.emitBatch({
+						kind: 'stale',
+						review: stripAssetBytesFromBatchReview(review),
+						driftedPaths: [],
+						reason: 'Target repository visibility changed after batch confirmation. Prepare the batch again.',
+					});
+				}
+			} catch (error: unknown) {
+				this.revokeActiveBatchConfirmationQuietly();
+				return this.emitBatch({
+					kind: 'error',
+					summary: sanitizeErrorSummary(error),
+					unchangedMessage: 'No repository files or publication records were modified.',
+					retryable: true,
+				});
+			}
+		}
+
 		const batchIntentId = this.uuidFactory();
 		const startedAt = this.deps.clock.nowIso();
 		const initialPrBranch = profile.publishMode === 'pr'
@@ -7763,6 +8148,7 @@ export class PublishWorkflowCoordinator {
 			readonly snapshotHash: ContentSha256;
 			readonly expectedRemoteBlobSha: GitBlobSha1 | null;
 			readonly forceOverwriteConflict: boolean;
+			readonly extraFrontmatterFlags?: readonly OutboundPrivacyFlag[];
 			readonly migration?: RemoteMigrationPayloadInfo;
 		}> = [];
 		for (const note of confirmation.notesToPublish) {
@@ -7787,6 +8173,9 @@ export class PublishWorkflowCoordinator {
 					? note.remoteSync.remoteBlobSha
 					: null,
 				forceOverwriteConflict: includedConflictSet.has(note.localPath),
+				...(note.processedContent.rawFrontmatterPrivacyFlags !== undefined
+					? { extraFrontmatterFlags: note.processedContent.rawFrontmatterPrivacyFlags }
+					: {}),
 				...(mig !== undefined
 					? {
 						migration: {
@@ -7836,6 +8225,9 @@ export class PublishWorkflowCoordinator {
 					intentId: batchIntentId,
 					batchSnapshotHash: confirmation.batchSnapshotHash,
 					confirmationSessionId: sessionId,
+					repositoryVisibility: confirmation.repositoryVisibility,
+					safetyReviewHash: confirmation.safetyReviewHash,
+					acknowledgedSafetyFindingIds: batchSafetyAckCheck.ids,
 					...(confirmation.deleteEntries.length > 0 ? { deletePaths: confirmation.deleteEntries } : {}),
 				},
 				token,

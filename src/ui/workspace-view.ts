@@ -1895,6 +1895,7 @@ export class PublishingWorkspaceView extends ItemView {
 				outcome.commitMessage,
 				outcome.prTitle,
 				outcome.deleteOldRemotePathAcked,
+				outcome.acknowledgedSafetyFindingIds,
 			);
 			if (nextState.kind === 'completed') {
 				new Notice('GitHub publication update finished.');
