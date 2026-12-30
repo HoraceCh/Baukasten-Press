@@ -1681,3 +1681,38 @@ test('G1.1: evaluateMediaMemoryBudgets enforces 150/180/180/200 MiB caps across 
 		assert.deepEqual(invalidRes.violations, ['INVALID_MEASUREMENT']);
 	}
 });
+
+test('Publishing preserves TeX payloads and display intent, task states and code literals', async () => {
+	const note = asPosixRelativePath('Notes/roundtrip.md');
+	const source = [
+		'---', 'title: Roundtrip', '---', '',
+		String.raw`Inline $F_{A\to B}$, centered $$F_{A\to B}=-F_{B\to A}$$.`,
+		'', '$$', String.raw`A_{ij}=\frac{x_i}{y_j}`, '$$', '',
+		'- [ ] Plan', '- [x] Done', '', '`$F_{i}$`', '',
+		'```mermaid', 'graph LR', ' A --> B', '```', '',
+	].join('\n');
+	const { vault } = createFakeVault({ notes: { [note]: source } });
+	const pipeline = new ContentPipeline(vault, yamlCodec, fixedClock);
+	const run = async () => pipeline.process(await pipeline.captureSnapshot(note, makeProfile()), makeProfile(), {
+		publishedSlugMap: {}, existingRecord: null, processedAssetPathsBySource: {}, resolveVaultAssetPath: () => null,
+	});
+	const result = await run();
+	assert.equal(result.ok, true);
+	for (const literal of [String.raw`$F_{A\to B}$`, String.raw`$$F_{A\to B}=-F_{B\to A}$$`, String.raw`A_{ij}=\frac{x_i}{y_j}`,
+		'[ ] Plan', '[x] Done', '`$F_{i}$`', 'graph LR\n A --> B']) {
+		assert.ok(result.derivedMarkdown.includes(literal));
+	}
+});
+
+test('Ambiguous Obsidian references and comment markers inside math cannot bypass review', async () => {
+	const note = asPosixRelativePath('Notes/ambiguous.md');
+	for (const body of ['$x+[[private note]]$', '$$\nq+%%draft%%\n$$']) {
+		const { vault } = createFakeVault({ notes: { [note]: '---\ntitle: Test\n---\n\n' + body } });
+		const pipeline = new ContentPipeline(vault, yamlCodec, fixedClock);
+		const result = await pipeline.process(await pipeline.captureSnapshot(note, makeProfile()), makeProfile(), {
+			publishedSlugMap: {}, existingRecord: null, processedAssetPathsBySource: {}, resolveVaultAssetPath: () => null,
+		});
+		assert.equal(result.ok, false);
+		assert.ok(result.diagnostics.some(item => item.code === 'UNSUPPORTED_SYNTAX' && item.severity === 'blocking'));
+	}
+});

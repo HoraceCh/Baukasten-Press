@@ -1,4 +1,8 @@
-import { unified } from 'unified';
+import { unified, type Plugin } from 'unified';
+import { math } from 'micromark-extension-math';
+import { mathFromMarkdown, mathToMarkdown } from 'mdast-util-math';
+import { gfmTaskListItem } from 'micromark-extension-gfm-task-list-item';
+import { gfmTaskListItemFromMarkdown, gfmTaskListItemToMarkdown } from 'mdast-util-gfm-task-list-item';
 import remarkParse from 'remark-parse';
 import remarkFrontmatter from 'remark-frontmatter';
 import remarkStringify from 'remark-stringify';
@@ -63,8 +67,38 @@ import type { PublicationIndexRecordV1 } from '../contracts/publication-index';
 const SUPPORTED_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set(['.jpg', '.jpeg', '.png']);
 const DYNAMIC_QUERY_CODE_LANGUAGES: ReadonlySet<string> = new Set(['dataview', 'dataviewjs', 'templater']);
 
-const markdownParser = unified().use(remarkParse).use(remarkFrontmatter, ['yaml']).freeze();
-const markdownSerializer = unified().use(remarkFrontmatter, ['yaml']).use(remarkStringify, { fence: '`' }).freeze();
+// Keep the existing CommonMark dialect; only task markers and TeX gain syntax.
+const authoringSyntax: Plugin<[], Root> = function () {
+	const data = this.data();
+	(data.micromarkExtensions ??= []).push(gfmTaskListItem(), math());
+	(data.fromMarkdownExtensions ??= []).push(gfmTaskListItemFromMarkdown(), mathFromMarkdown());
+	(data.toMarkdownExtensions ??= []).push(gfmTaskListItemToMarkdown(), mathToMarkdown());
+};
+const markdownBase = unified().use(remarkFrontmatter, ['yaml']).use(authoringSyntax);
+const markdownParser = markdownBase().use(remarkParse).freeze();
+const mathHandler = (singleDollarTextMath: boolean) => {
+	const handler = mathToMarkdown({ singleDollarTextMath }).handlers?.inlineMath;
+	if (!handler) throw new Error('Missing inline math serializer.');
+	return handler;
+};
+const standardInlineMath = mathHandler(true);
+const displayInlineMath = mathHandler(false);
+
+function serializeMarkdown(tree: Root, source: string): string {
+	// Obsidian and the site's renderer distinguish $x$ from a same-line $$x$$.
+	// Let the official handlers escape nested fences; keep the original display intent.
+	return markdownBase().use(remarkStringify, {
+		fence: '`',
+		handlers: {
+			inlineMath(node: PhrasingContent, parent, state, info) {
+				const start = node.position?.start.offset;
+				const display = start !== undefined && source.startsWith('$$', start);
+				return (display ? displayInlineMath : standardInlineMath)(node, parent, state, info);
+			},
+		},
+	}).stringify(tree);
+}
+
 
 export interface PublishSnapshot {
 	readonly sourcePath: PosixRelativePath;
@@ -1213,9 +1247,25 @@ export class ContentPipeline {
 			return output;
 		};
 
+		const guardMath = (value: string, line: number | undefined): void => {
+			if (value.includes('%%') || value.includes('[[')) {
+				diagnostics.push({
+					code: 'UNSUPPORTED_SYNTAX',
+					severity: 'blocking',
+					message: 'Ambiguous Obsidian comment or reference inside a formula; resolve it before publication.',
+					...(line !== undefined ? { line } : {}),
+				});
+			}
+		};
+
 		const transformPhrasingList = (nodes: readonly PhrasingContent[], insideLink: boolean): PhrasingContent[] => {
 			const out: PhrasingContent[] = [];
 			for (const node of nodes) {
+				if (node.type === 'inlineMath') {
+					guardMath(node.value, node.position?.start.line);
+					out.push(node);
+					continue;
+				}
 				if (node.type === 'inlineCode') {
 					out.push(node);
 					continue;
@@ -1324,6 +1374,12 @@ export class ContentPipeline {
 		const transformBlockList = <T extends RootContent>(nodes: readonly T[]): T[] => {
 			const out: T[] = [];
 			for (const node of nodes) {
+				if (node.type === 'math') {
+					guardMath(node.value, node.position?.start.line);
+					if (node.meta) guardMath(node.meta, node.position?.start.line);
+					out.push(node);
+					continue;
+				}
 				if (node.type === 'yaml') {
 					out.push(node);
 					continue;
@@ -1409,7 +1465,7 @@ export class ContentPipeline {
 			children: transformedChildren,
 		};
 
-		const derivedMarkdown = normalizeLfText(markdownSerializer.stringify(finalTree));
+		const derivedMarkdown = normalizeLfText(serializeMarkdown(finalTree, normalizedSource));
 		const noteSha256 = await sha256Text(derivedMarkdown);
 		const noteGitBlobSha1 = await gitBlobSha1Text(derivedMarkdown);
 
